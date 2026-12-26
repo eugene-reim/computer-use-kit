@@ -80,10 +80,18 @@ static struct zwlr_layer_surface_v1 *layer_surface;
 
 static int configured;
 static int hidden;
-static volatile sig_atomic_t running = 1;
+static gint shutdown_flag = 0;
 static int listen_fd = -1;
 static char socket_path[256];
 static char pid_path[264];
+static dev_t socket_dev;
+static ino_t socket_ino;
+static gboolean socket_owned;
+static dev_t pid_dev;
+static ino_t pid_ino;
+static gboolean pid_owned;
+static GMutex active_cancellables_mutex;
+static GList *active_cancellables = NULL;
 
 static char session_id[256] = "default-session";
 static char agent_name[128] = "agent";
@@ -136,9 +144,42 @@ static uint64_t now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+static gboolean shutdown_requested(void) {
+    return g_atomic_int_get(&shutdown_flag) != 0;
+}
+
+static void request_shutdown(void) {
+    g_atomic_int_set(&shutdown_flag, 1);
+    if (wake_pipe[1] >= 0) {
+        char byte = 1;
+        ssize_t ignored = write(wake_pipe[1], &byte, 1);
+        (void)ignored;
+    }
+}
+
+static void register_cancellable(GCancellable *cancellable) {
+    g_mutex_lock(&active_cancellables_mutex);
+    active_cancellables = g_list_prepend(active_cancellables, cancellable);
+    g_mutex_unlock(&active_cancellables_mutex);
+}
+
+static void unregister_cancellable(GCancellable *cancellable) {
+    g_mutex_lock(&active_cancellables_mutex);
+    active_cancellables = g_list_remove(active_cancellables, cancellable);
+    g_mutex_unlock(&active_cancellables_mutex);
+}
+
+static void cancel_active_captures(void) {
+    g_mutex_lock(&active_cancellables_mutex);
+    for (GList *item = active_cancellables; item != NULL; item = item->next) {
+        g_cancellable_cancel(item->data);
+    }
+    g_mutex_unlock(&active_cancellables_mutex);
+}
+
 static void on_signal(int sig) {
     (void)sig;
-    running = 0;
+    request_shutdown();
 }
 
 static size_t utf8_len(unsigned char c) {
@@ -466,7 +507,7 @@ static void layer_surface_configure(void *data,
 static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
     (void)data;
     (void)ls;
-    running = 0;
+    request_shutdown();
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
@@ -549,7 +590,7 @@ static int send_all_timeout(int fd, const void *data, size_t len,
     size_t remaining = len;
     uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     while (remaining > 0) {
-        if (!running) return -1;
+        if (shutdown_requested()) return -1;
         ssize_t n = send(fd, p, remaining, MSG_NOSIGNAL);
         if (n > 0) {
             p += n;
@@ -561,7 +602,7 @@ static int send_all_timeout(int fd, const void *data, size_t len,
             uint64_t now = now_ms();
             if (now >= deadline) return -1;
             uint64_t left = deadline - now;
-            int wait_ms = left > 1000 ? 1000 : (int)left;
+            int wait_ms = left > 50 ? 50 : (int)left;
             struct pollfd pfd;
             pfd.fd = fd;
             pfd.events = POLLOUT;
@@ -604,7 +645,7 @@ static gpointer capture_reader_thread(gpointer arg) {
     unsigned char buf[65536];
     for (;;) {
         g_mutex_lock(&r->mutex);
-        gboolean stop = r->stop;
+        gboolean stop = r->stop || shutdown_requested();
         g_mutex_unlock(&r->mutex);
         if (stop) break;
         struct pollfd pfd;
@@ -758,6 +799,10 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
                                         char **err_out) {
     memset(frame, 0, sizeof(*frame));
     *err_out = NULL;
+    if (shutdown_requested()) {
+        *err_out = g_strdup("shutdown requested");
+        return FALSE;
+    }
     int pfd[2] = {-1, -1};
     if (pipe(pfd) < 0) {
         *err_out = g_strdup_printf("pipe failed: %s", strerror(errno));
@@ -779,10 +824,12 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
     GUnixFDList *fdlist = NULL;
     GVariant *res = NULL;
     GVariant *meta = NULL;
+    GCancellable *cancellable = g_cancellable_new();
+    register_cancellable(cancellable);
     gboolean ok = FALSE;
     int width = 0, height = 0, stride = 0, format = 0;
 
-    conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    conn = g_bus_get_sync(G_BUS_TYPE_SESSION, cancellable, &error);
     if (!conn) {
         *err_out = g_strdup_printf("session bus unavailable: %s",
                                    error ? error->message : "unknown error");
@@ -819,7 +866,7 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
             5000,
             fdlist,
             NULL,
-            NULL,
+            cancellable,
             &error);
     }
     if (pfd[1] >= 0) {
@@ -847,9 +894,12 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
         g_mutex_lock(&rd.mutex);
         gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
         while (!rd.done && rd.data->len < expected) {
+            if (shutdown_requested()) break;
             gint64 now = g_get_monotonic_time();
             if (now >= deadline) break;
-            g_cond_wait_until(&rd.cond, &rd.mutex, deadline);
+            gint64 slice = now + 50 * G_TIME_SPAN_MILLISECOND;
+            if (slice > deadline) slice = deadline;
+            g_cond_wait_until(&rd.cond, &rd.mutex, slice);
         }
         g_mutex_unlock(&rd.mutex);
         g_mutex_lock(&rd.mutex);
@@ -857,6 +907,10 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
         g_mutex_unlock(&rd.mutex);
         g_thread_join(thread);
         thread = NULL;
+        if (shutdown_requested()) {
+            *err_out = g_strdup("shutdown requested");
+            goto done;
+        }
         if (rd.overflow) {
             *err_out = g_strdup("screenshot payload too large");
             goto done;
@@ -893,6 +947,14 @@ done:
     if (fdlist != NULL) g_object_unref(fdlist);
     if (conn != NULL) g_object_unref(conn);
     if (error != NULL) g_error_free(error);
+    if (cancellable != NULL) {
+        unregister_cancellable(cancellable);
+        g_object_unref(cancellable);
+    }
+    if (!ok && shutdown_requested()) {
+        g_free(*err_out);
+        *err_out = g_strdup("shutdown requested");
+    }
     return ok;
 }
 
@@ -1046,7 +1108,7 @@ static int handle_command(int fd, char *line) {
         send_line(fd, "ok show\n");
     } else if (strcmp(line, "quit") == 0) {
         send_line(fd, "ok quit\n");
-        running = 0;
+        request_shutdown();
     } else if (strcmp(line, "pos") == 0) {
         char out[128];
         snprintf(out, sizeof(out), "pos %.0f %.0f\n", cur_x, cur_y);
@@ -1159,8 +1221,18 @@ static void read_client(struct client *c) {
     }
 }
 
+static void unlink_if_owned(const char *path, dev_t dev, ino_t ino,
+                            gboolean owned) {
+    if (!owned || path[0] == '\0') return;
+    struct stat st;
+    if (lstat(path, &st) == 0 && st.st_dev == dev && st.st_ino == ino) {
+        unlink(path);
+    }
+}
+
 static int setup_socket(void) {
     struct sockaddr_un addr;
+    struct stat st;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (strlen(socket_path) >= sizeof(addr.sun_path)) {
@@ -1181,12 +1253,18 @@ static int setup_socket(void) {
         listen_fd = -1;
         return -1;
     }
+    if (lstat(socket_path, &st) == 0) {
+        socket_dev = st.st_dev;
+        socket_ino = st.st_ino;
+        socket_owned = TRUE;
+    }
     chmod(socket_path, 0600);
     if (listen(listen_fd, 8) < 0) {
         fprintf(stderr, "cursor-daemon: listen failed: %s\n", strerror(errno));
         close(listen_fd);
         listen_fd = -1;
-        unlink(socket_path);
+        unlink_if_owned(socket_path, socket_dev, socket_ino, socket_owned);
+        socket_owned = FALSE;
         return -1;
     }
     snprintf(pid_path, sizeof(pid_path), "%s.pid", socket_path);
@@ -1195,20 +1273,28 @@ static int setup_socket(void) {
         fprintf(f, "%ld\n", (long)getpid());
         fclose(f);
         chmod(pid_path, 0600);
+        if (lstat(pid_path, &st) == 0) {
+            pid_dev = st.st_dev;
+            pid_ino = st.st_ino;
+            pid_owned = TRUE;
+        }
     }
     return 0;
 }
 
 static void cleanup(void) {
-    running = 0;
-    cleanup_capture_jobs();
-    for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i].fd);
     if (listen_fd >= 0) {
         close(listen_fd);
         listen_fd = -1;
     }
-    if (socket_path[0]) unlink(socket_path);
-    if (pid_path[0]) unlink(pid_path);
+    unlink_if_owned(socket_path, socket_dev, socket_ino, socket_owned);
+    socket_owned = FALSE;
+    unlink_if_owned(pid_path, pid_dev, pid_ino, pid_owned);
+    pid_owned = FALSE;
+    request_shutdown();
+    cancel_active_captures();
+    for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i].fd);
+    cleanup_capture_jobs();
     for (int i = 0; i < 2; i++) {
         if (bufs[i].buffer) {
             wl_buffer_destroy(bufs[i].buffer);
@@ -1364,7 +1450,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     reset_idle();
 
-    while (running) {
+    while (!shutdown_requested()) {
         if (!hidden && !anim_active && !pulse_active && idle_seconds > 0.0 &&
             (double)(now_ms() - last_action_ms) >= idle_seconds * 1000.0) {
             do_hide(1);

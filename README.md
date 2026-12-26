@@ -184,7 +184,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
   `regions` metadata appears only when `--regions` is requested (N >= 2);
-  first/resize modes return `regions: []` when it is requested.
+  `changed=no`, first and resize modes return `regions: []` when it is
+  requested.
   Default desktop capture goes through the session daemon's `capture`
   command so the overlay stays visible and excluded; direct KWin capture or
   hide/show fallback is used when the daemon is unavailable or errors.
