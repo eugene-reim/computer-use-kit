@@ -259,16 +259,19 @@ def hittest(x, y):
     }
 
 
-def emit_changed_result(session, res_stdout, source, xid):
+def emit_changed_result(session, res_stdout, source, xid, persist=True):
     lines = [ln for ln in res_stdout.strip().splitlines() if ln.strip()]
     changed_line = next((ln for ln in lines if ln.startswith("changed=")), "")
     meta = parse_look_meta(res_stdout)
     if meta:
         st = make_state(source, xid, meta, session)
-        save_state(session, st)
+        if persist:
+            save_state(session, st)
         print(format_meta(st))
         if changed_line:
             print(changed_line)
+        if not persist:
+            print("click-state=unchanged")
         return st, changed_line
     if changed_line:
         print(changed_line)
@@ -284,45 +287,32 @@ def post_shot(session, state, source, xid, pre_active, max_width=None, out=None)
         res = run(cmd, timeout=30, check=False)
         if res.returncode == 0:
             st, changed_line = emit_changed_result(
-                session, res.stdout, "window", int(xid))
+                session, res.stdout, "window", int(xid), persist=False)
             post_active = active_xid()
             if changed_line.startswith("changed=no") and post_active and \
                     post_active != pre_active:
                 return capture_new_window(session, post_active, max_width, out)
-            if st is not None:
-                return st
-            if state is not None:
-                return state
-            return None
+            return state if state is not None else st
         # Window may have closed; try a new active X window, else desktop.
         post_active = active_xid()
         if post_active:
             return capture_new_window(session, post_active, max_width, out)
         print("window-closed xid=%s" % xid_text(xid))
-        cmd = [LOOK, "changed", "desktop", "--max-width", str(max_width or 1280)]
-        if out:
-            cmd += ["--out", out]
-        res = run(cmd, timeout=30, check=False)
-        if res.returncode == 0:
-            st, changed_line = emit_changed_result(
-                session, res.stdout, "desktop", None)
-            if st is not None:
-                return st
-            if changed_line:
-                return None
-            return None
-        raise UIError("post-shot failed: %s" % (res.stderr.strip() or res.stdout.strip()))
-    # Desktop source.
+        return capture_desktop(session, max_width or 1280, out)
+    # Desktop source. Diff output is only for verification and must not
+    # replace the explicit shot state used by click-pixel.
     cmd = [LOOK, "changed", "desktop", "--max-width", str(max_width or 1280)]
     if out:
         cmd += ["--out", out]
     res = run(cmd, timeout=30)
-    st, changed_line = emit_changed_result(session, res.stdout, "desktop", None)
+    persist = state is None
+    st, changed_line = emit_changed_result(
+        session, res.stdout, "desktop", None, persist=persist)
     post_active = active_xid()
     if changed_line.startswith("changed=no") and post_active and \
             post_active != pre_active:
         return capture_new_window(session, post_active, max_width, out)
-    if st is not None:
+    if persist:
         return st
     return state
 
