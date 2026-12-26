@@ -90,6 +90,70 @@ class UiStateTests(unittest.TestCase):
         self.assertEqual(saved["path"], "/tmp/win.jpg")
         self.assertIn("click-state=unchanged", out.getvalue())
 
+    def test_changed_no_desktop_keeps_state_and_prints_marker(self):
+        state = self._desktop_state()
+        out = io.StringIO()
+        with mock.patch.object(
+                ui, "run",
+                return_value=FakeResult(
+                    "changed=no path= root=(0,0) full=1920x1080\n")), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            result = ui.post_shot(self.session, state, "desktop", None, None)
+        self.assertEqual(result, state)
+        self.assertEqual(ui.load_state(self.session), state)
+        self.assertIn("click-state=unchanged", out.getvalue())
+
+    def test_changed_no_window_keeps_state_and_prints_marker(self):
+        meta = ui.parse_look_meta(
+            meta_line("/tmp/win.jpg", full_w=1000, full_h=700,
+                      crop=(0, 0, 1000, 700), view=(1000, 700),
+                      scale=1.0))
+        state = ui.make_state("window", 0x123, meta, self.session)
+        ui.save_state(self.session, state)
+        out = io.StringIO()
+        with mock.patch.object(
+                ui, "run",
+                return_value=FakeResult(
+                    "changed=no path= root=(0,0) full=1000x700\n")), \
+                mock.patch.object(ui, "active_xid", return_value=0x123), \
+                contextlib.redirect_stdout(out):
+            result = ui.post_shot(self.session, state, "window", 0x123, 0x123)
+        self.assertEqual(result, state)
+        self.assertEqual(ui.load_state(self.session), state)
+        self.assertIn("click-state=unchanged", out.getvalue())
+
+    def test_closed_window_uses_fresh_desktop_capture(self):
+        meta = ui.parse_look_meta(
+            meta_line("/tmp/win.jpg", full_w=1000, full_h=700,
+                      crop=(0, 0, 1000, 700), view=(1000, 700),
+                      scale=1.0))
+        state = ui.make_state("window", 0x123, meta, self.session)
+        ui.save_state(self.session, state)
+        commands = []
+
+        def fake_run(cmd, timeout=30, check=True):
+            cmd_s = [str(c) for c in cmd]
+            commands.append(cmd_s)
+            if "changed" in cmd_s:
+                return FakeResult("", "no such window", 1)
+            if "desktop" in cmd_s:
+                return FakeResult(meta_line("/tmp/desk.jpg"))
+            raise AssertionError("unexpected command: %r" % (cmd_s,))
+
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=0x333), \
+                contextlib.redirect_stdout(out):
+            result = ui.post_shot(self.session, state, "window", 0x123, 0x123)
+        saved = ui.load_state(self.session)
+        self.assertEqual(result["source"], "desktop")
+        self.assertEqual(result["xid"], None)
+        self.assertEqual(result["path"], "/tmp/desk.jpg")
+        self.assertEqual(saved, result)
+        self.assertIn("window-closed", out.getvalue())
+        self.assertFalse(any("window" in cmd for cmd in commands))
+
     def test_new_active_window_still_becomes_click_state(self):
         state = self._desktop_state()
         responses = []
