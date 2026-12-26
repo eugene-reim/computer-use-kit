@@ -11,4 +11,4 @@ cc -O2 -o kwinpointer kwinpointer.c fake-input-protocol.c $(pkg-config --cflags 
 # The daemon binary is named xwaylandvideobridge so KWin reports that
 # resourceClass and Snowhush's window filter ignores the overlay. Do not rename.
 rm -f cursor-daemon
-cc -O2 -o xwaylandvideobridge cursor-daemon.c wlr-layer-shell-unstable-v1-protocol.c $(pkg-config --cflags --libs wayland-client cairo pangocairo x11) -lm
+cc -O2 -o xwaylandvideobridge cursor-daemon.c wlr-layer-shell-unstable-v1-protocol.c $(pkg-config --cflags --libs wayland-client cairo pangocairo x11 gio-2.0) -lm
