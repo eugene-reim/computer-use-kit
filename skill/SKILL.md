@@ -1,0 +1,517 @@
+---
+name: computer-use
+description: Use when a task needs a Linux desktop GUI with no usable CLI or API: inspect or screenshot an app window, click controls, type text, operate dialogs, or work inside Wine/Proton apps such as Mod Organizer 2 on KDE Plasma Wayland and Xwayland.
+---
+
+# Computer use on Linux (KDE Wayland, Xwayland, Wine)
+
+Use an application CLI, config file or API first. Use GUI control only for what
+those cannot reach. This skill records practices proven on this machine.
+
+## Primary workflow: ui.py (least actions and vision)
+
+`scripts/ui.py` is the primary entry point. It keeps per-session state in
+`/tmp/opencode/computer-use/last-ui-<hash>.json` and maps image pixels to root
+coordinates, so the model does not do coordinate math.
+
+Minimal loop:
+
+```
+ui.py shot                       # active X11 window, else full desktop
+# Read the printed path with the read tool
+ui.py click-pixel PX PY          # maps view pixel, clicks, captures diff
+# Read the diff path only if it changed; or pass --no-shot to skip capture
+```
+
+- `ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]` prints
+  look-style metadata (`path=... root=... crop=... view=... scale=...
+mapping=... source=window|desktop xid=...`). By default it captures the
+  active real mapped X11 window when sane; otherwise it captures the full
+  desktop through KWin ScreenShot2 (never Spectacle).
+- `ui.py click-pixel PX PY [--button left|right|middle] [--double]
+[--no-shot] [--shot]` reads the last shot state. For a window source it
+  sends a silent X11 click to that window at the mapped local coordinates.
+  For a desktop source it hit-tests the topmost visible X11 InputOutput window
+  under the mapped root point (filtering tiny/helper windows and
+  `xwaylandvideobridge`/recording bridge). If an X11 window is under the point
+  it sends `xwin click`; otherwise it uses the documented borrowed-pointer
+  fallback: save `kwinpointer pos`, hide the overlay, move/click via KWin fake
+  input (button codes 272/273/274), restore the saved pointer position, then
+  re-show the overlay at the point and pulse. The overlay cursor and
+  `cursorctl.py` stay separate from the shared pointer except for this
+  fallback.
+- Default post-click capture uses `look.py changed` for the window or desktop
+  (`--no-shot` disables it). If the window closed or a new real X11 active
+  window appeared, it captures that new window via `look.py window` and prints
+  `new-window ...`; state is updated to the new context.
+- `ui.py click-at X Y [same click options]` clicks root coordinates with the
+  same X11 hit-test vs borrowed-pointer selection and default post-shot.
+- `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
+[--shot]` uses AT-SPI through `ax.py click`, so accessible apps need no
+  vision. On success it moves the overlay to the returned extents center when
+  valid and prints the result; `--shot` captures changed context. If screen
+  extents are invalid (this KDE/Wayland setup often reports 0,0 for AT-SPI
+  screen extents), it skips overlay placement but still invokes the action.
+- `ui.py windows` lists concise X11 windows plus accessible app names;
+  `ui.py active` prints the active real X11 window or `active=none
+fallback=desktop`.
+- All commands accept `--session ID` (default `OPENCODE_SESSION_ID`).
+  Overlay calls pass that session to `cursorctl.py`; write actions never
+  touch another session's overlay.
+
+AT-SPI (`ax.py`) limitations: Electron/OpenCode may need accessibility enabled
+to expose a useful tree; Wine apps expose no useful AT-SPI here. `ax.py apps`,
+`ax.py list [--app NAME] [--role ROLE] [--limit N]`, and `ax.py click TEXT
+[--app NAME] [--role ROLE] [--index N] [--contains]` are also usable directly;
+ambiguous click matches print candidates and exit nonzero until `--index` is
+given.
+
+## Safety and ownership
+
+- Never bypass a tool permission denial through shell, Python, git or another
+  tool. Report it and stop that action.
+- The desktop belongs to the user. Prefer the separate overlay cursor
+  (`scripts/cursorctl.py`), which does not move the shared system pointer. If
+  the shared pointer is needed (`scripts/kwinpointer`), move it only for the
+  task, do not race the user's own mouse, and do not click destructive controls
+  without approval.
+- Never start Steam or the real game for a GUI reference task. Use an isolated
+  `WINEPREFIX` or `STEAM_COMPAT_DATA_PATH` and scratch paths under
+  `/tmp/opencode`.
+- Do not edit game files, Steam appmanifests, Lutris configs or real profiles.
+  Capture before and after metadata for any real game folder you inspect.
+- Close only windows and processes you started. Do not duplicate a running app.
+- Look, act, then verify. Capture a screenshot and read it before acting, then
+  capture the result after each action. A command exit code is not proof that
+  the UI changed.
+
+## Environment facts
+
+- Display and session variables live in `plasmashell`'s environment:
+  `DISPLAY=:0`, `WAYLAND_DISPLAY=wayland-1`,
+  `XAUTHORITY=/run/user/1000/xauth_*`, `XDG_RUNTIME_DIR` and
+  `DBUS_SESSION_BUS_ADDRESS`. Read them from `/proc/<plasmashell-pid>/environ`
+  when launching a GUI app from shell.
+- Full desktop capture uses `scripts/look.py desktop`, which calls KWin
+  `org.kde.KWin.ScreenShot2.CaptureWorkspace` over Gio D-Bus directly (about
+  0.35 s, ~61 MB peak RSS, no external process).
+- NEVER use or launch `spectacle` for screenshots on this machine: background
+  full-screen capture was observed consuming 23 GB anonymous RSS, triggering
+  the kernel OOM killer and killing the whole OpenCode process group. Always
+  use `look.py desktop` for the full desktop and `look.py window` for X
+  windows.
+- `import -window <xid> out.png` captures one X window. `import -window root`
+  may fail under Xwayland.
+- List managed windows with `xprop -root _NET_CLIENT_LIST`, then query
+  `WM_NAME`, `WM_CLASS` and geometry. Use Xlib for geometry. Window IDs change
+  after a restart; recompute coordinates after dialogs open.
+- `_NET_ACTIVE_WINDOW` may be a hidden helper window with no WM_NAME (for
+  example Wine's `0x200000`). Do not treat it as the app window.
+- Capture the **new** window after an action. Old windows disappear when an app
+  page changes or an instance launches; `import` can hang on a dead window.
+- On this KDE Plasma 6 desktop, KWin supports `zwlr_layer_shell_v1` and
+  `org_kde_kwin_fake_input` v6. The daemon source is `cursor-daemon.c` and its
+  binary is `scripts/xwaylandvideobridge`. That basename makes KWin report the
+  overlay resourceClass as `xwaylandvideobridge`, which Snowhush's window
+  filter (`invisible(window)`) excludes; do not rename the binary. It creates a
+  compact transparent ARGB8888 overlay layer surface (about 264x58, namespace
+  `computer-use-cursor`) anchored top-left with an empty input region and no
+  keyboard interactivity. The overlay is click-through, stays above native
+  Wayland and Xwayland windows, and is separate from the shared system pointer.
+- The overlay shows a classic rounded mouse-pointer arrow with a dark outline
+  and light inner edge (hotspot at surface-local `(30,28)`) plus a dark rounded
+  label pill about 202x34 px (radius 7, no colored dot): bold agent name about
+  9.5px absolute on the first line and session title about 10px absolute on the
+  second line (Pango `ELLIPSIZE_END`, max text width 192px). The overlay is
+  rendered at 2x buffer scale with Noto Sans and Cairo grayscale antialiasing
+  (`CAIRO_HINT_STYLE_SLIGHT`, hint metrics off) for smooth text. The click pulse
+  ring (max radius about 16px) fits inside the surface and is not clipped. The
+  color is a deterministic bright color from the session hash.
+  Session identity comes from `OPENCODE_SESSION_ID` (or `--session`). The agent
+  and session title are read read-only from `~/.local/share/opencode/opencode.db`
+  table `session_v2` columns `agent` and `title` (fallbacks `agent` and the
+  session id, or `--agent`/`--label`). `--label`, `COMPUTER_USE_LABEL` and the
+  runtime command `cursorctl.py label TEXT` override the title. Each session
+  has its own Unix socket and overlay under `$XDG_RUNTIME_DIR/computer-use/`
+  (fallback `/tmp/opencode/computer-use/`), so multiple sessions can show
+  separate labeled overlays at the same time. The socket directory is mode 0700.
+- The overlay auto-hides after 15 seconds of no cursor action by default.
+  Configure it with `--idle SECONDS` or `CURSOR_IDLE_SECONDS`. `move`, `click`,
+  `clickat`, `show` and `label` reset the timer and re-show a hidden overlay;
+  `hide` hides it manually and `quit` stops the daemon and removes its socket.
+- `scripts/kwinpointer` uses `org_kde_kwin_fake_input` v6 to move the shared
+  real Wayland pointer with absolute coordinates and click; it works across
+  native Wayland, Xwayland and Wine windows. It needs `WAYLAND_DISPLAY` and
+  `XDG_RUNTIME_DIR` (normally inherited by the shell). Use it as the
+  shared-pointer fallback, not as the default visible cursor.
+
+## Input routes, in order
+
+1. **Application CLI, config or keyboard shortcut.** Prefer a direct API or a
+   keyboard shortcut over mouse coordinates.
+2. **Keyboard via uinput.** Focus the target window with EWMH
+   `_NET_ACTIVE_WINDOW` plus `XRaiseWindow` and `XSetInputFocus`, then send keys
+   with `scripts/ukey.py` (the user has ACL write access to `/dev/uinput`).
+   `Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`, `Ctrl+A`, `Backspace` and ASCII
+   typing reach KDE Wayland and Xwayland/Wine windows. Verify the focused
+   control with a screenshot before pressing Enter.
+3. **Separate overlay cursor (`scripts/cursorctl.py`).** `ui.py` uses this
+   overlay automatically as the visible mouse route. It moves a compact colored
+   arrow overlay with a label showing the agent and session title, and does not
+   move the shared system pointer:
+   - `cursorctl.py status` auto-starts the per-session daemon if needed and
+     prints session, agent, title, current label, color, socket, daemon status,
+     hidden/idle state, idle timeout and current position.
+   - `cursorctl.py move X Y [ms]` smoothly moves the arrow tip to root layout
+     coordinates (default 140 ms), resets the idle timer and re-shows the
+     overlay if hidden.
+   - `cursorctl.py click` plays a brief about-150 ms expanding ring pulse at
+     the arrow tip only; it does not send an application click. It resets idle
+     and re-shows the overlay if needed.
+   - `cursorctl.py clickat XID LX LY [ms]` reads the X window root origin,
+     moves the overlay so the arrow tip is at root origin plus local
+     coordinates, waits for the animation, plays the click pulse, and runs
+     `xwin click XID LX LY` to perform the actual silent click. This works for
+     X11, Xwayland and Wine windows without moving the shared system pointer.
+   - `cursorctl.py label TEXT` changes the displayed human label at runtime
+     and redraws. `--label`, `COMPUTER_USE_LABEL` and `--idle` are also
+     accepted before or after the command; `show` resets idle and shows;
+     `hide` hides manually; `quit` stops the daemon and removes the socket and
+     pid file.
+     For native Wayland surfaces where XSendEvent cannot reach the window, use
+     the keyboard route or `kwinpointer` (which moves the shared pointer).
+     `cursorctl.py` accepts `--session` and `--agent`; by default the agent and
+     session title come from the read-only OpenCode database lookup and the
+     color from the session hash. Coordinates such as `X,Y` are root layout
+     coordinates. The overlay auto-hides after 15 seconds by default.
+4. **Shared-pointer fallback via KDE fake input (`scripts/kwinpointer`).** Use
+   when the overlay cannot deliver the click, such as a native Wayland surface
+   that ignores XSendEvent. `kwinpointer pos` is read-only; `move`, `click`,
+   `double`, `down` and `up` move or click the shared real Wayland pointer.
+   Move first, confirm with `look.py`, then click; never race the user's mouse.
+5. **Direct XSendEvent fallback (`scripts/xwin`).** Use when the overlay is
+   unavailable or only window metadata/events are needed: `xwin click <xid>
+X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
+   `hittest X Y`. Coordinates are window-local; click targets the deepest
+   visible child window under that point, and `button`/`count` support double
+   click (`count=2`, 80ms gap). `hittest` returns the topmost visible X11
+   InputOutput window at root coordinates while filtering helper windows.
+   List rows, checkboxes, wizard buttons and text fields usually respond, but
+   some native Wine dialogs ignore clicks; inspect behavior rather than
+   assuming mechanics.
+6. **Accessibility or OCR** for native GTK/Qt apps when useful (`ui.py find`
+   or `scripts/ax.py`); Electron/OpenCode may need accessibility enabled and
+   Wine apps do not expose useful AT-SPI here. A uinput relative mouse and
+   XWarpPointer/XTest are unreliable under KDE Wayland; avoid them now that
+   `ui.py`, the overlay cursor and `kwinpointer` exist.
+
+## Fast vision
+
+Use `scripts/look.py` instead of manually saving a full PNG and reading it.
+It prints one metadata line (path, root origin, crop, view size, scale and
+mapping) and writes a compact image.
+
+- `look.py window XID` - full window, auto-scaled to max width 1100 JPEG.
+- `look.py window XID --crop X,Y,W,H` - full-resolution detail crop in
+  window-local coordinates.
+- `look.py changed XID` - capture the window and diff against the last capture
+  for that XID. Prints `changed=no` (do not read anything) or writes a padded
+  crop of only the changed region (`changed=large` falls back to a scaled full
+  view). Baseline state is kept per window ID under
+  `/tmp/opencode/computer-use/state/`.
+- `look.py changed desktop` - same diff flow for the full desktop via KWin
+  ScreenShot2 with baseline `/tmp/opencode/computer-use/state/desktop.png`; no
+  Spectacle process.
+- `look.py desktop` - full desktop captured via KWin ScreenShot2 D-Bus
+  directly with no Spectacle process, scaled (default max width 1280).
+- Coordinate mapping is printed: `root = (root_x + crop_x + px/scale,
+root_y + crop_y + py/scale)`.
+
+Combine an action and the following capture in one shell command when no
+decision is needed between them, for example
+`cursorctl.py clickat 0x2e0000c 105 12 140 && sleep 0.3 && look.py changed
+0x2e0000c`, then read only the printed path. Do not read a full image again
+when `changed=no`. If a dialog opened, list windows and capture the new small
+window directly. Use `look.py desktop` when checking that the overlay label is
+above both native Wayland and Xwayland windows.
+
+Measured here: raw `import -window` is 0.03-0.10 s; `look.py window` about 0.09 s
+and `look.py changed` about 0.2 s including diff. Capture is not the bottleneck;
+the number of round trips and image pixels/tokens are. A 1625x1000 window at
+1100x677 removes about 2.2x pixels; a 600x250 crop removes about 10x versus the
+full window; small diff crops remove much more. Use crops or `changed` for
+verification and a full view only for layout.
+
+## OCR and self-check
+
+OCR is optional and supplementary: it helps locate or verify a text label
+without reading the image yourself, but it is not a replacement for visual
+layout understanding. Use it when text is known and a coordinate lookup is
+enough.
+
+`scripts/ocr.py` uses the bundled Tesseract 5.5.6 runtime under
+`vendor/tesseract/` first (a Linux x86_64 Fedora build with its own libraries
+and language data), then falls back to a `tesseract` binary on `PATH` when the
+bundled runtime is absent. `scripts/ocr.py --version` reports the version and
+whether `source=bundled` or `source=system` was selected.
+
+- `ocr.py image PATH [--lang LANG] [--psm N] [--min-conf 0..100] [--json]`
+  prints word and line boxes. Defaults are `eng+rus` when both language packs
+  are available, `--psm 11` (sparse text) and `--min-conf 30`. Coordinates are
+  in pixels of the source image; when that image is the current `ui.py shot`
+  view, pass the printed center to `ui.py click-pixel PX PY`.
+- `ocr.py find TEXT [--image PATH] [--lang LANG] [--psm N] [--min-conf N]
+[--contains] [--index N] [--json]` finds text case-insensitively (exact
+  match first, then substring fallback; `--contains` forces substring) and
+  prints the click center. It looks up text without requiring you to read the
+  image. If several candidates match, it prints numbered candidates and exits
+  nonzero until `--index N` selects one. Explicit `--image PATH` wins. When
+  `--image` is omitted, `find` resolves the image in this order:
+  1. `COMPUTER_USE_IMAGE` if set.
+  2. Otherwise, if `OPENCODE_SESSION_ID` is set, the `path` field in
+     `/tmp/opencode/computer-use/last-ui-<sha256[:16]>.json` if it is an
+     existing file. After `ui.py shot`, `ocr.py find "Save"` therefore uses
+     that last shot without needing an image path.
+  3. Otherwise, the newest existing `.jpg` or `.png` directly under
+     `/tmp/opencode/computer-use/` by mtime.
+     If none is found it exits nonzero and tells you to pass `--image PATH`, set
+     `COMPUTER_USE_IMAGE`, or run `ui.py shot` first. `look.py` prints its unique
+     `path=...` (for example `look-<pid>.jpg`), which can be passed explicitly.
+- OCR boxes are in image pixels, not root coordinates. For a scaled or cropped
+  `look.py` image, convert with the printed mapping before using
+  `cursorctl.py` or `xwin`; `ui.py click-pixel` handles the mapping itself for
+  the last `ui.py shot` image.
+
+`scripts/doctor.py` is the environment self-check. Run it after environment,
+KDE/KWin, driver or skill updates. It uses only the Python standard library
+plus optional gi/Atspi and checks: Wayland environment and socket; required
+Wayland protocols via `wayland-info`; KWin ScreenShot2 D-Bus availability;
+required helper binaries and optional scripts; the overlay binary basename
+(`xwaylandvideobridge`); `look.py desktop` capture time, child RSS and that no
+Spectacle process was spawned; an ephemeral overlay cursor daemon start, label
+and clean socket/process shutdown; bundled Tesseract version and a tiny OCR
+smoke test; and AT-SPI availability. It prints one `PASS`, `WARN` or `FAIL`
+line per check and a `SUMMARY` line. `WARN` is non-fatal (for example optional
+AT-SPI unavailable or a non-bundled Tesseract), while `FAIL` makes the command
+exit nonzero and should be fixed before relying on the helper.
+
+## Working loop
+
+1. Prefer `ui.py shot` (auto active X11 window or full desktop), read the
+   printed image path, then `ui.py click-pixel PX PY` and read only the diff if
+   it changed. Use `ui.py find TEXT` for accessible apps to avoid vision.
+2. If using lower-level helpers, list windows and identify the exact window ID,
+   title, size and origin; capture with `look.py window <id>` or `look.py
+desktop`, and read the printed coordinate mapping.
+3. Compute coordinates using the printed mapping. When fonts or DPI change,
+   every coordinate scales; a crop prints its own offset and scale.
+4. Act, wait a bounded moment, list windows again in case a modal child opened,
+   then capture and read the new top window. `ui.py` detects a new active X11
+   window and prints `new-window ...` automatically on post-shot.
+5. If a button appears inert, check for a modal child blocking the parent,
+   whether the list row is actually selected, whether a required field is
+   filled, and where keyboard focus is. Try keyboard activation or AT-SPI
+   before repeating the same click.
+6. Keep temporary scripts, screenshots and evidence under `/tmp/opencode/` in a
+   task-specific directory. Do not paste raw logs into the conversation.
+
+## Wine and Proton specifics
+
+- Launch a Proton/Wine app in a dedicated prefix with
+  `STEAM_COMPAT_DATA_PATH=<prefix>` and
+  `STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam` via
+  `.../GE-Proton11-18-x86_64/proton run <exe>`. Do not start Steam. `Z:` maps
+  Linux `/`, so `Z:\home\...` is the user's home.
+- **Readable UI font:** Wine may render tiny aliased text. Add
+  `HKCU\Software\Wine\Fonts\Replacements` entries mapping `MS Shell Dlg`,
+  `MS Shell Dlg 2`, `Tahoma`, `Segoe UI`, `Segoe UI Semibold`, `MS Sans Serif`,
+  `Microsoft Sans Serif`, `Arial`, `Helvetica`, `Verdana` to `Noto Sans`; set
+  `HKCU\Control Panel\Desktop\LogPixels=120` and
+  `HKCU\Control Panel\WindowMetrics\AppliedDPI=120`. Restart the app. Windows
+  grow about 1.25x; recompute all coordinates.
+- Qt/Wine `Select Folder` dialogs: select the target folder in the parent
+  folder's **right-hand list** before activating `Open`; entering an empty
+  folder and clicking `Open` may do nothing. A picker cannot accept an empty or
+  invalid folder for apps that validate it. For Mod Organizer 2, a downloaded
+  game support plugin plus isolated registry/fake-Steam entries can make a game
+  appear installed without touching the real installation.
+- Never run a third-party game plugin blindly against a real game folder. MO2's
+  Stalker 2 basic plugin creates `~mods` inside the game folder in its stock
+  `initializeProfile`; patch or skip that in a reference install, or use a
+  dummy path, and compare the real folder against a baseline before and after.
+- A Qt modal child blocks input to its parent: always inspect the window list
+  for new top-level windows such as `Select Folder`, `Unrecognized game`,
+  `Category Setup`, `Show tutorial?`, `Register?` before continuing.
+- Closing or restarting Wine: use the app's Cancel/Exit or terminate only the
+  `proton run` process tree in that prefix; verify with `pgrep` and window list.
+
+## Helper scripts
+
+Run scripts from this skill's `scripts/` directory. Run `scripts/build.sh` once
+if `xwin`, `kwinpointer` or `xwaylandvideobridge` is missing; it compiles all
+three helpers and removes any stale `cursor-daemon` binary.
+
+```
+# primary high-level workflow (state, mapping, click, diff in one helper)
+ui.py shot
+ui.py click-pixel 300 160
+ui.py click-pixel 300 160 --double --no-shot
+ui.py click-at 900 500 --button left
+ui.py find "OKTOUCH" --app zenity --shot
+ui.py windows
+ui.py active
+
+# AT-SPI directly
+ax.py apps
+ax.py list --app zenity --role button
+ax.py click OKTOUCH --app zenity
+
+# separate click-through overlay cursor (shared pointer stays still)
+cursorctl.py status
+cursorctl.py move 1200 700 160
+cursorctl.py click
+cursorctl.py clickat 0x2e0000c 105 12 140
+cursorctl.py label "S2MM: continuation"
+CURSOR_IDLE_SECONDS=5 cursorctl.py move 1200 700 160
+cursorctl.py hide
+cursorctl.py show
+cursorctl.py quit
+
+# shared-pointer fallback (moves the real Wayland pointer)
+kwinpointer pos
+kwinpointer move 1200 700 160
+kwinpointer click 272
+kwinpointer double 272
+
+# keyboard
+ukey.py enter
+ukey.py leftshift-tab
+ukey.py leftalt-o
+
+# fast vision
+look.py window 0x2e00004
+look.py window 0x2e00004 --crop 300,200,500,300
+look.py changed 0x2e00004
+look.py changed desktop
+look.py desktop
+
+# OCR (optional; coordinates are image pixels; no --image uses last ui.py shot)
+ocr.py --version
+ocr.py find "Save"
+ocr.py find "Save" --image <printed-path>
+ocr.py image <printed-path>
+ocr.py find "Save" --image <printed-path> --index 0
+
+# environment self-check (needs WAYLAND_DISPLAY and XDG_RUNTIME_DIR)
+doctor.py
+
+# silent X11/Xwayland controls and window metadata
+xwin list
+xwin active
+xwin hittest 900 500
+xwin info 0x2e00004
+xwin activate 0x2e00004
+xwin click 0x2e00004 300 160
+xwin click 0x2e00004 300 160 button=1 count=2
+xwin type 0x2e00004 "z:\tmp\opencode\game"
+```
+
+`cursorctl.py` auto-starts `xwaylandvideobridge` for the current session and
+prints concise status. The label shows the agent name and the OpenCode session
+title (Cyrillic/UTF-8 is supported); if the title is missing or empty it falls
+back to the session id. `--label TEXT`, `COMPUTER_USE_LABEL` and
+`cursorctl.py label TEXT` override the title, and long labels are ellipsized
+with Pango to fit the compact pill. The color is deterministic from the session
+hash, so the same session keeps its color and different sessions get different
+colors. Each session has a separate socket and overlay, so multiple agents can
+show their own cursors at once. `clickat` moves the overlay and sends the click
+through `xwin` without moving the shared system pointer; for a click that must
+reach a native Wayland surface use keyboard input or `kwinpointer`. The overlay
+auto-hides after 15 seconds of inactivity by default; `--idle SECONDS` or
+`CURSOR_IDLE_SECONDS` changes the timeout, and any new action re-shows it.
+The daemon binary is deliberately named `xwaylandvideobridge` so KWin reports
+that resourceClass and Snowhush's window filter excludes the overlay; do not
+rename it.
+
+`ui.py` is the primary workflow: it maps view pixels from the last shot,
+chooses X11 `xwin click` when an X11 window is present, and otherwise uses the
+borrowed-pointer fallback (save pointer, hide overlay, KWin fake input
+move/click, restore pointer, re-show overlay and pulse). It prints concise
+metadata and changed diff results; use `--no-shot` to skip the post-click
+capture. `ax.py` handles AT-SPI accessibility; its click matches prefer
+click/press/activate/toggle actions and interactive roles. `kwinpointer` uses
+KDE `org_kde_kwin_fake_input` v6; its real cursor moves and clicks so the user
+can watch. `ukey.py` creates a short-lived virtual keyboard; keys go to the
+currently focused Wayland window, so activate the intended window first. In
+Wine file dialogs, clicking a text field or clearing it can clear the list
+selection.
+
+## Traps observed here
+
+- NEVER run Spectacle for screenshots on this machine: a full-screen capture
+  was observed using 23 GB anonymous RSS and triggering the kernel OOM killer,
+  killing the whole OpenCode process group. Always use `look.py desktop` for
+  the full desktop and `look.py window` for X windows.
+- `xprop _NET_CLIENT_LIST` shows managed top-level windows only; a recursive
+  `XQueryTree` can confirm hidden mapped dialogs. A title may stay unchanged
+  while another modal opens.
+- Synthetic `ButtonPress`/`ButtonRelease` needs local `x`, `y` and proper root
+  coordinates; include `Button1Mask` in release state. Missing state can make a
+  button inert.
+- In a folder picker, field focus and list selection are separate; do not click
+  the `File name` field after selecting a folder row. Use the focused `Open`
+  button via keyboard.
+- A gray highlighted row is still selected when focus moved away; verify with
+  the file name/path field or the resulting action.
+- Empty fake executables can be rejected by application validation. For a
+  harmless dummy game use a real executable copy when needed.
+- Restarting the app resets window IDs and often window position.
+- Background shell commands that hang on a dead X window must be terminated by
+  their own PID; do not start another copy or poll them.
+- Check every tab and dialog of a new app before reporting status; a screenshot
+  taken in the same command as a click may show the old screen.
+- `look.py changed` reports a large bbox when focus/active styling changes (for
+  example after a window gains focus); it then uses a scaled full view. State is
+  keyed by XID, so restarting an app starts a fresh baseline.
+- `kwinpointer` moves the shared system cursor. If the user moves the mouse at
+  the same time, re-check `kwinpointer pos` before clicking; do not race.
+- `look.py` metadata mapping uses image pixels in the saved view, not native
+  window pixels when `scale != 1`; convert before calling `cursorctl.py move`,
+  `cursorctl.py clickat` or `xwin`.
+- The compact overlay surface is about 264x58, hotspot/arrow tip `(30,28)`.
+  The click pulse ring expands to about 16px radius around the tip and stays
+  inside the surface without clipping. Long session titles are ellipsized at
+  the pill edge.
+- The overlay daemon binary must stay named `scripts/xwaylandvideobridge`:
+  KWin derives resourceClass from the executable basename, and Snowhush's
+  `invisible(window)` filter ignores that class so the cursor does not appear
+  in Snowhush's window list.
+- The overlay auto-hides after 15 seconds idle by default. Use
+  `CURSOR_IDLE_SECONDS=1` or `--idle 1` for short tests; `move`, `click`,
+  `clickat`, `show` and `label` re-show it and reset the timer, while `hide`
+  hides it manually and `quit` destroys the daemon.
+- `cursorctl.py click` only animates the overlay pulse; it does not click an
+  application. Use `cursorctl.py clickat` for an X11/Xwayland/Wine click or
+  `kwinpointer click` for a shared-pointer click.
+- The overlay is click-through and never receives pointer or keyboard input;
+  it stays above native Wayland and Xwayland windows. A native Wayland app
+  click cannot be sent through `xwin`, so use keyboard or `kwinpointer` there.
+- `cursorctl.py` auto-starts one daemon per session socket. Use `--session` to
+  target another session; use `quit` to remove that session's socket and stop
+  its daemon. Stale sockets are removed by the daemon on startup.
+- `kwinpointer pos` is the read-only check for the shared system pointer; the
+  overlay cursor does not change those coordinates. `ui.py` borrowed-pointer
+  clicks briefly move the shared pointer and restore it before returning.
+- GTK4 X11 apps (for example zenity 4.x with `GDK_BACKEND=x11`) use XI2 and
+  ignore core synthetic `XSendEvent` button events from `xwin click`. For such
+  apps use AT-SPI (`ui.py find` / `ax.py`) or the borrowed-pointer path; Xaw,
+  Qt/Wine and other core-X11 windows respond to `xwin click`, which targets the
+  deepest child window under the point. Xaw/Xt apps such as xmessage need that
+  child targeting.
+- On this KDE/Wayland setup AT-SPI screen extents often report `0,0` (window
+  extents can still be valid relative to the window), so `ui.py find` skips
+  overlay placement when extents look invalid but still performs the AT-SPI
+  action; the shared pointer is not moved by AT-SPI actions.
+- `ui.py shot` state is keyed per session under `/tmp/opencode/computer-use/`
+  and is updated after post-click captures. `look.py changed desktop` keeps
+  its own baseline at `/tmp/opencode/computer-use/state/desktop.png`.

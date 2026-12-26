@@ -1,0 +1,261 @@
+# computer-use-kit
+
+Standalone AI/OpenCode computer-use toolkit for KDE Plasma 6 Wayland,
+including XWayland and Wine/Proton windows. It packages a reusable skill,
+helper scripts and a small C overlay daemon into one portable repository.
+
+The toolkit is for desktop GUI tasks that have no usable CLI or API: inspect
+or screenshot an app window, click controls, type text, operate dialogs and
+verify the result with minimal vision round trips.
+
+## Features
+
+- Visible per-session labeled overlay cursor: a click-through layer-shell
+  arrow and pill showing the agent name and OpenCode session title. Each
+  session gets its own colored overlay, Unix socket and daemon state.
+- `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`, `find`,
+  `windows` and `active`. It maps image pixels to root coordinates, keeps
+  per-session state and chooses a silent X11 click or the borrowed-pointer
+  fallback.
+- Fast KWin ScreenShot2 vision through `look.py`: desktop and X11 window
+  captures, detail crops and changed-region diffs without launching an
+  external compositor screenshot tool.
+- OCR through `ocr.py`: bundled Tesseract with `image`, `find` and
+  `--version`, default `eng+rus` and `--psm 11`.
+- AT-SPI semantic clicks through `ax.py` and `ui.py find`.
+- X11 hit-testing and silent `XSendEvent` controls through `xwin`, plus the
+  KWin fake-input borrowed-pointer fallback for native Wayland surfaces.
+- Keyboard input through `ukey.py` using `/dev/uinput`.
+- Environment self-check through `doctor.py`.
+
+## Tested environment
+
+- Fedora 45
+- KDE Plasma 6.8.4 / KWin 6.8.4
+- KDE Wayland session (`WAYLAND_DISPLAY=wayland-1`)
+- OpenCode
+
+Other KDE Plasma 6 Wayland systems with the required protocols and D-Bus
+interfaces should work, but this is the tested baseline.
+
+## Requirements and dependencies
+
+A Linux x86_64 desktop running KDE Plasma 6 on Wayland, with KWin exposing:
+
+- `org.kde.KWin.ScreenShot2` over session D-Bus
+- `org_kde_kwin_fake_input` version 6
+- `zwlr_layer_shell_v1`
+- XWayland for X11 windows, hit-testing and `xwin` controls
+
+Build dependencies:
+
+- `cc`, `pkg-config`
+- `wayland-client` development files
+- `libX11` and `libXtst` development files
+- `cairo` and `pangocairo` development files
+
+Runtime dependencies:
+
+- Python 3 with standard library
+- Pillow (`PIL`) for `look.py` image processing
+- PyGObject (`gi`) with GIO for KWin ScreenShot2 capture
+- Optional PyGObject AT-SPI support for `ax.py` and `ui.py find`
+- ImageMagick `import` for X11 window capture fallback
+- `wayland-info`, `gdbus` and a session D-Bus environment for `doctor.py`
+- `/dev/uinput` write access for `ukey.py` (optional)
+- Bundled `skill/vendor/tesseract/` runtime; the system supplies `libc`,
+  `libstdc++`, `libm`, `libgcc_s`, `libcurl.so.4` and `libleptonica.so.6`
+- A system `tesseract` on `PATH` is an optional fallback when the bundled
+  runtime is unavailable
+
+## Installation
+
+```sh
+git clone https://github.com/eugene-reim/computer-use-kit.git computer-use-kit
+cd computer-use-kit
+./install.sh
+```
+
+`install.sh` builds the helper binaries with `skill/scripts/build.sh` and
+symlinks the skill into `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/computer-use`.
+It refuses to replace an existing non-symlink directory at that path. The
+symlink lets OpenCode load the skill directly from this repository. Generated
+binary files stay on disk but are ignored by git.
+
+Verify the environment after installation:
+
+```sh
+skill/scripts/doctor.py
+```
+
+## Quick start
+
+Run commands from `skill/scripts/` or prefix them with that path. Use a
+scratch directory under `/tmp/opencode/` for task screenshots and evidence.
+
+```sh
+# High-level workflow: capture, map pixels, click, capture diff
+./ui.py shot
+./ui.py click-pixel 300 160
+./ui.py find "OK" --app zenity
+./ui.py windows
+./ui.py active
+
+# Look helpers (each capture prints its unique path=...)
+./look.py desktop
+./look.py window 0x2e00004
+./look.py changed desktop
+
+# OCR (coordinates are image pixels; no --image uses the last ui.py shot)
+./ocr.py --version
+./ocr.py find "Save"
+./ocr.py find "Save" --image /path/printed/by/look-or-ui.jpg
+
+# Overlay cursor control
+./cursorctl.py status
+./cursorctl.py move 1200 700 160
+./cursorctl.py clickat 0x2e0000c 105 12 140
+./cursorctl.py quit
+
+# Self-check
+./doctor.py
+```
+
+## Architecture and file map
+
+```text
+.
+|-- AGENTS.md
+|-- LICENSE
+|-- README.md
+|-- .gitignore
+|-- install.sh
+`-- skill/
+    |-- SKILL.md
+    |-- scripts/
+    |   |-- build.sh
+    |   |-- ui.py
+    |   |-- look.py
+    |   |-- cursorctl.py
+    |   |-- cursor-daemon.c
+    |   |-- ax.py
+    |   |-- ocr.py
+    |   |-- doctor.py
+    |   |-- xwin.c
+    |   |-- kwinpointer.c
+    |   |-- ukey.py
+    |   |-- fake-input.xml
+    |   |-- fake-input-protocol.c
+    |   |-- fake-input-client-protocol.h
+    |   |-- wlr-layer-shell-unstable-v1.xml
+    |   |-- wlr-layer-shell-unstable-v1-protocol.c
+    |   `-- wlr-layer-shell-unstable-v1-client-protocol.h
+    `-- vendor/
+        `-- tesseract/
+```
+
+- `skill/SKILL.md`: full operational playbook loaded by OpenCode; read this
+  before GUI work.
+- `skill/scripts/ui.py`: primary stateful workflow. Keeps per-session state in
+  `/tmp/opencode/computer-use/last-ui-<hash>.json`, maps view pixels to root
+  coordinates, selects X11 silent clicks or the borrowed-pointer fallback, and
+  reports post-action diffs.
+- `skill/scripts/look.py`: fast KWin ScreenShot2 desktop capture and X11
+  window capture, crop and changed-region diff. Prints a metadata line with
+  root origin, crop, view size, scale and mapping.
+- `skill/scripts/cursorctl.py`: client for the per-session overlay daemon.
+  Commands include `status`, `show`, `hide`, `move`, `click`, `clickat`,
+  `label` and `quit`.
+- `skill/scripts/cursor-daemon.c`: overlay daemon source. `build.sh` compiles
+  it to `skill/scripts/xwaylandvideobridge`. The binary must keep that
+  basename; see safety notes.
+- `skill/scripts/ax.py`: AT-SPI accessibility helper with `apps`, `list` and
+  `click`.
+- `skill/scripts/ocr.py`: OCR helper wrapping the bundled Tesseract runtime
+  with `image`, `find` and `--version`. When `--image` is omitted, `find`
+  resolves `COMPUTER_USE_IMAGE`, then the current `OPENCODE_SESSION_ID`
+  `last-ui-<hash>.json` shot path if it exists, then the newest `.jpg`/`.png`
+  directly under `/tmp/opencode/computer-use/`; otherwise it exits with an
+  actionable error.
+- `skill/scripts/doctor.py`: environment self-check that reports `PASS`,
+  `WARN` and `FAIL` lines and exits nonzero on failures.
+- `skill/scripts/xwin.c`: X11 window metadata, hit-testing, activation and
+  silent window-local clicks/keys.
+- `skill/scripts/kwinpointer.c`: KDE fake-input helper to inspect and move or
+  click the shared system pointer.
+- `skill/scripts/ukey.py`: short-lived `/dev/uinput` virtual keyboard helper.
+- `skill/scripts/fake-input.xml` and
+  `skill/scripts/wlr-layer-shell-unstable-v1.xml`: protocol definitions with
+  their checked-in generated C/H protocol bindings.
+- `skill/scripts/build.sh`: compiles `xwin`, `kwinpointer` and
+  `xwaylandvideobridge`, and removes any stale `cursor-daemon` binary.
+- `skill/vendor/tesseract/`: bundled Tesseract 5.5.6 runtime for Linux x86_64
+  (Fedora build), shared library, `eng`/`rus` traineddata, configs, README and
+  Apache-2.0 LICENSE.
+
+## Safety and limitations
+
+- **Wayland security model.** Wayland clients cannot globally capture or
+  inject input. This toolkit relies on KWin ScreenShot2 over D-Bus for desktop
+  capture, the layer-shell protocol for the overlay, KWin fake input for the
+  shared pointer, XWayland/X11 for X11 window controls, AT-SPI where apps
+  expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
+  synthetic events.
+- **Borrowed pointer restores position.** The separate overlay cursor never
+  moves the shared system pointer. When a click must reach a native Wayland
+  surface, `ui.py` briefly borrows the shared pointer: it saves the position
+  with `kwinpointer pos`, hides the overlay, moves and clicks through KWin
+  fake input, restores the saved pointer position, then re-shows the overlay.
+  Do not race the user's own mouse; move only for the task and do not click
+  destructive controls without approval.
+- **X11 GTK4 limitation.** GTK4 X11 apps (for example zenity 4.x with
+  `GDK_BACKEND=x11`) use XI2 and ignore core synthetic `XSendEvent` button
+  events from `xwin click`. Use AT-SPI (`ui.py find` or `ax.py`), the
+  borrowed-pointer path or keyboard input for those apps.
+- **AT-SPI limitations.** Electron/OpenCode may need accessibility enabled to
+  expose a useful tree; Wine apps expose no useful AT-SPI tree here. On this
+  KDE/Wayland setup AT-SPI screen extents often report `0,0`, so `ui.py find`
+  skips overlay placement when extents look invalid while still invoking the
+  action. Ambiguous matches list candidates and require `--index`.
+- **Never launch Spectacle.** A background full-screen Spectacle capture was
+  observed consuming 23 GB anonymous RSS, triggering the kernel OOM killer
+  and killing the whole OpenCode process group. Always use `look.py desktop`
+  (KWin ScreenShot2) for desktop capture and `look.py window` for X windows.
+- **Snowhush naming requirement.** The overlay daemon binary must stay named
+  `skill/scripts/xwaylandvideobridge`. KWin derives the overlay resourceClass
+  from the executable basename, and Snowhush's `invisible(window)` filter
+  excludes that class so the overlay does not appear in Snowhush's window
+  list. Do not rename the binary.
+- **Wine and Proton notes.** Do not start Steam. Use an isolated `WINEPREFIX`
+  or `STEAM_COMPAT_DATA_PATH` and scratch paths under `/tmp/opencode/`. Wine
+  may render tiny aliased UI text; font replacements and `LogPixels=120` can
+  make it readable, but windows grow about 1.25x so recompute coordinates. A
+  modal child can block its parent; check the window list for new dialogs
+  before continuing. Do not run third-party game plugins blindly against a
+  real game folder.
+- **No game, Steam or profile edits.** Never modify original game files,
+  Steam appmanifests, Lutris configuration or real profiles. If a task must
+  inspect a real game folder, compare metadata before and after. Do not start
+  Steam or the real game for a GUI reference task. Close only windows and
+  processes you started, and clean scratch daemons, sockets and dialogs.
+- **OCR is supplementary.** OCR is optional and helps locate or verify known
+  text without reading an image, but it does not replace visual layout
+  understanding. OCR boxes are in source-image pixels; convert with the
+  printed mapping unless using the last `ui.py shot` image with
+  `ui.py click-pixel`. When `--image` is omitted, `ocr.py find` resolves
+  `COMPUTER_USE_IMAGE`, then the current `OPENCODE_SESSION_ID` last
+  `ui.py shot` state path if that file exists, then the newest `.jpg`/`.png`
+  under `/tmp/opencode/computer-use/`; if nothing exists it tells you to pass
+  `--image PATH`, set `COMPUTER_USE_IMAGE`, or run `ui.py shot` first. The
+  bundled Tesseract is a Linux x86_64 Fedora build with PATH fallback.
+- **uinput permissions.** `ukey.py` needs write access to `/dev/uinput`.
+  Keys go to the currently focused window, so activate the intended window
+  first and verify focus with a screenshot.
+
+## License
+
+This project is released under the MIT License; see `LICENSE`.
+
+The bundled Tesseract runtime under `skill/vendor/tesseract/` is licensed
+under the Apache License 2.0. See `skill/vendor/tesseract/LICENSE` and
+`skill/vendor/tesseract/README`.

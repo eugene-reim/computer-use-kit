@@ -1,0 +1,45 @@
+Bundled Tesseract OCR runtime for computer-use.
+
+Purpose
+-------
+scripts/ocr.py uses this bundled runtime first so OCR works without root,
+dnf, or a system tesseract binary. No system files are modified. The system
+still supplies libc, libstdc++, libm, libgcc_s, libcurl.so.4 and
+libleptonica.so.6 (already present on the target desktop).
+
+Contents
+--------
+bin/tesseract                         Tesseract 5.5.6 CLI (x86_64)
+lib/libtesseract.so.5.5.6             shared library (DT_NEEDED: libtesseract.so.5.5)
+lib/libtesseract.so.5.5 -> ...5.5.6   SONAME symlink
+tessdata/eng.traineddata              English LSTM model (tessdata 4.1.0)
+tessdata/rus.traineddata              Russian LSTM model (tessdata 4.1.0)
+tessdata/configs/                     CLI configs, including tsv
+tessdata/tessconfigs/                 helper tessconfigs
+LICENSE                               Apache License 2.0 (Tesseract)
+
+Source packages
+---------------
+Extracted from Fedora 45 RPMs (no installation performed):
+  tesseract-5.5.6-1.fc45.x86_64.rpm          (bin/tesseract)
+  tesseract-libs-5.5.6-1.fc45.x86_64.rpm     (lib/libtesseract.so.5.5.6)
+  tesseract-common-5.5.6-1.fc45.noarch.rpm   (configs, tessconfigs, LICENSE)
+  tesseract-langpack-eng-4.1.0-13.fc45.noarch.rpm
+  tesseract-langpack-rus-4.1.0-13.fc45.noarch.rpm
+
+License
+-------
+Tesseract OCR is licensed under the Apache License 2.0; see LICENSE.
+The eng/rus traineddata language packs are also distributed under the
+Apache License 2.0 by the Tesseract OCR project.
+
+Runtime environment
+-------------------
+scripts/ocr.py invokes the bundled binary from any working directory with:
+  LD_LIBRARY_PATH=<vendor>/lib (prepended to any existing value)
+  TESSDATA_PREFIX=<vendor>/tessdata
+  --tessdata-dir <vendor>/tessdata
+Manual check:
+  LD_LIBRARY_PATH=<vendor>/lib TESSDATA_PREFIX=<vendor>/tessdata \
+    <vendor>/bin/tesseract --version
+Do not copy these files into system paths; keep them inside this skill.

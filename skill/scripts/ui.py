@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""High-level UI action helper for the computer-use skill.
+
+Primary workflow: ui.py shot -> Read image -> ui.py click-pixel PX PY.
+State is kept per session in /tmp/opencode/computer-use/last-ui-<hash>.json.
+
+Commands:
+  ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]
+  ui.py click-pixel PX PY [--button left|right|middle] [--double] [--no-shot] [--shot]
+  ui.py click-at X Y [--button left|right|middle] [--double] [--no-shot] [--shot]
+  ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains] [--shot]
+  ui.py windows
+  ui.py active
+All commands accept --session ID before or after the command.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+LOOK = SCRIPT_DIR / "look.py"
+XWIN = SCRIPT_DIR / "xwin"
+CURSORCTL = SCRIPT_DIR / "cursorctl.py"
+KWINPOINTER = SCRIPT_DIR / "kwinpointer"
+AX = SCRIPT_DIR / "ax.py"
+WORK_DIR = Path("/tmp/opencode/computer-use")
+BUTTON_X = {"left": 1, "middle": 2, "right": 3}
+BUTTON_KWIN = {"left": 272, "right": 273, "middle": 274}
+META_RE = re.compile(
+    r"path=(\S+)\s+root=\((-?\d+),(-?\d+)\)\s+full=(\d+)x(\d+)\s+"
+    r"crop=\((-?\d+),(-?\d+),(\d+),(\d+)\)\s+view=(\d+)x(\d+)\s+"
+    r"scale=([0-9.]+)"
+)
+
+
+class UIError(Exception):
+    pass
+
+
+def run(args, timeout=30, check=True):
+    cmd = [str(a) for a in args]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise UIError("timeout after %ss: %s" % (timeout, Path(cmd[0]).name))
+    except OSError as e:
+        raise UIError("cannot run %s: %s" % (Path(cmd[0]).name, e))
+    if check and res.returncode != 0:
+        msg = res.stderr.strip() or res.stdout.strip() or ("exit %d" % res.returncode)
+        raise UIError("%s failed: %s" % (Path(cmd[0]).name, msg))
+    return res
+
+
+def state_path(session):
+    digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
+    return WORK_DIR / ("last-ui-%s.json" % digest)
+
+
+def load_state(session):
+    p = state_path(session)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text())
+        if isinstance(data, dict) and data.get("source") in ("window", "desktop"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_state(session, state):
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    p = state_path(session)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    os.replace(tmp, p)
+
+
+def parse_look_meta(text):
+    m = META_RE.search(text or "")
+    if not m:
+        return None
+    return {
+        "path": m.group(1),
+        "root_x": int(m.group(2)), "root_y": int(m.group(3)),
+        "full_w": int(m.group(4)), "full_h": int(m.group(5)),
+        "crop_x": int(m.group(6)), "crop_y": int(m.group(7)),
+        "crop_w": int(m.group(8)), "crop_h": int(m.group(9)),
+        "view_w": int(m.group(10)), "view_h": int(m.group(11)),
+        "scale": float(m.group(12)),
+    }
+
+
+def make_state(source, xid, meta, session):
+    st = dict(meta)
+    st["source"] = source
+    st["xid"] = xid
+    st["session"] = session
+    st["updated"] = int(time.time())
+    return st
+
+
+def xid_text(xid):
+    return ("0x%x" % int(xid)) if xid else "none"
+
+
+def format_meta(st):
+    return (
+        "path=%s root=(%d,%d) full=%dx%d crop=(%d,%d,%d,%d) "
+        "view=%dx%d scale=%.6f "
+        "mapping=root_x+crop_x+px/scale,root_y+crop_y+py/scale "
+        "source=%s xid=%s"
+        % (
+            st.get("path", ""), st.get("root_x", 0), st.get("root_y", 0),
+            st.get("full_w", 0), st.get("full_h", 0),
+            st.get("crop_x", 0), st.get("crop_y", 0),
+            st.get("crop_w", 0), st.get("crop_h", 0),
+            st.get("view_w", 0), st.get("view_h", 0),
+            float(st.get("scale", 1.0)), st.get("source", ""),
+            xid_text(st.get("xid")),
+        )
+    )
+
+
+def active_xid():
+    res = run([XWIN, "active"], timeout=5, check=False)
+    if res.returncode != 0:
+        return None
+    tok = res.stdout.strip().split()
+    if not tok or tok[0] == "none":
+        return None
+    try:
+        return int(tok[0], 0)
+    except ValueError:
+        return None
+
+
+def capture_window(session, xid, max_width=None, out=None):
+    cmd = [LOOK, "window", str(xid)]
+    if max_width:
+        cmd += ["--max-width", str(max_width)]
+    if out:
+        cmd += ["--out", out]
+    res = run(cmd, timeout=30)
+    meta = parse_look_meta(res.stdout)
+    if not meta:
+        raise UIError("look.py window returned no metadata: %s" % res.stdout.strip())
+    st = make_state("window", int(xid), meta, session)
+    save_state(session, st)
+    return st
+
+
+def capture_desktop(session, max_width=None, out=None):
+    cmd = [LOOK, "desktop"]
+    if max_width:
+        cmd += ["--max-width", str(max_width)]
+    if out:
+        cmd += ["--out", out]
+    res = run(cmd, timeout=30)
+    meta = parse_look_meta(res.stdout)
+    if not meta:
+        raise UIError("look.py desktop returned no metadata: %s" % res.stdout.strip())
+    st = make_state("desktop", None, meta, session)
+    save_state(session, st)
+    return st
+
+
+def cmd_shot(args, session):
+    max_width = args.max_width
+    if args.window:
+        try:
+            xid = int(args.window, 0)
+        except ValueError:
+            raise UIError("--window must be a window id such as 0x2e0000c")
+        st = capture_window(session, xid, max_width or 1100, args.out)
+    elif args.full:
+        st = capture_desktop(session, max_width or 1280, args.out)
+    else:
+        xid = active_xid()
+        if xid:
+            st = capture_window(session, xid, max_width or 1100, args.out)
+        else:
+            st = capture_desktop(session, max_width or 1280, args.out)
+    print(format_meta(st))
+    return 0
+
+
+def cursorctl(session, *args, timeout=15, check=True):
+    return run([CURSORCTL, "--session", session] + list(args),
+               timeout=timeout, check=check)
+
+
+def overlay_move_pulse(session, x, y):
+    cursorctl(session, "move", str(int(x)), str(int(y)), "120")
+    cursorctl(session, "click")
+
+
+def kwin_pos():
+    res = run([KWINPOINTER, "pos"], timeout=5)
+    parts = res.stdout.strip().split()
+    if len(parts) < 2:
+        raise UIError("kwinpointer pos returned %r" % res.stdout.strip())
+    try:
+        return int(round(float(parts[0]))), int(round(float(parts[1])))
+    except ValueError:
+        raise UIError("kwinpointer pos returned %r" % res.stdout.strip())
+
+
+def borrowed_pointer_click(session, x, y, button, count):
+    saved = kwin_pos()
+    run([CURSORCTL, "--session", session, "hide"], timeout=15, check=False)
+    try:
+        run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"], timeout=10)
+        time.sleep(0.18)
+        code = BUTTON_KWIN[button]
+        if count >= 2:
+            run([KWINPOINTER, "click", str(code)], timeout=10)
+            time.sleep(0.08)
+            run([KWINPOINTER, "click", str(code)], timeout=10)
+        else:
+            run([KWINPOINTER, "click", str(code)], timeout=10)
+    finally:
+        run([KWINPOINTER, "move", str(saved[0]), str(saved[1]), "0"],
+            timeout=10, check=False)
+        time.sleep(0.05)
+        run([CURSORCTL, "--session", session, "move", str(int(x)),
+             str(int(y)), "0"], timeout=15, check=False)
+        run([CURSORCTL, "--session", session, "click"], timeout=15, check=False)
+    return saved
+
+
+def hittest(x, y):
+    res = run([XWIN, "hittest", str(int(x)), str(int(y))],
+              timeout=5, check=False)
+    if res.returncode != 0:
+        raise UIError("xwin hittest failed: %s" % res.stderr.strip())
+    line = res.stdout.strip()
+    if not line or line == "none":
+        return None
+    m = re.match(
+        r"^(0x[0-9a-fA-F]+) root=(-?\d+),(-?\d+) local=(-?\d+),(-?\d+) "
+        r"geom=(\d+)x(\d+) name=(.*) wmclass=(.*)$", line)
+    if not m:
+        return None
+    return {
+        "xid": int(m.group(1), 16),
+        "root_x": int(m.group(2)), "root_y": int(m.group(3)),
+        "local_x": int(m.group(4)), "local_y": int(m.group(5)),
+        "width": int(m.group(6)), "height": int(m.group(7)),
+        "name": m.group(8), "wmclass": m.group(9),
+    }
+
+
+def emit_changed_result(session, res_stdout, source, xid):
+    lines = [ln for ln in res_stdout.strip().splitlines() if ln.strip()]
+    changed_line = next((ln for ln in lines if ln.startswith("changed=")), "")
+    meta = parse_look_meta(res_stdout)
+    if meta:
+        st = make_state(source, xid, meta, session)
+        save_state(session, st)
+        print(format_meta(st))
+        if changed_line:
+            print(changed_line)
+        return st, changed_line
+    if changed_line:
+        print(changed_line)
+    return None, changed_line
+
+
+def post_shot(session, state, source, xid, pre_active, max_width=None, out=None):
+    if source == "window" and xid:
+        cmd = [LOOK, "changed", str(xid), "--max-width",
+               str(max_width or 1100)]
+        if out:
+            cmd += ["--out", out]
+        res = run(cmd, timeout=30, check=False)
+        if res.returncode == 0:
+            st, changed_line = emit_changed_result(
+                session, res.stdout, "window", int(xid))
+            post_active = active_xid()
+            if changed_line.startswith("changed=no") and post_active and \
+                    post_active != pre_active:
+                return capture_new_window(session, post_active, max_width, out)
+            if st is not None:
+                return st
+            if state is not None:
+                return state
+            return None
+        # Window may have closed; try a new active X window, else desktop.
+        post_active = active_xid()
+        if post_active:
+            return capture_new_window(session, post_active, max_width, out)
+        print("window-closed xid=%s" % xid_text(xid))
+        cmd = [LOOK, "changed", "desktop", "--max-width", str(max_width or 1280)]
+        if out:
+            cmd += ["--out", out]
+        res = run(cmd, timeout=30, check=False)
+        if res.returncode == 0:
+            st, changed_line = emit_changed_result(
+                session, res.stdout, "desktop", None)
+            if st is not None:
+                return st
+            if changed_line:
+                return None
+            return None
+        raise UIError("post-shot failed: %s" % (res.stderr.strip() or res.stdout.strip()))
+    # Desktop source.
+    cmd = [LOOK, "changed", "desktop", "--max-width", str(max_width or 1280)]
+    if out:
+        cmd += ["--out", out]
+    res = run(cmd, timeout=30)
+    st, changed_line = emit_changed_result(session, res.stdout, "desktop", None)
+    post_active = active_xid()
+    if changed_line.startswith("changed=no") and post_active and \
+            post_active != pre_active:
+        return capture_new_window(session, post_active, max_width, out)
+    if st is not None:
+        return st
+    return state
+
+
+def capture_new_window(session, xid, max_width=None, out=None):
+    st = capture_window(session, xid, max_width, out)
+    print(format_meta(st))
+    print("new-window xid=%s" % xid_text(xid))
+    return st
+
+
+def compute_pixel(state, px, py):
+    scale = float(state.get("scale") or 1.0)
+    if scale <= 0:
+        raise UIError("invalid state scale")
+    vw = int(state.get("view_w") or 0)
+    vh = int(state.get("view_h") or 0)
+    if px < 0 or py < 0 or px >= vw or py >= vh:
+        raise UIError("pixel %s,%s outside last shot view %dx%d" % (px, py, vw, vh))
+    local_x = state["crop_x"] + px / scale
+    local_y = state["crop_y"] + py / scale
+    root_x = state["root_x"] + local_x
+    root_y = state["root_y"] + local_y
+    return int(round(local_x)), int(round(local_y)), int(round(root_x)), int(round(root_y))
+
+
+def do_shot_after(args):
+    return not getattr(args, "no_shot", False)
+
+
+def cmd_click_pixel(args, session):
+    state = load_state(session)
+    if not state:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    lx, ly, sx, sy = compute_pixel(state, args.px, args.py)
+    button = args.button
+    count = 2 if args.double else 1
+    pre_active = active_xid()
+    if state.get("source") == "window" and state.get("xid"):
+        xid = int(state["xid"])
+        overlay_move_pulse(session, sx, sy)
+        run([XWIN, "click", str(xid), str(lx), str(ly),
+             "button=%d" % BUTTON_X[button], "count=%d" % count], timeout=10)
+        print("click method=x11 xid=%s local=%d,%d root=%d,%d button=%s count=%d"
+              % (xid_text(xid), lx, ly, sx, sy, button, count))
+        if do_shot_after(args):
+            post_shot(session, state, "window", xid, pre_active)
+        return 0
+    hit = hittest(sx, sy)
+    if hit:
+        overlay_move_pulse(session, sx, sy)
+        run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
+             str(hit["local_y"]), "button=%d" % BUTTON_X[button],
+             "count=%d" % count], timeout=10)
+        print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
+              % (hit["xid"], hit["local_x"], hit["local_y"], sx, sy,
+                 button, count))
+    else:
+        saved = borrowed_pointer_click(session, sx, sy, button, count)
+        print("click method=borrowed-pointer root=%d,%d button=%s count=%d "
+              "pointer_restored=%d,%d" % (sx, sy, button, count, saved[0], saved[1]))
+    if do_shot_after(args):
+        post_shot(session, state, "desktop", None, pre_active)
+    return 0
+
+
+def cmd_click_at(args, session):
+    x = int(round(args.x))
+    y = int(round(args.y))
+    button = args.button
+    count = 2 if args.double else 1
+    state = load_state(session)
+    pre_active = active_xid()
+    hit = hittest(x, y)
+    if hit:
+        overlay_move_pulse(session, x, y)
+        run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
+             str(hit["local_y"]), "button=%d" % BUTTON_X[button],
+             "count=%d" % count], timeout=10)
+        print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
+              % (hit["xid"], hit["local_x"], hit["local_y"], x, y,
+                 button, count))
+    else:
+        saved = borrowed_pointer_click(session, x, y, button, count)
+        print("click method=borrowed-pointer root=%d,%d button=%s count=%d "
+              "pointer_restored=%d,%d" % (x, y, button, count, saved[0], saved[1]))
+    if do_shot_after(args):
+        if state and state.get("source") == "window" and state.get("xid"):
+            post_shot(session, state, "window", int(state["xid"]), pre_active)
+        else:
+            post_shot(session, state, "desktop", None, pre_active)
+    return 0
+
+
+def cmd_find(args, session):
+    cmd = [AX, "click", args.text]
+    if args.app:
+        cmd += ["--app", args.app]
+    if args.role:
+        cmd += ["--role", args.role]
+    if args.index is not None:
+        cmd += ["--index", str(args.index)]
+    if args.contains:
+        cmd.append("--contains")
+    res = run(cmd, timeout=30, check=False)
+    if res.stdout.strip():
+        print(res.stdout.strip())
+    if res.returncode != 0:
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode
+    line = res.stdout.strip().splitlines()[-1] if res.stdout.strip() else ""
+    m = re.search(r"extents=(-?\d+),(-?\d+),(\d+),(\d+)", line)
+    if m:
+        ex, ey, ew, eh = (int(m.group(i)) for i in range(1, 5))
+        if ew > 0 and eh > 0 and (ex > 0 or ey > 0):
+            cx = int(round(ex + ew / 2.0))
+            cy = int(round(ey + eh / 2.0))
+            overlay_move_pulse(session, cx, cy)
+            print("overlay root=%d,%d" % (cx, cy))
+        else:
+            print("overlay=skipped extents_invalid")
+    if args.shot:
+        state = load_state(session)
+        pre_active = active_xid()
+        if state and state.get("source") == "window" and state.get("xid"):
+            post_shot(session, state, "window", int(state["xid"]), pre_active)
+        else:
+            post_shot(session, state, "desktop", None, pre_active)
+    return 0
+
+
+def cmd_windows(args, session):
+    res = run([XWIN, "list"], timeout=5)
+    for line in res.stdout.splitlines():
+        m = re.match(
+            r"^(0x[0-9a-fA-F]+) class=(\d+) geom=(-?\d+),(-?\d+) "
+            r"(\d+)x(\d+) name=(.*) wmclass=(.*)$", line)
+        if not m:
+            continue
+        xid, cls, x, y, w, h, name, wmcls = m.groups()
+        if cls != "1":
+            continue
+        if not name and not wmcls:
+            continue
+        low = (name + " " + wmcls).casefold()
+        if "xwaylandvideobridge" in low or \
+                "wayland to x recording bridge" in low:
+            continue
+        if int(w) < 10 or int(h) < 10:
+            continue
+        print("x11 %s geom=%s,%s %sx%s class=%s name=%s"
+              % (xid, x, y, w, h, wmcls or "-", name or "-"))
+    ares = run([AX, "apps"], timeout=15, check=False)
+    if ares.returncode == 0:
+        for line in ares.stdout.splitlines():
+            if line.startswith("app="):
+                print("ax-app %s" % line[4:])
+    return 0
+
+
+def cmd_active(args, session):
+    xid = active_xid()
+    if not xid:
+        print("active=none fallback=desktop")
+        return 0
+    res = run([XWIN, "info", str(xid)], timeout=5, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        print("active=window %s" % res.stdout.strip())
+    else:
+        print("active=none fallback=desktop")
+    return 0
+
+
+def add_session(p):
+    p.add_argument("--session", dest="session_sub", default=None)
+
+
+def add_click_opts(p):
+    p.add_argument("--button", choices=("left", "right", "middle"),
+                   default="left")
+    p.add_argument("--double", action="store_true")
+    p.add_argument("--no-shot", action="store_true")
+    p.add_argument("--shot", action="store_true")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="High-level UI screenshot and click helper.")
+    ap.add_argument("--session", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("shot")
+    add_session(p)
+    p.add_argument("--window", default=None)
+    p.add_argument("--full", action="store_true")
+    p.add_argument("--max-width", type=int, default=None)
+    p.add_argument("--out", default=None)
+    p.set_defaults(func=cmd_shot)
+
+    p = sub.add_parser("click-pixel")
+    add_session(p)
+    p.add_argument("px", type=float)
+    p.add_argument("py", type=float)
+    add_click_opts(p)
+    p.set_defaults(func=cmd_click_pixel)
+
+    p = sub.add_parser("click-at")
+    add_session(p)
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    add_click_opts(p)
+    p.set_defaults(func=cmd_click_at)
+
+    p = sub.add_parser("find")
+    add_session(p)
+    p.add_argument("text")
+    p.add_argument("--app", default=None)
+    p.add_argument("--role", default=None)
+    p.add_argument("--index", type=int, default=None)
+    p.add_argument("--contains", action="store_true")
+    p.add_argument("--shot", action="store_true")
+    p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser("windows")
+    add_session(p)
+    p.set_defaults(func=cmd_windows)
+
+    p = sub.add_parser("active")
+    add_session(p)
+    p.set_defaults(func=cmd_active)
+
+    args = ap.parse_args()
+    session = (
+        args.session
+        or getattr(args, "session_sub", None)
+        or os.environ.get("OPENCODE_SESSION_ID")
+        or "default-session"
+    )
+    try:
+        return args.func(args, session)
+    except UIError as e:
+        print("ui.py: %s" % e, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:
+        print("ui.py: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
