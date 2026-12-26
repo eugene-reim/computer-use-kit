@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 
 import look  # noqa: E402
+import shot  # noqa: E402
 
 
 class FakeOverlayServer:
@@ -130,6 +131,37 @@ class OverlayHiddenTests(unittest.TestCase):
         finally:
             server.stop()
         self.assertEqual(server.commands, [])
+
+
+class LookWrapperTests(unittest.TestCase):
+    def test_wrapper_reexports_public_helpers(self):
+        names = [
+            "overlay_socket_path",
+            "overlay_hidden",
+            "capture_workspace",
+            "capture_workspace_daemon",
+            "capture_workspace_direct",
+            "capture_window",
+            "cmd_desktop",
+            "cmd_window",
+            "cmd_changed",
+            "main",
+        ]
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIs(getattr(look, name), getattr(shot, name))
+
+    def test_wrapper_delegates_cli_to_shot_main(self):
+        with mock.patch.object(shot, "cmd_desktop") as cmd_desktop:
+            look.main(["desktop", "--json"])
+        cmd_desktop.assert_called_once()
+        self.assertEqual(cmd_desktop.call_args[0][0].json, True)
+
+    def test_look_and_shot_are_executable(self):
+        root = ROOT / "skill" / "scripts"
+        for name in ("look.py", "shot.py"):
+            with self.subTest(name=name):
+                self.assertTrue(os.access(root / name, os.X_OK))
 
 
 if __name__ == "__main__":
