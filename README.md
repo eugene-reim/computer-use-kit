@@ -16,16 +16,20 @@ verify the result with minimal vision round trips.
 - `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`, `find`,
   `windows` and `active`. It maps image pixels to root coordinates, keeps
   per-session state and chooses a silent X11 click or the borrowed-pointer
-  fallback.
+  fallback. Post-click diff images are verification-only and do not replace
+  the explicit shot coordinate state.
 - Fast KWin ScreenShot2 vision through `look.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
-  external compositor screenshot tool.
+  external compositor screenshot tool. Desktop captures hide the current
+  session overlay by default (`--show-overlay` includes it explicitly).
 - OCR through `ocr.py`: bundled Tesseract with `image`, `find` and
   `--version`, default `eng+rus` and `--psm 11`.
 - AT-SPI semantic clicks through `ax.py` and `ui.py find`.
 - X11 hit-testing and silent `XSendEvent` controls through `xwin`, plus the
   KWin fake-input borrowed-pointer fallback for native Wayland surfaces.
-- Keyboard input through `ukey.py` using `/dev/uinput`.
+- Keyboard input through `ukey.py` using `/dev/uinput`: full key names and
+  modifiers via combos, plus `ukey.py type TEXT` for US-ASCII text with
+  automatic KDE layout detection and temporary English (US) switching.
 - Environment self-check through `doctor.py`.
 
 ## Tested environment
@@ -103,8 +107,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 
 # Look helpers (each capture prints its unique path=...)
 ./look.py desktop
+./look.py desktop --show-overlay
 ./look.py window 0x2e00004
 ./look.py changed desktop
+
+# Keyboard input (text mode temporarily switches KDE layout to US and restores)
+./ukey.py type "kwin scripts"
+./ukey.py leftmeta-leftalt-k
 
 # OCR (coordinates are image pixels; no --image uses the last ui.py shot)
 ./ocr.py --version
@@ -183,7 +192,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   silent window-local clicks/keys.
 - `skill/scripts/kwinpointer.c`: KDE fake-input helper to inspect and move or
   click the shared system pointer.
-- `skill/scripts/ukey.py`: short-lived `/dev/uinput` virtual keyboard helper.
+- `skill/scripts/ukey.py`: short-lived `/dev/uinput` virtual keyboard helper
+  for key combos and layout-aware US-ASCII text typing.
 - `skill/scripts/fake-input.xml` and
   `skill/scripts/wlr-layer-shell-unstable-v1.xml`: protocol definitions with
   their checked-in generated C/H protocol bindings.
@@ -251,6 +261,19 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - **uinput permissions.** `ukey.py` needs write access to `/dev/uinput`.
   Keys go to the currently focused window, so activate the intended window
   first and verify focus with a screenshot.
+- **Post-click diffs do not move clicks.** `ui.py` prints
+  `click-state=unchanged` after post-click diffs; `click-pixel` still maps
+  against the last explicit `ui.py shot` or new-window capture. Take a new
+  `ui.py shot` to click from a changed view.
+- **Overlay-free desktop captures.** `look.py` hides the current session
+  overlay over its Unix socket during desktop screenshots and diffs, then
+  restores visibility. Use `--show-overlay` when testing the overlay itself.
+- **Keyboard layout during typing.** `ukey.py type` queries
+  `org.kde.keyboard`, temporarily switches to the configured English (US)
+  layout and restores the previous layout afterwards; non-ASCII text is
+  rejected. `--no-layout-switch` refuses non-US layouts instead of sending
+  wrong characters. Combo mode still sends physical keycodes into the active
+  layout.
 
 ## License
 

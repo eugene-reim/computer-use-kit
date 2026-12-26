@@ -23,6 +23,11 @@ ui.py click-pixel PX PY          # maps view pixel, clicks, captures diff
 # Read the diff path only if it changed; or pass --no-shot to skip capture
 ```
 
+Post-click diffs are verification-only. `ui.py` prints
+`click-state=unchanged` and keeps the saved state from the last explicit
+`ui.py shot` (or new-window capture), so later `click-pixel` calls still map
+against that explicit shot. Run `ui.py shot` again to click from a new view.
+
 - `ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]` prints
   look-style metadata (`path=... root=... crop=... view=... scale=...
 mapping=... source=window|desktop xid=...`). By default it captures the
@@ -41,8 +46,10 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   `cursorctl.py` stay separate from the shared pointer except for this
   fallback.
 - Default post-click capture uses `look.py changed` for the window or desktop
-  (`--no-shot` disables it). If the window closed or a new real X11 active
-  window appeared, it captures that new window via `look.py window` and prints
+  (`--no-shot` disables it). The diff output is verification-only: it prints
+  `click-state=unchanged` and does not replace the saved shot state used by
+  `click-pixel`. If the window closed or a new real X11 active window
+  appeared, it captures that new window via `look.py window` and prints
   `new-window ...`; state is updated to the new context.
 - `ui.py click-at X Y [same click options]` clicks root coordinates with the
   same X11 hit-test vs borrowed-pointer selection and default post-shot.
@@ -152,9 +159,15 @@ given.
 2. **Keyboard via uinput.** Focus the target window with EWMH
    `_NET_ACTIVE_WINDOW` plus `XRaiseWindow` and `XSetInputFocus`, then send keys
    with `scripts/ukey.py` (the user has ACL write access to `/dev/uinput`).
-   `Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`, `Ctrl+A`, `Backspace` and ASCII
-   typing reach KDE Wayland and Xwayland/Wine windows. Verify the focused
-   control with a screenshot before pressing Enter.
+   `ukey.py COMBO` accepts full key names and modifiers (including
+   `leftmeta`/`meta`); `ukey.py type [--no-layout-switch] [--delay SECONDS]
+   TEXT` types literal US-ASCII text in one process. On KDE Plasma `type`
+   detects the active layout through `org.kde.keyboard`, temporarily switches
+   to the configured English (US) layout, and restores the previous layout;
+   non-ASCII text is rejected. `Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`,
+   `Ctrl+A`, `Backspace` and ASCII typing reach KDE Wayland and
+   Xwayland/Wine windows. Verify the focused control with a screenshot before
+   pressing Enter.
 3. **Separate overlay cursor (`scripts/cursorctl.py`).** `ui.py` uses this
    overlay automatically as the visible mouse route. It moves a compact colored
    arrow overlay with a label showing the agent and session title, and does not
@@ -221,9 +234,12 @@ mapping) and writes a compact image.
   `/tmp/opencode/computer-use/state/`.
 - `look.py changed desktop` - same diff flow for the full desktop via KWin
   ScreenShot2 with baseline `/tmp/opencode/computer-use/state/desktop.png`; no
-  Spectacle process.
+  Spectacle process. The current session overlay is hidden during capture so
+  it does not pollute the diff.
 - `look.py desktop` - full desktop captured via KWin ScreenShot2 D-Bus
-  directly with no Spectacle process, scaled (default max width 1280).
+  directly with no Spectacle process, scaled (default max width 1280). The
+  current session overlay is hidden by default; pass `--show-overlay` to
+  include it explicitly. Both desktop commands accept `--session ID`.
 - Coordinate mapping is printed: `root = (root_x + crop_x + px/scale,
 root_y + crop_y + py/scale)`.
 
@@ -232,8 +248,8 @@ decision is needed between them, for example
 `cursorctl.py clickat 0x2e0000c 105 12 140 && sleep 0.3 && look.py changed
 0x2e0000c`, then read only the printed path. Do not read a full image again
 when `changed=no`. If a dialog opened, list windows and capture the new small
-window directly. Use `look.py desktop` when checking that the overlay label is
-above both native Wayland and Xwayland windows.
+window directly. Use `look.py desktop --show-overlay` when checking that the
+overlay label is above both native Wayland and Xwayland windows.
 
 Measured here: raw `import -window` is 0.03-0.10 s; `look.py window` about 0.09 s
 and `look.py changed` about 0.2 s including diff. Capture is not the bottleneck;
@@ -387,6 +403,9 @@ kwinpointer double 272
 ukey.py enter
 ukey.py leftshift-tab
 ukey.py leftalt-o
+ukey.py leftmeta-leftalt-k
+ukey.py type "kwin scripts"
+ukey.py type --no-layout-switch "ascii only"
 
 # fast vision
 look.py window 0x2e00004
@@ -394,6 +413,7 @@ look.py window 0x2e00004 --crop 300,200,500,300
 look.py changed 0x2e00004
 look.py changed desktop
 look.py desktop
+look.py desktop --show-overlay
 
 # OCR (optional; coordinates are image pixels; no --image uses last ui.py shot)
 ocr.py --version
@@ -442,7 +462,9 @@ capture. `ax.py` handles AT-SPI accessibility; its click matches prefer
 click/press/activate/toggle actions and interactive roles. `kwinpointer` uses
 KDE `org_kde_kwin_fake_input` v6; its real cursor moves and clicks so the user
 can watch. `ukey.py` creates a short-lived virtual keyboard; keys go to the
-currently focused Wayland window, so activate the intended window first. In
+currently focused Wayland window, so activate the intended window first.
+`ukey.py type` auto-switches the KDE layout to US and restores it afterwards;
+use `--no-layout-switch` to refuse non-US layouts instead. In
 Wine file dialogs, clicking a text field or clearing it can clear the list
 selection.
 
@@ -513,5 +535,17 @@ selection.
   overlay placement when extents look invalid but still performs the AT-SPI
   action; the shared pointer is not moved by AT-SPI actions.
 - `ui.py shot` state is keyed per session under `/tmp/opencode/computer-use/`
-  and is updated after post-click captures. `look.py changed desktop` keeps
-  its own baseline at `/tmp/opencode/computer-use/state/desktop.png`.
+  and is updated by explicit shots and new-window captures. Post-click diff
+  output prints `click-state=unchanged` and does not replace the coordinate
+  state used by `click-pixel`. `look.py changed desktop` keeps its own
+  baseline at `/tmp/opencode/computer-use/state/desktop.png`.
+- Desktop captures hide the current session overlay through its Unix socket
+  and restore visibility afterwards; an already hidden or idle-hidden overlay
+  stays hidden. Socket errors never fail a capture. Use `--show-overlay` only
+  when deliberately testing the overlay itself.
+- `ukey.py type` temporarily switches KDE's active keyboard layout to US via
+  `org.kde.keyboard` and restores it in a `finally` block. Older behavior sent
+  physical keycodes into the active layout, so on Russian layout
+  `kwin scripts` became Cyrillic text. Use `--no-layout-switch` when a layout
+  change is unwanted; it refuses non-US layouts instead of typing garbled
+  text.
