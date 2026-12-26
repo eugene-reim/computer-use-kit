@@ -20,11 +20,69 @@ static GThread *test_thread_try_new(const char *name, GThreadFunc func,
     }
     return g_thread_try_new(name, func, data, error);
 }
+
+typedef GDBusConnection *(*TestBusGetFn)(GBusType, GCancellable *,
+                                         GError **);
+typedef GVariant *(*TestDBusCallFn)(GDBusConnection *, const gchar *,
+    const gchar *, const gchar *, const gchar *, GVariant *,
+    const GVariantType *, GDBusCallFlags, gint, GUnixFDList *,
+    GUnixFDList **, GCancellable *, GError **);
+typedef GCancellable *(*TestCancellableNewFn)(void);
+static TestBusGetFn test_bus_get_impl = NULL;
+static TestDBusCallFn test_dbus_call_impl = NULL;
+static TestCancellableNewFn test_cancellable_new_impl = NULL;
+static GDBusConnection *test_g_bus_get_sync(GBusType bus_type,
+                                            GCancellable *cancellable,
+                                            GError **error);
+static GVariant *test_g_dbus_call(GDBusConnection *connection,
+    const gchar *bus_name, const gchar *object_path,
+    const gchar *interface_name, const gchar *method_name,
+    GVariant *parameters, const GVariantType *reply_type,
+    GDBusCallFlags flags, gint timeout_msec, GUnixFDList *fd_list,
+    GUnixFDList **out_fd_list, GCancellable *cancellable, GError **error);
+static GCancellable *test_g_cancellable_new(void);
+
+#define g_bus_get_sync test_g_bus_get_sync
+#define g_dbus_connection_call_with_unix_fd_list_sync test_g_dbus_call
+#define g_cancellable_new test_g_cancellable_new
 #define g_thread_try_new test_thread_try_new
 #define main cursor_daemon_main
 #include "cursor-daemon.c"
 #undef main
 #undef g_thread_try_new
+#undef g_cancellable_new
+#undef g_dbus_connection_call_with_unix_fd_list_sync
+#undef g_bus_get_sync
+
+static GDBusConnection *test_g_bus_get_sync(GBusType bus_type,
+                                            GCancellable *cancellable,
+                                            GError **error) {
+    if (test_bus_get_impl != NULL)
+        return test_bus_get_impl(bus_type, cancellable, error);
+    return g_bus_get_sync(bus_type, cancellable, error);
+}
+
+static GVariant *test_g_dbus_call(GDBusConnection *connection,
+    const gchar *bus_name, const gchar *object_path,
+    const gchar *interface_name, const gchar *method_name,
+    GVariant *parameters, const GVariantType *reply_type,
+    GDBusCallFlags flags, gint timeout_msec, GUnixFDList *fd_list,
+    GUnixFDList **out_fd_list, GCancellable *cancellable, GError **error) {
+    if (test_dbus_call_impl != NULL)
+        return test_dbus_call_impl(connection, bus_name, object_path,
+            interface_name, method_name, parameters, reply_type, flags,
+            timeout_msec, fd_list, out_fd_list, cancellable, error);
+    return g_dbus_connection_call_with_unix_fd_list_sync(connection,
+        bus_name, object_path, interface_name, method_name, parameters,
+        reply_type, flags, timeout_msec, fd_list, out_fd_list,
+        cancellable, error);
+}
+
+static GCancellable *test_g_cancellable_new(void) {
+    if (test_cancellable_new_impl != NULL)
+        return test_cancellable_new_impl();
+    return g_cancellable_new();
+}
 
 static int failures = 0;
 
@@ -46,6 +104,231 @@ static GVariant *make_meta(gboolean with_format, GVariant *format_value,
         g_variant_builder_add(&b, "{sv}", "format", format_value);
     }
     return g_variant_builder_end(&b);
+}
+
+static GMutex fake_mutex;
+static GCond fake_cond;
+static int fake_bus_mode;
+static gboolean fake_bus_called;
+static gboolean fake_bus_started;
+static gboolean fake_bus_saw_cancel;
+static gboolean fake_bus_timed_out;
+static int fake_call_mode;
+static gboolean fake_call_called;
+static gboolean fake_call_done;
+static int fake_width = 4;
+static int fake_height = 2;
+static int fake_stride = 16;
+static int fake_format = 16;
+static unsigned char fake_payload[4096];
+static size_t fake_payload_len;
+static size_t fake_payload_write;
+static gboolean fake_hold_writer;
+static int fake_saved_writer_fd = -1;
+static gboolean test_shutdown_on_new_cancellable;
+static gboolean test_track_cancellable;
+static GCancellable *test_created_cancellable;
+
+static void reset_fake_dbus(void) {
+    g_mutex_lock(&fake_mutex);
+    fake_bus_mode = 0;
+    fake_bus_called = FALSE;
+    fake_bus_started = FALSE;
+    fake_bus_saw_cancel = FALSE;
+    fake_bus_timed_out = FALSE;
+    fake_call_mode = 0;
+    fake_call_called = FALSE;
+    fake_call_done = FALSE;
+    fake_width = 4;
+    fake_height = 2;
+    fake_stride = 16;
+    fake_format = 16;
+    fake_payload_len = 0;
+    fake_payload_write = 0;
+    fake_hold_writer = FALSE;
+    if (fake_saved_writer_fd >= 0) {
+        close(fake_saved_writer_fd);
+        fake_saved_writer_fd = -1;
+    }
+    g_mutex_unlock(&fake_mutex);
+    test_bus_get_impl = NULL;
+    test_dbus_call_impl = NULL;
+    test_cancellable_new_impl = NULL;
+    test_shutdown_on_new_cancellable = FALSE;
+    test_track_cancellable = FALSE;
+    if (test_created_cancellable != NULL) {
+        g_object_unref(test_created_cancellable);
+        test_created_cancellable = NULL;
+    }
+}
+
+static GDBusConnection *fake_bus_get_sync(GBusType bus_type,
+                                          GCancellable *cancellable,
+                                          GError **error) {
+    (void)bus_type;
+    g_mutex_lock(&fake_mutex);
+    int mode = fake_bus_mode;
+    fake_bus_called = TRUE;
+    fake_bus_started = TRUE;
+    g_cond_broadcast(&fake_cond);
+    g_mutex_unlock(&fake_mutex);
+    if (mode == 2) {
+        return (GDBusConnection *)g_object_new(G_TYPE_OBJECT, NULL);
+    }
+    gboolean cancelled = FALSE;
+    gint64 deadline = g_get_monotonic_time() + 1500 * G_TIME_SPAN_MILLISECOND;
+    while (g_get_monotonic_time() < deadline) {
+        if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+            cancelled = TRUE;
+            break;
+        }
+        g_usleep(1000);
+    }
+    g_mutex_lock(&fake_mutex);
+    fake_bus_saw_cancel = cancelled;
+    fake_bus_timed_out = !cancelled;
+    g_mutex_unlock(&fake_mutex);
+    if (cancelled) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "stub D-Bus cancelled");
+    } else {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                            "stub D-Bus timed out");
+    }
+    return NULL;
+}
+
+static gboolean fake_write_all(int fd, const unsigned char *data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static GVariant *fake_dbus_call(GDBusConnection *connection,
+    const gchar *bus_name, const gchar *object_path,
+    const gchar *interface_name, const gchar *method_name,
+    GVariant *parameters, const GVariantType *reply_type,
+    GDBusCallFlags flags, gint timeout_msec, GUnixFDList *fd_list,
+    GUnixFDList **out_fd_list, GCancellable *cancellable, GError **error) {
+    (void)connection;
+    (void)bus_name;
+    (void)object_path;
+    (void)interface_name;
+    (void)method_name;
+    (void)parameters;
+    (void)reply_type;
+    (void)flags;
+    (void)timeout_msec;
+    (void)out_fd_list;
+    g_mutex_lock(&fake_mutex);
+    fake_call_called = TRUE;
+    int mode = fake_call_mode;
+    int w = fake_width;
+    int h = fake_height;
+    int s = fake_stride;
+    int f = fake_format;
+    size_t write_len = fake_payload_write;
+    gboolean hold = fake_hold_writer;
+    g_mutex_unlock(&fake_mutex);
+    if (mode == 0) {
+        return g_dbus_connection_call_with_unix_fd_list_sync(connection,
+            bus_name, object_path, interface_name, method_name, parameters,
+            reply_type, flags, timeout_msec, fd_list, out_fd_list,
+            cancellable, error);
+    }
+    if (fd_list != NULL) {
+        GError *list_err = NULL;
+        int wfd = g_unix_fd_list_get(fd_list, 0, &list_err);
+        if (list_err != NULL) g_error_free(list_err);
+        if (wfd >= 0) {
+            if (write_len > fake_payload_len)
+                write_len = fake_payload_len;
+            if (write_len > 0)
+                fake_write_all(wfd, fake_payload, write_len);
+            if (hold) {
+                g_mutex_lock(&fake_mutex);
+                fake_saved_writer_fd = wfd;
+                g_mutex_unlock(&fake_mutex);
+                wfd = -1;
+            }
+            if (wfd >= 0) close(wfd);
+        }
+    }
+    g_mutex_lock(&fake_mutex);
+    fake_call_done = TRUE;
+    g_cond_broadcast(&fake_cond);
+    g_mutex_unlock(&fake_mutex);
+    if (cancellable != NULL && g_cancellable_is_cancelled(cancellable)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "stub call cancelled");
+        return NULL;
+    }
+    GVariantBuilder outer;
+    g_variant_builder_init(&outer, G_VARIANT_TYPE("(a{sv})"));
+    g_variant_builder_add_value(
+        &outer, make_meta(TRUE, g_variant_new_int32(f), w, h, s));
+    return g_variant_builder_end(&outer);
+}
+
+static GCancellable *fake_cancellable_new(void) {
+    GCancellable *c = g_cancellable_new();
+    if (test_track_cancellable) {
+        test_created_cancellable = g_object_ref(c);
+        test_track_cancellable = FALSE;
+    }
+    if (test_shutdown_on_new_cancellable) {
+        test_shutdown_on_new_cancellable = FALSE;
+        request_shutdown();
+    }
+    return c;
+}
+
+struct capture_call_result {
+    gboolean ok;
+    char *err;
+    struct capture_frame frame;
+    gboolean finished;
+};
+
+static gpointer capture_call_thread(gpointer arg) {
+    struct capture_call_result *r = arg;
+    char *err = NULL;
+    r->ok = capture_workspace_frame(&r->frame, &err);
+    r->err = err;
+    g_mutex_lock(&fake_mutex);
+    r->finished = TRUE;
+    g_cond_broadcast(&fake_cond);
+    g_mutex_unlock(&fake_mutex);
+    return NULL;
+}
+
+static gboolean wait_fake_flag(gboolean *flag, int timeout_ms) {
+    gint64 deadline = g_get_monotonic_time() +
+                      (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+    g_mutex_lock(&fake_mutex);
+    while (!*flag) {
+        if (!g_cond_wait_until(&fake_cond, &fake_mutex, deadline)) break;
+    }
+    gboolean seen = *flag;
+    g_mutex_unlock(&fake_mutex);
+    return seen;
+}
+
+static void capture_result_clear(struct capture_call_result *r) {
+    if (r->frame.data != NULL) {
+        g_byte_array_unref(r->frame.data);
+        r->frame.data = NULL;
+    }
+    g_free(r->err);
+    r->err = NULL;
 }
 
 static void expect_ok(const char *name, GVariant *meta,
@@ -504,7 +787,11 @@ static void test_cleanup_preserves_replacement(void) {
         return;
     }
     unlink(socket_path);
-    unlink(pid_path);
+    struct stat pid_before;
+    if (lstat(pid_path, &pid_before) != 0) {
+        fprintf(stderr, "FAIL: replacement pid stat: %s\n", strerror(errno));
+        failures++;
+    }
     int newfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (newfd < 0) {
         fprintf(stderr, "FAIL: replacement socket: %s\n", strerror(errno));
@@ -531,6 +818,12 @@ static void test_cleanup_preserves_replacement(void) {
         fprintf(f, "999999\n");
         fclose(f);
     }
+    struct stat pid_after;
+    if (lstat(pid_path, &pid_after) == 0) {
+        CHECK(pid_before.st_dev == pid_after.st_dev &&
+              pid_before.st_ino == pid_after.st_ino,
+              "replacement pid overwrites existing inode");
+    }
     cleanup();
     CHECK(access(socket_path, F_OK) == 0,
           "cleanup keeps replacement socket");
@@ -550,14 +843,234 @@ static void test_cleanup_preserves_replacement(void) {
     rmdir(test_dir);
 }
 
+static void test_setup_socket_replaces_stale_pid_inode(void) {
+    if (!make_test_dir()) return;
+    snprintf(socket_path, sizeof(socket_path), "%s/sock", test_dir);
+    snprintf(pid_path, sizeof(pid_path), "%s.pid", socket_path);
+    FILE *f = fopen(pid_path, "w");
+    if (!f) {
+        fprintf(stderr, "FAIL: stale pid create: %s\n", strerror(errno));
+        failures++;
+        rmdir(test_dir);
+        return;
+    }
+    fprintf(f, "424242\n");
+    fclose(f);
+    struct stat stale_st;
+    if (lstat(pid_path, &stale_st) != 0) {
+        fprintf(stderr, "FAIL: stale pid stat: %s\n", strerror(errno));
+        failures++;
+        unlink(pid_path);
+        rmdir(test_dir);
+        return;
+    }
+    if (setup_socket() < 0) {
+        fprintf(stderr, "FAIL: setup_socket\n");
+        failures++;
+        unlink(pid_path);
+        rmdir(test_dir);
+        return;
+    }
+    struct stat fresh_st;
+    if (lstat(pid_path, &fresh_st) != 0) {
+        fprintf(stderr, "FAIL: fresh pid stat: %s\n", strerror(errno));
+        failures++;
+    } else {
+        CHECK(fresh_st.st_dev != stale_st.st_dev ||
+              fresh_st.st_ino != stale_st.st_ino,
+              "setup_socket creates fresh pid inode");
+    }
+    char content[64] = "";
+    FILE *rf = fopen(pid_path, "r");
+    if (rf) {
+        if (fgets(content, sizeof(content), rf) == NULL) content[0] = '\0';
+        fclose(rf);
+    }
+    char expected[32];
+    snprintf(expected, sizeof(expected), "%ld\n", (long)getpid());
+    CHECK(strcmp(content, expected) == 0, "setup_socket writes own pid");
+    cleanup();
+    CHECK(access(pid_path, F_OK) != 0, "cleanup removes owned pid");
+    CHECK(access(socket_path, F_OK) != 0, "cleanup removes owned socket");
+    rmdir(test_dir);
+}
+
+static void test_register_cancellable_cancels_on_shutdown(void) {
+    g_atomic_int_set(&shutdown_flag, 0);
+    GCancellable *c = g_cancellable_new();
+    CHECK(!g_cancellable_is_cancelled(c), "fresh cancellable not cancelled");
+    request_shutdown();
+    register_cancellable(c);
+    CHECK(g_cancellable_is_cancelled(c),
+          "register_cancellable cancels when shutdown requested");
+    unregister_cancellable(c);
+    CHECK(active_cancellables == NULL, "unregister removes entry");
+    g_object_unref(c);
+    g_atomic_int_set(&shutdown_flag, 0);
+}
+
+static void test_capture_shutdown_between_check_and_registration(void) {
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+    fake_bus_mode = 1;
+    fake_call_mode = 1;
+    test_bus_get_impl = fake_bus_get_sync;
+    test_dbus_call_impl = fake_dbus_call;
+    test_cancellable_new_impl = fake_cancellable_new;
+    test_track_cancellable = TRUE;
+    test_shutdown_on_new_cancellable = TRUE;
+    struct capture_frame frame;
+    memset(&frame, 0, sizeof(frame));
+    char *err = NULL;
+    gint64 t0 = g_get_monotonic_time();
+    gboolean ok = capture_workspace_frame(&frame, &err);
+    gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    CHECK(!ok, "capture aborts when shutdown preempts registration");
+    CHECK(err != NULL && strstr(err, "shutdown") != NULL,
+          "preempted capture reports shutdown");
+    CHECK(elapsed_ms < 500, "preempted capture returns promptly");
+    g_mutex_lock(&fake_mutex);
+    gboolean bus_called = fake_bus_called;
+    g_mutex_unlock(&fake_mutex);
+    CHECK(!bus_called, "shutdown preempts D-Bus call");
+    CHECK(test_created_cancellable != NULL &&
+          g_cancellable_is_cancelled(test_created_cancellable),
+          "registration cancels pre-shutdown cancellable");
+    CHECK(active_cancellables == NULL, "preempted cancellable unregistered");
+    if (frame.data != NULL) g_byte_array_unref(frame.data);
+    g_free(err);
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+}
+
+static void test_capture_cancels_slow_dbus(void) {
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+    fake_bus_mode = 1;
+    test_bus_get_impl = fake_bus_get_sync;
+    test_dbus_call_impl = fake_dbus_call;
+    struct capture_call_result result;
+    memset(&result, 0, sizeof(result));
+    GThread *thread = g_thread_new("test-slow-bus", capture_call_thread,
+                                   &result);
+    CHECK(wait_fake_flag(&fake_bus_started, 2000), "slow D-Bus started");
+    gint64 t0 = g_get_monotonic_time();
+    request_shutdown();
+    cancel_active_captures();
+    g_thread_join(thread);
+    gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    CHECK(elapsed_ms < 500, "slow D-Bus cancels promptly");
+    CHECK(!result.ok, "slow D-Bus capture fails on shutdown");
+    CHECK(result.err != NULL && strstr(result.err, "shutdown") != NULL,
+          "slow D-Bus reports shutdown");
+    g_mutex_lock(&fake_mutex);
+    gboolean saw_cancel = fake_bus_saw_cancel;
+    gboolean timed_out = fake_bus_timed_out;
+    g_mutex_unlock(&fake_mutex);
+    CHECK(saw_cancel, "slow D-Bus observed cancellation");
+    CHECK(!timed_out, "slow D-Bus did not time out");
+    CHECK(active_cancellables == NULL, "slow D-Bus cancellable cleaned");
+    capture_result_clear(&result);
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+}
+
+static void test_capture_wait_loop_shutdown(void) {
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+    for (size_t i = 0; i < 100; i++)
+        fake_payload[i] = (unsigned char)i;
+    fake_payload_len = 100;
+    fake_payload_write = 8;
+    fake_width = 10;
+    fake_height = 5;
+    fake_stride = 40;
+    fake_format = 16;
+    fake_bus_mode = 2;
+    fake_call_mode = 1;
+    fake_hold_writer = TRUE;
+    test_bus_get_impl = fake_bus_get_sync;
+    test_dbus_call_impl = fake_dbus_call;
+    struct capture_call_result result;
+    memset(&result, 0, sizeof(result));
+    GThread *thread = g_thread_new("test-wait-loop", capture_call_thread,
+                                   &result);
+    CHECK(wait_fake_flag(&fake_call_done, 2000), "fake D-Bus call completed");
+    g_usleep(120000);
+    g_mutex_lock(&fake_mutex);
+    gboolean finished_before = result.finished;
+    g_mutex_unlock(&fake_mutex);
+    CHECK(!finished_before, "blocked payload capture still waiting");
+    gint64 t0 = g_get_monotonic_time();
+    request_shutdown();
+    g_thread_join(thread);
+    gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    CHECK(elapsed_ms < 500, "wait loop notices shutdown promptly");
+    CHECK(!result.ok, "blocked payload capture aborts on shutdown");
+    CHECK(result.err != NULL && strstr(result.err, "shutdown") != NULL,
+          "blocked payload reports shutdown");
+    CHECK(active_cancellables == NULL, "cancellable cleaned after wait");
+    capture_result_clear(&result);
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+}
+
+static void test_capture_with_fake_dbus_success(void) {
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+    for (size_t i = 0; i < 32; i++)
+        fake_payload[i] = (unsigned char)(i * 3 + 1);
+    fake_payload_len = 32;
+    fake_payload_write = 32;
+    fake_width = 4;
+    fake_height = 2;
+    fake_stride = 16;
+    fake_format = 16;
+    fake_bus_mode = 2;
+    fake_call_mode = 1;
+    fake_hold_writer = FALSE;
+    test_bus_get_impl = fake_bus_get_sync;
+    test_dbus_call_impl = fake_dbus_call;
+    struct capture_frame frame;
+    memset(&frame, 0, sizeof(frame));
+    char *err = NULL;
+    gint64 t0 = g_get_monotonic_time();
+    gboolean ok = capture_workspace_frame(&frame, &err);
+    gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+    CHECK(ok, "fake D-Bus capture succeeds");
+    CHECK(elapsed_ms < 1000, "fake capture completes promptly");
+    CHECK(frame.width == 4 && frame.height == 2 &&
+          frame.stride == 16 && frame.format == 16,
+          "fake capture metadata");
+    CHECK(frame.data != NULL && frame.data->len == 32,
+          "fake capture payload length");
+    if (frame.data != NULL && frame.data->len == 32) {
+        CHECK(memcmp(frame.data->data, fake_payload, 32) == 0,
+              "fake capture payload bytes");
+        g_byte_array_unref(frame.data);
+    }
+    g_free(err);
+    g_mutex_lock(&fake_mutex);
+    gboolean called = fake_call_called;
+    g_mutex_unlock(&fake_mutex);
+    CHECK(called, "fake D-Bus call invoked");
+    CHECK(active_cancellables == NULL,
+          "cancellable unregistered after success");
+    reset_fake_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+}
+
 static void test_capture_aborts_on_shutdown(void) {
+    g_atomic_int_set(&shutdown_flag, 0);
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
         fprintf(stderr, "FAIL: socketpair: %s\n", strerror(errno));
         failures++;
         return;
     }
+    CHECK(!shutdown_requested(), "shutdown flag clear before quit");
     CHECK(handle_command(sv[0], "quit") == 0, "quit handled");
+    CHECK(shutdown_requested(), "quit sets shutdown flag");
     char response[64];
     ssize_t n = read(sv[1], response, sizeof(response) - 1);
     if (n > 0) response[n] = '\0';
@@ -586,13 +1099,36 @@ int main(void) {
     g_cond_init(&many_cond);
     g_mutex_init(&blocked_mutex);
     g_cond_init(&blocked_cond);
+    g_mutex_init(&fake_mutex);
+    g_cond_init(&fake_cond);
+    g_atomic_int_set(&shutdown_flag, 0);
     test_metadata();
+    g_atomic_int_set(&shutdown_flag, 0);
     test_worker_nonblocking();
+    g_atomic_int_set(&shutdown_flag, 0);
     test_max_concurrent_capture_rejection();
+    g_atomic_int_set(&shutdown_flag, 0);
     test_thread_failure_closes_fd();
+    g_atomic_int_set(&shutdown_flag, 0);
     test_cleanup_prompt_with_blocked_reply();
+    g_atomic_int_set(&shutdown_flag, 0);
     test_cleanup_preserves_replacement();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_setup_socket_replaces_stale_pid_inode();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_register_cancellable_cancels_on_shutdown();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_capture_shutdown_between_check_and_registration();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_capture_cancels_slow_dbus();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_capture_wait_loop_shutdown();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_capture_with_fake_dbus_success();
+    g_atomic_int_set(&shutdown_flag, 0);
     test_capture_aborts_on_shutdown();
+    g_cond_clear(&fake_cond);
+    g_mutex_clear(&fake_mutex);
     g_mutex_clear(&blocked_mutex);
     g_cond_clear(&blocked_cond);
     g_mutex_clear(&many_mutex);

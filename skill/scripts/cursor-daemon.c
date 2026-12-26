@@ -90,6 +90,7 @@ static gboolean socket_owned;
 static dev_t pid_dev;
 static ino_t pid_ino;
 static gboolean pid_owned;
+static char pid_owner_content[32];
 static GMutex active_cancellables_mutex;
 static GList *active_cancellables = NULL;
 
@@ -160,6 +161,9 @@ static void request_shutdown(void) {
 static void register_cancellable(GCancellable *cancellable) {
     g_mutex_lock(&active_cancellables_mutex);
     active_cancellables = g_list_prepend(active_cancellables, cancellable);
+    if (shutdown_requested()) {
+        g_cancellable_cancel(cancellable);
+    }
     g_mutex_unlock(&active_cancellables_mutex);
 }
 
@@ -825,8 +829,12 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
     GVariant *res = NULL;
     GVariant *meta = NULL;
     GCancellable *cancellable = g_cancellable_new();
-    register_cancellable(cancellable);
     gboolean ok = FALSE;
+    register_cancellable(cancellable);
+    if (shutdown_requested()) {
+        *err_out = g_strdup("shutdown requested");
+        goto done;
+    }
     int width = 0, height = 0, stride = 0, format = 0;
 
     conn = g_bus_get_sync(G_BUS_TYPE_SESSION, cancellable, &error);
@@ -840,6 +848,10 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
     if (fd_index < 0) {
         *err_out = g_strdup_printf("fd list append failed: %s",
                                    error ? error->message : "unknown error");
+        goto done;
+    }
+    if (shutdown_requested()) {
+        *err_out = g_strdup("shutdown requested");
         goto done;
     }
     {
@@ -1221,13 +1233,56 @@ static void read_client(struct client *c) {
     }
 }
 
+static gboolean fd_contents_match(int fd, const char *expected) {
+    char buf[64];
+    size_t expected_len = strlen(expected);
+    if (expected_len >= sizeof(buf)) return FALSE;
+    size_t total = 0;
+    while (total < sizeof(buf)) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - total);
+        if (n > 0) {
+            total += (size_t)n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        return FALSE;
+    }
+    return total == expected_len &&
+           memcmp(buf, expected, expected_len) == 0;
+}
+
+static gboolean write_all_fd(int fd, const char *data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, data, len);
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static void unlink_if_owned(const char *path, dev_t dev, ino_t ino,
-                            gboolean owned) {
+                            gboolean owned, const char *expected_content) {
     if (!owned || path[0] == '\0') return;
     struct stat st;
-    if (lstat(path, &st) == 0 && st.st_dev == dev && st.st_ino == ino) {
-        unlink(path);
+    if (lstat(path, &st) != 0 || st.st_dev != dev || st.st_ino != ino)
+        return;
+    if (expected_content != NULL) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return;
+        struct stat fst;
+        gboolean ok = fstat(fd, &fst) == 0 &&
+                      fst.st_dev == dev && fst.st_ino == ino &&
+                      fd_contents_match(fd, expected_content);
+        close(fd);
+        if (!ok) return;
     }
+    unlink(path);
 }
 
 static int setup_socket(void) {
@@ -1239,6 +1294,9 @@ static int setup_socket(void) {
         fprintf(stderr, "cursor-daemon: socket path too long\n");
         return -1;
     }
+    socket_owned = FALSE;
+    pid_owned = FALSE;
+    pid_owner_content[0] = '\0';
     strcpy(addr.sun_path, socket_path);
     unlink(socket_path);
     listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -1263,21 +1321,43 @@ static int setup_socket(void) {
         fprintf(stderr, "cursor-daemon: listen failed: %s\n", strerror(errno));
         close(listen_fd);
         listen_fd = -1;
-        unlink_if_owned(socket_path, socket_dev, socket_ino, socket_owned);
+        unlink_if_owned(socket_path, socket_dev, socket_ino, socket_owned,
+                        NULL);
         socket_owned = FALSE;
         return -1;
     }
     snprintf(pid_path, sizeof(pid_path), "%s.pid", socket_path);
-    FILE *f = fopen(pid_path, "w");
-    if (f) {
-        fprintf(f, "%ld\n", (long)getpid());
-        fclose(f);
-        chmod(pid_path, 0600);
-        if (lstat(pid_path, &st) == 0) {
-            pid_dev = st.st_dev;
-            pid_ino = st.st_ino;
+    snprintf(pid_owner_content, sizeof(pid_owner_content), "%ld\n",
+             (long)getpid());
+    unlink(pid_path);
+    int pid_fd = open(pid_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+                      0600);
+    if (pid_fd >= 0) {
+        struct stat pst;
+        gboolean have_pst = (fstat(pid_fd, &pst) == 0);
+        gboolean wrote = FALSE;
+        if (have_pst && fchmod(pid_fd, 0600) == 0 &&
+            write_all_fd(pid_fd, pid_owner_content,
+                         strlen(pid_owner_content))) {
+            pid_dev = pst.st_dev;
+            pid_ino = pst.st_ino;
             pid_owned = TRUE;
+            wrote = TRUE;
         }
+        close(pid_fd);
+        if (!wrote) {
+            if (have_pst && lstat(pid_path, &st) == 0 &&
+                st.st_dev == pst.st_dev && st.st_ino == pst.st_ino) {
+                unlink(pid_path);
+            }
+            pid_owner_content[0] = '\0';
+        }
+    } else if (errno != EEXIST) {
+        fprintf(stderr, "cursor-daemon: pid file %s failed: %s\n",
+                pid_path, strerror(errno));
+        pid_owner_content[0] = '\0';
+    } else {
+        pid_owner_content[0] = '\0';
     }
     return 0;
 }
@@ -1287,10 +1367,12 @@ static void cleanup(void) {
         close(listen_fd);
         listen_fd = -1;
     }
-    unlink_if_owned(socket_path, socket_dev, socket_ino, socket_owned);
+    unlink_if_owned(socket_path, socket_dev, socket_ino, socket_owned, NULL);
     socket_owned = FALSE;
-    unlink_if_owned(pid_path, pid_dev, pid_ino, pid_owned);
+    unlink_if_owned(pid_path, pid_dev, pid_ino, pid_owned,
+                    pid_owner_content);
     pid_owned = FALSE;
+    pid_owner_content[0] = '\0';
     request_shutdown();
     cancel_active_captures();
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i].fd);
