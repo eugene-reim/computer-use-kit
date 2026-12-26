@@ -4,7 +4,7 @@
 | --- | --- |
 | `AGENTS.md` | Shared project rules, safety constraints and workflow router |
 | `skill/SKILL.md` | Operational computer-use playbook and helper reference |
-| `skill/scripts/` | Runtime helpers, compiled protocol bindings and daemon source |
+| `skill/scripts/` | Runtime helpers (primary `shot.py`, compatible `look.py` wrapper, `ui.py`, `cursorctl.py`, `doctor.py`, OCR/input helpers), compiled protocol bindings and daemon source |
 | `tests/` | Unit tests and harness surface tests |
 | `scripts/check.py` | Canonical local verification command |
 | `.opencode/commands/` | OpenCode commands: `/start`, `/handoff`, `/check`, `/review` |

@@ -425,8 +425,11 @@ def capture_window(xid, out_path, max_width, crop=None, png=False):
         subprocess.run(cmd, check=True, timeout=15)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ShotError('window capture failed: %s' % exc) from exc
-    with Image.open(out_path) as im:
-        vw, vh = im.size
+    try:
+        with Image.open(out_path) as im:
+            vw, vh = im.size
+    except (OSError, ValueError) as exc:
+        raise ShotError('window capture failed: %s' % exc) from exc
     scale = vw / cw
     return w, h, rx, ry, (cx, cy, cw, ch), vw, vh, scale
 
@@ -514,6 +517,7 @@ def _changed_boxes(prev, cur, gap=REGION_GAP):
         if not runs:
             continue
         nodes = active + runs
+        active_count = len(active)
         parent = list(range(len(nodes)))
 
         def find(index):
@@ -522,12 +526,19 @@ def _changed_boxes(prev, cur, gap=REGION_GAP):
                 index = parent[index]
             return index
 
-        for i in range(len(nodes)):
-            for j in range(i + 1, len(nodes)):
-                if _boxes_close(nodes[i], nodes[j], gap):
-                    ri, rj = find(i), find(j)
-                    if ri != rj:
-                        parent[rj] = ri
+        def union(first, second):
+            ri, rj = find(first), find(second)
+            if ri != rj:
+                parent[rj] = ri
+
+        for i in range(active_count):
+            box = nodes[i]
+            for j in range(active_count, len(nodes)):
+                if _boxes_close(box, nodes[j], gap):
+                    union(i, j)
+        for j in range(active_count, len(nodes) - 1):
+            if _boxes_close(nodes[j], nodes[j + 1], gap):
+                union(j, j + 1)
         comps = {}
         for i, box in enumerate(nodes):
             root = find(i)

@@ -45,13 +45,14 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   re-show the overlay at the point and pulse. The overlay cursor and
   `cursorctl.py` stay separate from the shared pointer except for this
   fallback.
-- Default post-click capture uses `look.py changed` for the window or desktop
-  (`--no-shot` disables it). The diff output is verification-only: it prints
-  `click-state=unchanged` and does not replace the saved shot state used by
-  `click-pixel`. If a new real X11 active window appeared, it captures that
-  window via `look.py window` and prints `new-window ...`; if the captured
-  window closed, it takes a fresh desktop capture instead of following an
-  unrelated active window. State is updated to the new context.
+- Default post-click capture uses the compatible `look.py changed` wrapper
+  (backed by `shot.py`) for the window or desktop (`--no-shot` disables it).
+  The diff output is verification-only: it prints `click-state=unchanged` and
+  does not replace the saved shot state used by `click-pixel`. If a new real
+  X11 active window appeared, it captures that window via the `look.py window`
+  wrapper and prints `new-window ...`; if the captured window closed, it takes
+  a fresh desktop capture instead of following an unrelated active window.
+  State is updated to the new context.
 - `ui.py click-at X Y [same click options]` clicks root coordinates with the
   same X11 hit-test vs borrowed-pointer selection and default post-shot.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
@@ -100,14 +101,21 @@ given.
   `XAUTHORITY=/run/user/1000/xauth_*`, `XDG_RUNTIME_DIR` and
   `DBUS_SESSION_BUS_ADDRESS`. Read them from `/proc/<plasmashell-pid>/environ`
   when launching a GUI app from shell.
-- Full desktop capture uses `scripts/look.py desktop`, which calls KWin
-  `org.kde.KWin.ScreenShot2.CaptureWorkspace` over Gio D-Bus directly (about
-  0.35 s, ~61 MB peak RSS, no external process).
+- `scripts/shot.py` is the primary screenshot helper; `scripts/look.py` remains
+  a compatible wrapper with the same CLI and helper re-exports. Default full
+  desktop capture goes through the current session cursor daemon Unix socket:
+  the daemon calls KWin `org.kde.KWin.ScreenShot2.CaptureWorkspace` from its
+  own process with `hide-caller-windows=true`, so its overlay is excluded from
+  the frame without hiding, showing or flickering it. Direct KWin Gio D-Bus
+  capture takes about 0.35 s, ~61 MB peak RSS and no external process; it is
+  used for `--show-overlay` with `hide-caller-windows=false` and as fallback
+  when the daemon socket is missing, old or returns an error (the fallback
+  hides a visible overlay over its socket and restores it afterward).
 - NEVER use or launch `spectacle` for screenshots on this machine: background
   full-screen capture was observed consuming 23 GB anonymous RSS, triggering
   the kernel OOM killer and killing the whole OpenCode process group. Always
-  use `look.py desktop` for the full desktop and `look.py window` for X
-  windows.
+  use `shot.py desktop` (or the compatible `look.py` wrapper) for the full
+  desktop and `shot.py window` for X windows.
 - `import -window <xid> out.png` captures one X window. `import -window root`
   may fail under Xwayland.
 - List managed windows with `xprop -root _NET_CLIENT_LIST`, then query
@@ -202,7 +210,8 @@ given.
    when the overlay cannot deliver the click, such as a native Wayland surface
    that ignores XSendEvent. `kwinpointer pos` is read-only; `move`, `click`,
    `double`, `down` and `up` move or click the shared real Wayland pointer.
-   Move first, confirm with `look.py`, then click; never race the user's mouse.
+   Move first, confirm with `shot.py` (or the `look.py` wrapper), then click;
+   never race the user's mouse.
 5. **Direct XSendEvent fallback (`scripts/xwin`).** Use when the overlay is
    unavailable or only window metadata/events are needed: `xwin click <xid>
 X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
@@ -221,43 +230,61 @@ X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
 
 ## Fast vision
 
-Use `scripts/look.py` instead of manually saving a full PNG and reading it.
-It prints one metadata line (path, root origin, crop, view size, scale and
-mapping) and writes a compact image.
+Use `scripts/shot.py` instead of manually saving a full PNG and reading it.
+`scripts/look.py` remains a compatible wrapper with the same CLI and helper
+re-exports. `shot.py` prints one metadata line by default (path, root origin,
+crop, view size, scale and mapping) and writes a compact image.
 
-- `look.py window XID` - full window, auto-scaled to max width 1100 JPEG.
-- `look.py window XID --crop X,Y,W,H` - full-resolution detail crop in
-  window-local coordinates.
-- `look.py changed XID` - capture the window and diff against the last capture
+- `shot.py window XID` - full window, auto-scaled to max width 1100 JPEG.
+- `shot.py window XID --crop X,Y,W,H` - full-resolution detail crop in
+  window-local coordinates. `--json` prints one metadata object.
+- `shot.py changed XID` - capture the window and diff against the last capture
   for that XID. Prints `changed=no` (do not read anything) or writes a padded
   crop of only the changed region (`changed=large` falls back to a scaled full
   view). Baseline state is kept per window ID under
   `/tmp/opencode/computer-use/state/`.
-- `look.py changed desktop` - same diff flow for the full desktop via KWin
-  ScreenShot2 with baseline `/tmp/opencode/computer-use/state/desktop.png`; no
-  Spectacle process. The current session overlay is hidden during capture so
-  it does not pollute the diff.
-- `look.py desktop` - full desktop captured via KWin ScreenShot2 D-Bus
-  directly with no Spectacle process, scaled (default max width 1280). The
-  current session overlay is hidden by default; pass `--show-overlay` to
-  include it explicitly. Both desktop commands accept `--session ID`.
+- `shot.py changed desktop` - same diff flow for the full desktop with baseline
+  `/tmp/opencode/computer-use/state/desktop.png`; no Spectacle process. The
+  default daemon-side capture excludes the current session overlay without
+  hiding or flickering it. `--wait-change SECONDS` polls the baseline until a
+  difference appears or the timeout expires (JSON timeout metadata when
+  `--json`); `--regions N` splits the change into up to N padded crops.
+- `shot.py desktop` - full desktop captured through the current session daemon
+  with no Spectacle process, scaled (default max width 1280). The daemon calls
+  KWin ScreenShot2 with `hide-caller-windows=true`, so the overlay stays
+  visible (no hide/show flicker) and is excluded by default. Pass
+  `--show-overlay` to use a direct KWin capture with
+  `hide-caller-windows=false` and include the overlay explicitly. If the
+  session daemon socket is missing, old or returns an error, capture falls
+  back to direct KWin capture (hiding a visible overlay through its socket and
+  restoring it). All desktop commands accept `--session ID`; `--settle SECONDS`
+  captures until two consecutive raw frames match or the timeout expires;
+  `--json` prints one JSON object with `path`, `root_x`, `root_y`, `full_w`,
+  `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`, `view_h`,
+  `scale`, `mapping`, `source`, `xid`, `overlay_included`, plus `changed`,
+  `bbox`, `timeout` and `regions` for `changed`. `--regions` implies JSON and
+  each region object has flattened keys (`path`, `bbox`, `root_x`, `root_y`,
+  `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`,
+  `view_h`, `scale`, `mapping`); top-level fields mirror the primary region,
+  and a single remaining region keeps single-image behavior.
 - Coordinate mapping is printed: `root = (root_x + crop_x + px/scale,
 root_y + crop_y + py/scale)`.
 
 Combine an action and the following capture in one shell command when no
 decision is needed between them, for example
-`cursorctl.py clickat 0x2e0000c 105 12 140 && sleep 0.3 && look.py changed
+`cursorctl.py clickat 0x2e0000c 105 12 140 && sleep 0.3 && shot.py changed
 0x2e0000c`, then read only the printed path. Do not read a full image again
 when `changed=no`. If a dialog opened, list windows and capture the new small
-window directly. Use `look.py desktop --show-overlay` when checking that the
-overlay label is above both native Wayland and Xwayland windows.
+window directly. Use `shot.py desktop --show-overlay` (or the `look.py`
+wrapper) when checking that the overlay label is above both native Wayland and
+Xwayland windows.
 
-Measured here: raw `import -window` is 0.03-0.10 s; `look.py window` about 0.09 s
-and `look.py changed` about 0.2 s including diff. Capture is not the bottleneck;
-the number of round trips and image pixels/tokens are. A 1625x1000 window at
-1100x677 removes about 2.2x pixels; a 600x250 crop removes about 10x versus the
-full window; small diff crops remove much more. Use crops or `changed` for
-verification and a full view only for layout.
+Measured here: raw `import -window` is 0.03-0.10 s; `shot.py window` about
+0.09 s and `shot.py changed` about 0.2 s including diff. Capture is not the
+bottleneck; the number of round trips and image pixels/tokens are. A 1625x1000
+window at 1100x677 removes about 2.2x pixels; a 600x250 crop removes about 10x
+versus the full window; small diff crops remove much more. Use crops or
+`changed` for verification and a full view only for layout.
 
 ## OCR and self-check
 
@@ -292,10 +319,11 @@ whether `source=bundled` or `source=system` was selected.
   3. Otherwise, the newest existing `.jpg` or `.png` directly under
      `/tmp/opencode/computer-use/` by mtime.
      If none is found it exits nonzero and tells you to pass `--image PATH`, set
-     `COMPUTER_USE_IMAGE`, or run `ui.py shot` first. `look.py` prints its unique
-     `path=...` (for example `look-<pid>.jpg`), which can be passed explicitly.
+     `COMPUTER_USE_IMAGE`, or run `ui.py shot` first. `shot.py` (and the
+     `look.py` wrapper) prints its unique `path=...` (for example
+     `look-<pid>.jpg`), which can be passed explicitly.
 - OCR boxes are in image pixels, not root coordinates. For a scaled or cropped
-  `look.py` image, convert with the printed mapping before using
+  `shot.py`/`look.py` image, convert with the printed mapping before using
   `cursorctl.py` or `xwin`; `ui.py click-pixel` handles the mapping itself for
   the last `ui.py shot` image.
 
@@ -303,9 +331,10 @@ whether `source=bundled` or `source=system` was selected.
 KDE/KWin, driver or skill updates. It uses only the Python standard library
 plus optional gi/Atspi and checks: Wayland environment and socket; required
 Wayland protocols via `wayland-info`; KWin ScreenShot2 D-Bus availability;
-required helper binaries and optional scripts; the overlay binary basename
-(`xwaylandvideobridge`); `look.py desktop` capture time, child RSS and that no
-Spectacle process was spawned; an ephemeral overlay cursor daemon start, label
+required helper binaries and scripts (including executable `shot.py` and
+`look.py`); the overlay binary basename (`xwaylandvideobridge`); the
+`look.py desktop` wrapper capture time, child RSS and that no Spectacle
+process was spawned; an ephemeral overlay cursor daemon start, label
 and clean socket/process shutdown; bundled Tesseract version and a tiny OCR
 smoke test; and AT-SPI availability. It prints one `PASS`, `WARN` or `FAIL`
 line per check and a `SUMMARY` line. `WARN` is non-fatal (for example optional
@@ -318,8 +347,9 @@ exit nonzero and should be fixed before relying on the helper.
    printed image path, then `ui.py click-pixel PX PY` and read only the diff if
    it changed. Use `ui.py find TEXT` for accessible apps to avoid vision.
 2. If using lower-level helpers, list windows and identify the exact window ID,
-   title, size and origin; capture with `look.py window <id>` or `look.py
-desktop`, and read the printed coordinate mapping.
+   title, size and origin; capture with `shot.py window <id>` or `shot.py
+desktop` (or the compatible `look.py` wrapper), and read the printed
+   coordinate mapping.
 3. Compute coordinates using the printed mapping. When fonts or DPI change,
    every coordinate scales; a crop prints its own offset and scale.
 4. Act, wait a bounded moment, list windows again in case a modal child opened,
@@ -366,7 +396,8 @@ desktop`, and read the printed coordinate mapping.
 
 Run scripts from this skill's `scripts/` directory. Run `scripts/build.sh` once
 if `xwin`, `kwinpointer` or `xwaylandvideobridge` is missing; it compiles all
-three helpers and removes any stale `cursor-daemon` binary.
+three helpers (the overlay daemon links `gio-2.0` for daemon-side capture) and
+removes any stale `cursor-daemon` binary.
 
 ```
 # primary high-level workflow (state, mapping, click, diff in one helper)
@@ -408,13 +439,18 @@ ukey.py leftmeta-leftalt-k
 ukey.py type "kwin scripts"
 ukey.py type --no-layout-switch "ascii only"
 
-# fast vision
-look.py window 0x2e00004
-look.py window 0x2e00004 --crop 300,200,500,300
-look.py changed 0x2e00004
-look.py changed desktop
+# fast vision (shot.py is primary; look.py remains a compatible wrapper)
+shot.py window 0x2e00004
+shot.py window 0x2e00004 --crop 300,200,500,300 --json
+shot.py changed 0x2e00004
+shot.py changed desktop
+shot.py changed desktop --wait-change 2 --json
+shot.py changed desktop --regions 3
+shot.py desktop
+shot.py desktop --show-overlay
+shot.py desktop --json --settle 0.5
+shot.py desktop --session SESSION_ID
 look.py desktop
-look.py desktop --show-overlay
 
 # OCR (optional; coordinates are image pixels; no --image uses last ui.py shot)
 ocr.py --version
@@ -473,8 +509,9 @@ selection.
 
 - NEVER run Spectacle for screenshots on this machine: a full-screen capture
   was observed using 23 GB anonymous RSS and triggering the kernel OOM killer,
-  killing the whole OpenCode process group. Always use `look.py desktop` for
-  the full desktop and `look.py window` for X windows.
+  killing the whole OpenCode process group. Always use `shot.py desktop` (or
+  the compatible `look.py` wrapper) for the full desktop and `shot.py window`
+  for X windows.
 - `xprop _NET_CLIENT_LIST` shows managed top-level windows only; a recursive
   `XQueryTree` can confirm hidden mapped dialogs. A title may stay unchanged
   while another modal opens.
@@ -493,14 +530,15 @@ selection.
   their own PID; do not start another copy or poll them.
 - Check every tab and dialog of a new app before reporting status; a screenshot
   taken in the same command as a click may show the old screen.
-- `look.py changed` reports a large bbox when focus/active styling changes (for
-  example after a window gains focus); it then uses a scaled full view. State is
-  keyed by XID, so restarting an app starts a fresh baseline.
+- `shot.py changed` (and its `look.py` wrapper) reports a large bbox when
+  focus/active styling changes (for example after a window gains focus); it
+  then uses a scaled full view. State is keyed by XID, so restarting an app
+  starts a fresh baseline.
 - `kwinpointer` moves the shared system cursor. If the user moves the mouse at
   the same time, re-check `kwinpointer pos` before clicking; do not race.
-- `look.py` metadata mapping uses image pixels in the saved view, not native
-  window pixels when `scale != 1`; convert before calling `cursorctl.py move`,
-  `cursorctl.py clickat` or `xwin`.
+- `shot.py`/`look.py` metadata mapping uses image pixels in the saved view,
+  not native window pixels when `scale != 1`; convert before calling
+  `cursorctl.py move`, `cursorctl.py clickat` or `xwin`.
 - The compact overlay surface is about 264x58, hotspot/arrow tip `(30,28)`.
   The click pulse ring expands to about 16px radius around the tip and stays
   inside the surface without clipping. Long session titles are ellipsized at
@@ -538,12 +576,25 @@ selection.
 - `ui.py shot` state is keyed per session under `/tmp/opencode/computer-use/`
   and is updated by explicit shots and new-window captures. Post-click diff
   output prints `click-state=unchanged` and does not replace the coordinate
-  state used by `click-pixel`. `look.py changed desktop` keeps its own
-  baseline at `/tmp/opencode/computer-use/state/desktop.png`.
-- Desktop captures hide the current session overlay through its Unix socket
-  and restore visibility afterwards; an already hidden or idle-hidden overlay
-  stays hidden. Socket errors never fail a capture. Use `--show-overlay` only
-  when deliberately testing the overlay itself.
+  state used by `click-pixel`. `shot.py changed desktop` keeps its own
+  baseline at `/tmp/opencode/computer-use/state/desktop.png`; the `look.py`
+  wrapper shares it.
+- Default desktop captures use the session cursor daemon's `capture` command,
+  which calls KWin with `hide-caller-windows=true`; the overlay stays visible
+  (no hide/show flicker) and is excluded from the frame. `--show-overlay` uses
+  a direct KWin call with `hide-caller-windows=false` and never changes
+  overlay visibility. If the daemon socket is missing, old or returns an
+  error, `shot.py` falls back to direct capture that hides a visible overlay
+  over its Unix socket and restores it afterward; an already hidden or
+  idle-hidden overlay stays hidden and socket errors never fail a capture.
+  Use `--show-overlay` only when deliberately testing the overlay itself.
+- `--regions N` on `shot.py changed` implies `--json` and emits a `regions`
+  list whose entries use flattened keys (`path`, `bbox`, `root_x`, `root_y`,
+  `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`,
+  `view_h`, `scale`, `mapping`); top-level metadata mirrors the primary
+  region. If only one region remains, the single-image behavior is kept;
+  `changed=no` JSON still includes an empty `regions` list when `--regions`
+  was requested.
 - `ukey.py type` temporarily switches KDE's active keyboard layout to US via
   `org.kde.keyboard` and restores it in a `finally` block. Older behavior sent
   physical keycodes into the active layout, so on Russian layout

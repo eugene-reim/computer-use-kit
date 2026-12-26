@@ -44,7 +44,8 @@ alone when the UI change must also be verified with a screenshot.
 
 ## Safety constraints
 
-- Never launch Spectacle. Use `look.py` (KWin ScreenShot2) for capture.
+- Never launch Spectacle. Use `shot.py` (KWin ScreenShot2) for capture;
+  `look.py` is a compatible wrapper for existing commands.
 - The borrowed-pointer fallback must always restore the saved shared pointer
   position; do not leave the pointer moved.
 - Keep overlays hidden or cleanly stopped after scratch tests. Clean scratch
@@ -63,13 +64,17 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/SKILL.md`: operational instructions, routes, traps and helper
   examples.
 - `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping.
-- `skill/scripts/look.py`: fast KWin ScreenShot2 desktop and X11 window
-  capture, crops and changed-region diffs.
+- `skill/scripts/shot.py`: primary KWin ScreenShot2 desktop and X11 window
+  capture, crops, changed-region diffs, JSON, settle/wait-change and regions.
+  Default desktop capture uses the session daemon `capture` command, which
+  excludes the overlay without hiding it; `--show-overlay` includes it.
+- `skill/scripts/look.py`: compatibility wrapper re-exporting `shot.py`
+  helpers and delegating its CLI to `shot.main()`.
 - `skill/scripts/cursorctl.py`: per-session overlay client.
-- `skill/scripts/cursor-daemon.c`: overlay daemon source, compiled to
-  `skill/scripts/xwaylandvideobridge`. Keep the output basename
-  `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter depend on
-  it. Do not rename it.
+- `skill/scripts/cursor-daemon.c`: overlay daemon source with GIO D-Bus
+  `capture`, compiled to `skill/scripts/xwaylandvideobridge`. Keep the output
+  basename `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter
+  depend on it. Do not rename it.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper.
 - `skill/scripts/ocr.py`: OCR wrapper for the bundled Tesseract runtime with
   PATH fallback.
