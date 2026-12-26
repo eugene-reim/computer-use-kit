@@ -15,6 +15,10 @@
  *   label           print current label
  *   state           print hidden/idle/position/idle_seconds
  *   pos             print current arrow tip coordinates
+ *   capture         capture desktop via KWin ScreenShot2 excluding this
+ *                   overlay; reply ok capture width=W height=H stride=S
+ *                   format=F followed by stride*height raw bytes, or
+ *                   err capture MESSAGE
  *   ping            reply pong
  *   quit            stop daemon and remove socket
  *
@@ -43,6 +47,7 @@
 #include <wayland-client.h>
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
+#include <gio/gio.h>
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 /* The generated layer-shell protocol references xdg_popup_interface for the
@@ -524,6 +529,310 @@ static void send_line(int fd, const char *s) {
     }
 }
 
+static int send_all_timeout(int fd, const void *data, size_t len,
+                            int timeout_ms) {
+    const unsigned char *p = data;
+    size_t remaining = len;
+    uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
+    while (remaining > 0) {
+        ssize_t n = send(fd, p, remaining, MSG_NOSIGNAL);
+        if (n > 0) {
+            p += n;
+            remaining -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t now = now_ms();
+            if (now >= deadline) return -1;
+            uint64_t left = deadline - now;
+            int wait_ms = left > 1000 ? 1000 : (int)left;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+struct capture_reader {
+    int fd;
+    GByteArray *data;
+    GMutex mutex;
+    GCond cond;
+    gboolean done;
+    gboolean stop;
+};
+
+struct capture_frame {
+    int width;
+    int height;
+    int stride;
+    int format;
+    GByteArray *data;
+};
+
+static gpointer capture_reader_thread(gpointer arg) {
+    struct capture_reader *r = arg;
+    unsigned char buf[65536];
+    for (;;) {
+        g_mutex_lock(&r->mutex);
+        gboolean stop = r->stop;
+        g_mutex_unlock(&r->mutex);
+        if (stop) break;
+        struct pollfd pfd;
+        pfd.fd = r->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = read(r->fd, buf, sizeof(buf));
+            if (n > 0) {
+                g_mutex_lock(&r->mutex);
+                g_byte_array_append(r->data, buf, (guint)n);
+                g_cond_broadcast(&r->cond);
+                g_mutex_unlock(&r->mutex);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        }
+        break;
+    }
+    g_mutex_lock(&r->mutex);
+    r->done = TRUE;
+    g_cond_broadcast(&r->cond);
+    g_mutex_unlock(&r->mutex);
+    return NULL;
+}
+
+static gboolean variant_get_int64(GVariant *dict, const char *key,
+                                  gint64 *out) {
+    GVariant *value = g_variant_lookup_value(dict, key, NULL);
+    if (value == NULL) return FALSE;
+    gboolean ok = TRUE;
+    if (g_variant_is_of_type(value, G_VARIANT_TYPE_INT32)) {
+        *out = g_variant_get_int32(value);
+    } else if (g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32)) {
+        *out = (gint64)g_variant_get_uint32(value);
+    } else if (g_variant_is_of_type(value, G_VARIANT_TYPE_INT64)) {
+        *out = g_variant_get_int64(value);
+    } else if (g_variant_is_of_type(value, G_VARIANT_TYPE_UINT64)) {
+        guint64 u = g_variant_get_uint64(value);
+        if (u > (guint64)G_MAXINT64) ok = FALSE;
+        else *out = (gint64)u;
+    } else if (g_variant_is_of_type(value, G_VARIANT_TYPE_DOUBLE)) {
+        *out = (gint64)g_variant_get_double(value);
+    } else {
+        ok = FALSE;
+    }
+    g_variant_unref(value);
+    return ok;
+}
+
+static gboolean capture_workspace_frame(struct capture_frame *frame,
+                                        char **err_out) {
+    memset(frame, 0, sizeof(*frame));
+    *err_out = NULL;
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) < 0) {
+        *err_out = g_strdup_printf("pipe failed: %s", strerror(errno));
+        return FALSE;
+    }
+    GByteArray *data = g_byte_array_new();
+    struct capture_reader rd;
+    memset(&rd, 0, sizeof(rd));
+    rd.fd = pfd[0];
+    rd.data = data;
+    g_mutex_init(&rd.mutex);
+    g_cond_init(&rd.cond);
+    GThread *thread = g_thread_new("capture-reader",
+                                   capture_reader_thread, &rd);
+
+    GError *error = NULL;
+    GDBusConnection *conn = NULL;
+    GUnixFDList *fdlist = NULL;
+    GVariant *res = NULL;
+    GVariant *meta = NULL;
+    gboolean ok = FALSE;
+    int width = 0, height = 0, stride = 0, format = 16;
+
+    conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    if (!conn) {
+        *err_out = g_strdup_printf("session bus unavailable: %s",
+                                   error ? error->message : "unknown error");
+        goto done;
+    }
+    fdlist = g_unix_fd_list_new();
+    gint fd_index = g_unix_fd_list_append(fdlist, pfd[1], &error);
+    if (fd_index < 0) {
+        *err_out = g_strdup_printf("fd list append failed: %s",
+                                   error ? error->message : "unknown error");
+        goto done;
+    }
+    {
+        GVariantBuilder opts_builder;
+        g_variant_builder_init(&opts_builder, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&opts_builder, "{sv}", "include-cursor",
+                              g_variant_new_boolean(FALSE));
+        g_variant_builder_add(&opts_builder, "{sv}", "native-resolution",
+                              g_variant_new_boolean(FALSE));
+        g_variant_builder_add(&opts_builder, "{sv}", "hide-caller-windows",
+                              g_variant_new_boolean(TRUE));
+        GVariant *opts = g_variant_builder_end(&opts_builder);
+        GVariant *params = g_variant_new("(@a{sv}h)", opts,
+                                         (gint32)fd_index);
+        res = g_dbus_connection_call_with_unix_fd_list_sync(
+            conn,
+            "org.kde.KWin",
+            "/org/kde/KWin/ScreenShot2",
+            "org.kde.KWin.ScreenShot2",
+            "CaptureWorkspace",
+            params,
+            G_VARIANT_TYPE("(a{sv})"),
+            G_DBUS_CALL_FLAGS_NONE,
+            5000,
+            fdlist,
+            NULL,
+            NULL,
+            &error);
+    }
+    if (pfd[1] >= 0) {
+        close(pfd[1]);
+        pfd[1] = -1;
+    }
+    if (!res) {
+        *err_out = g_strdup_printf("KWin CaptureWorkspace failed: %s",
+                                   error ? error->message : "unknown error");
+        goto done;
+    }
+    meta = g_variant_get_child_value(res, 0);
+    gint64 value = 0;
+    if (!variant_get_int64(meta, "width", &value) || value <= 0 ||
+        value > G_MAXINT) {
+        *err_out = g_strdup("invalid screenshot metadata: bad width");
+        goto done;
+    }
+    width = (int)value;
+    if (!variant_get_int64(meta, "height", &value) || value <= 0 ||
+        value > G_MAXINT) {
+        *err_out = g_strdup("invalid screenshot metadata: bad height");
+        goto done;
+    }
+    height = (int)value;
+    if (!variant_get_int64(meta, "stride", &value) ||
+        value < (gint64)width * 4 || value > G_MAXINT) {
+        *err_out = g_strdup("invalid screenshot metadata: bad stride");
+        goto done;
+    }
+    stride = (int)value;
+    if (variant_get_int64(meta, "format", &value)) {
+        if (value < 0 || value > G_MAXINT) {
+            *err_out = g_strdup("invalid screenshot metadata: bad format");
+            goto done;
+        }
+        format = (int)value;
+    }
+
+    {
+        guint64 expected64 = (guint64)stride * (guint64)height;
+        if (expected64 > (guint64)G_MAXSIZE) {
+            *err_out = g_strdup("screenshot payload too large");
+            goto done;
+        }
+        gsize expected = (gsize)expected64;
+        g_mutex_lock(&rd.mutex);
+        gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+        while (!rd.done && rd.data->len < expected) {
+            gint64 now = g_get_monotonic_time();
+            if (now >= deadline) break;
+            g_cond_wait_until(&rd.cond, &rd.mutex, deadline);
+        }
+        g_mutex_unlock(&rd.mutex);
+        g_mutex_lock(&rd.mutex);
+        rd.stop = TRUE;
+        g_mutex_unlock(&rd.mutex);
+        g_thread_join(thread);
+        thread = NULL;
+        if (rd.data->len < expected) {
+            *err_out = g_strdup_printf(
+                "short screenshot payload: got=%u expected=%" G_GSIZE_FORMAT,
+                rd.data->len, expected);
+            goto done;
+        }
+    }
+    frame->width = width;
+    frame->height = height;
+    frame->stride = stride;
+    frame->format = format;
+    frame->data = data;
+    data = NULL;
+    ok = TRUE;
+
+done:
+    if (pfd[1] >= 0) close(pfd[1]);
+    if (thread != NULL) {
+        g_mutex_lock(&rd.mutex);
+        rd.stop = TRUE;
+        g_mutex_unlock(&rd.mutex);
+        g_thread_join(thread);
+    }
+    if (pfd[0] >= 0) close(pfd[0]);
+    g_mutex_clear(&rd.mutex);
+    g_cond_clear(&rd.cond);
+    if (data != NULL) g_byte_array_unref(data);
+    if (meta != NULL) g_variant_unref(meta);
+    if (res != NULL) g_variant_unref(res);
+    if (fdlist != NULL) g_object_unref(fdlist);
+    if (conn != NULL) g_object_unref(conn);
+    if (error != NULL) g_error_free(error);
+    return ok;
+}
+
+static void handle_capture_command(int fd) {
+    struct capture_frame frame;
+    char *err = NULL;
+    if (!capture_workspace_frame(&frame, &err)) {
+        char *clean = g_strdup(err ? err : "failed");
+        for (char *p = clean; *p; p++) {
+            if (*p == '\r' || *p == '\n') *p = ' ';
+        }
+        char *line = g_strdup_printf("err capture %s\n", clean);
+        send_all_timeout(fd, line, strlen(line), 5000);
+        g_free(line);
+        g_free(clean);
+        g_free(err);
+        return;
+    }
+    char header[160];
+    int n = snprintf(header, sizeof(header),
+                     "ok capture width=%d height=%d stride=%d format=%d\n",
+                     frame.width, frame.height, frame.stride, frame.format);
+    if (n <= 0 || (size_t)n >= sizeof(header)) {
+        const char *msg = "err capture header overflow\n";
+        send_all_timeout(fd, msg, strlen(msg), 5000);
+    } else if (send_all_timeout(fd, header, (size_t)n, 5000) == 0) {
+        gsize expected = (gsize)frame.stride * (gsize)frame.height;
+        send_all_timeout(fd, frame.data->data, expected, 10000);
+    }
+    g_byte_array_unref(frame.data);
+}
+
 static void handle_command(int fd, char *line) {
     while (*line == ' ' || *line == '\t') line++;
     size_t len = strlen(line);
@@ -533,6 +842,8 @@ static void handle_command(int fd, char *line) {
     }
     if (strcmp(line, "ping") == 0) {
         send_line(fd, "pong\n");
+    } else if (strcmp(line, "capture") == 0) {
+        handle_capture_command(fd);
     } else if (strcmp(line, "click") == 0) {
         reset_idle();
         hidden = 0;
