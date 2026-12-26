@@ -9,7 +9,7 @@ Usage:
 Prints one metadata line; then Read the printed path with the read tool.
 The desktop capture uses KWin ScreenShot2 directly and never launches Spectacle.
 """
-import argparse, ctypes, os, subprocess, sys
+import argparse, contextlib, ctypes, hashlib, os, re, socket, subprocess, sys
 from pathlib import Path
 from PIL import Image, ImageChops
 
@@ -17,6 +17,58 @@ OUT_DIR = Path('/tmp/opencode/computer-use')
 STATE_DIR = OUT_DIR / 'state'
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def default_session():
+    return os.environ.get('OPENCODE_SESSION_ID') or 'default-session'
+
+
+def overlay_socket_path(session):
+    safe = re.sub(r'[^A-Za-z0-9_.-]', '_', session)[:48] or 'session'
+    digest = hashlib.sha256(session.encode('utf-8')).hexdigest()[:8]
+    xdg = os.environ.get('XDG_RUNTIME_DIR')
+    base = Path(xdg) if xdg else Path('/tmp/opencode')
+    return base / 'computer-use' / ('cursor-%s-%s.sock' % (safe, digest))
+
+
+def _overlay_cmd(sock_path, cmd, timeout=0.4):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(str(sock_path))
+        s.sendall((cmd + '\n').encode('utf-8'))
+        data = b''
+        while b'\n' not in data and len(data) < 4096:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data.decode('utf-8', 'replace').strip()
+
+
+@contextlib.contextmanager
+def overlay_hidden(session, suppress=True):
+    was_visible = False
+    sock_path = None
+    if suppress and session:
+        candidate = overlay_socket_path(session)
+        if candidate.exists():
+            try:
+                state = _overlay_cmd(candidate, 'state')
+                if 'hidden=0' in state:
+                    resp = _overlay_cmd(candidate, 'hide')
+                    if resp.startswith('ok'):
+                        was_visible = True
+                        sock_path = candidate
+            except OSError:
+                was_visible = False
+    try:
+        yield
+    finally:
+        if was_visible and sock_path is not None:
+            try:
+                _overlay_cmd(sock_path, 'show')
+            except OSError:
+                pass
 
 # --- Xlib window geometry (no python-xlib dependency) ---
 X = ctypes.cdll.LoadLibrary('libX11.so.6')
@@ -124,7 +176,14 @@ def save_pil(im, out_path, max_width, png=False):
     return im.width, im.height
 
 
-def capture_workspace():
+def capture_workspace(session=None, show_overlay=False):
+    """Capture the full desktop with the session overlay hidden by default."""
+    with overlay_hidden(session or default_session(),
+                        suppress=not show_overlay):
+        return _capture_workspace_raw()
+
+
+def _capture_workspace_raw():
     """Capture the full desktop via KWin ScreenShot2 directly (no Spectacle process)."""
     import select, threading, time
     import gi
@@ -205,7 +264,8 @@ def capture_workspace():
 
 def cmd_desktop(args):
     out = Path(args.out) if args.out else OUT_DIR / f'look-{os.getpid()}.jpg'
-    im = capture_workspace()
+    im = capture_workspace(session=getattr(args, 'session', None),
+                           show_overlay=getattr(args, 'show_overlay', False))
     w, h = im.size
     vw, vh = save_pil(im, out, args.max_width, args.png)
     metadata(out, 0, 0, w, h, 0, 0, w, h, vw, vh, vw / w)
@@ -250,7 +310,8 @@ def cmd_changed(args):
     out = Path(args.out) if args.out else OUT_DIR / f'look-{os.getpid()}.jpg'
     if args.xid == 'desktop':
         state = STATE_DIR / 'desktop.png'
-        cur = capture_workspace()
+        cur = capture_workspace(session=getattr(args, 'session', None),
+                                show_overlay=getattr(args, 'show_overlay', False))
         w, h = cur.size
         compare_and_emit(cur, state, out, 0, 0, w, h, args.max_width, args.png)
         return
@@ -275,12 +336,17 @@ def main():
         p.add_argument('--max-width', type=int, default=1100)
         p.add_argument('--out', default=None)
         p.add_argument('--png', action='store_true')
+        p.add_argument('--session', default=None)
         if name == 'window':
             p.add_argument('--crop', default=None)
+        else:
+            p.add_argument('--show-overlay', action='store_true')
     p = sub.add_parser('desktop')
     p.add_argument('--max-width', type=int, default=1280)
     p.add_argument('--out', default=None)
     p.add_argument('--png', action='store_true')
+    p.add_argument('--session', default=None)
+    p.add_argument('--show-overlay', action='store_true')
     args = ap.parse_args()
     if args.cmd == 'window': cmd_window(args)
     elif args.cmd == 'desktop': cmd_desktop(args)
