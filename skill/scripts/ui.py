@@ -159,7 +159,7 @@ def capture_window(session, xid, max_width=None, out=None):
 
 
 def capture_desktop(session, max_width=None, out=None):
-    cmd = [LOOK, "desktop"]
+    cmd = [LOOK, "desktop", "--session", session]
     if max_width:
         cmd += ["--max-width", str(max_width)]
     if out:
@@ -281,7 +281,7 @@ def emit_changed_result(session, res_stdout, source, xid, persist=True):
 def post_shot(session, state, source, xid, pre_active, max_width=None, out=None):
     if source == "window" and xid:
         cmd = [LOOK, "changed", str(xid), "--max-width",
-               str(max_width or 1100)]
+               str(max_width or 1100), "--session", session]
         if out:
             cmd += ["--out", out]
         res = run(cmd, timeout=30, check=False)
@@ -301,7 +301,8 @@ def post_shot(session, state, source, xid, pre_active, max_width=None, out=None)
         return capture_desktop(session, max_width or 1280, out)
     # Desktop source. Diff output is only for verification and must not
     # replace the explicit shot state used by click-pixel.
-    cmd = [LOOK, "changed", "desktop", "--max-width", str(max_width or 1280)]
+    cmd = [LOOK, "changed", "desktop", "--max-width", str(max_width or 1280),
+           "--session", session]
     if out:
         cmd += ["--out", out]
     res = run(cmd, timeout=30)
