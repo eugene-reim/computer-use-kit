@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Discover display and session variables from the live plasmashell process."""
 import os
+import stat
 from pathlib import Path
 
 SESSION_KEYS = (
@@ -30,11 +31,12 @@ def _parse_environ(data):
     return values
 
 
-def _owned_by(entry, uid):
+def _owned_dir(entry, uid):
     try:
-        return entry.stat().st_uid == uid
+        st = entry.stat()
     except OSError:
         return False
+    return st.st_uid == uid and stat.S_ISDIR(st.st_mode)
 
 
 def session_environ(proc_root=Path("/proc"), uid=None):
@@ -52,12 +54,11 @@ def session_environ(proc_root=Path("/proc"), uid=None):
             continue
         pids.append((int(entry.name), entry.name, entry))
     pids.sort(key=lambda item: (item[0], item[1]))
+    values = {}
     for _, _, entry in pids:
-        if not _owned_by(entry, uid):
+        if not _owned_dir(entry, uid):
             continue
         try:
-            if not entry.is_dir():
-                continue
             comm = (entry / "comm").read_text(
                 encoding="utf-8", errors="replace").strip()
         except OSError:
@@ -68,10 +69,10 @@ def session_environ(proc_root=Path("/proc"), uid=None):
             data = (entry / "environ").read_bytes()
         except OSError:
             continue
-        found = _parse_environ(data)
-        if found:
-            return found
-    return {}
+        for key, value in _parse_environ(data).items():
+            if key not in values:
+                values[key] = value
+    return values
 
 
 def ensure_session_env(env=None, proc_root=Path("/proc"), uid=None):
