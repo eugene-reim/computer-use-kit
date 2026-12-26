@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,9 +9,47 @@
 #include <wayland-client.h>
 #include "fake-input-client-protocol.h"
 
+/*
+ * Axis units per wheel notch for org_kde_kwin_fake_input_axis. Calibrated
+ * on KDE Plasma 6.8.4 with a Tk XWayland text view and a GTK3 native
+ * Wayland scrolled view: 10 axis units produced one wheel notch (one X11
+ * wheel button event / Wayland scroll delta 1.0), 30 produced three and
+ * 120 produced twelve.
+ */
+#define AXIS_UNITS_PER_NOTCH 10.0
+
 static struct wl_display *wdisplay;
 static struct wl_registry *registry;
 static struct org_kde_kwin_fake_input *fake_input;
+static volatile sig_atomic_t interrupted = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    interrupted = 1;
+}
+
+static int parse_double(const char *text, double *out) {
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(text, &end);
+    if (end == text || *end != '\0' || errno != 0 || !isfinite(value)) {
+        return 0;
+    }
+    *out = value;
+    return 1;
+}
+
+static int parse_nonneg_int(const char *text, int *out) {
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || errno != 0 || value < 0 ||
+        value > 600000) {
+        return 0;
+    }
+    *out = (int)value;
+    return 1;
+}
 
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
                             const char *interface, uint32_t version) {
@@ -40,10 +81,16 @@ static int connect_wayland(void) {
     return 0;
 }
 
-static void move_abs(double x, double y) {
+static int move_abs(double x, double y) {
     org_kde_kwin_fake_input_pointer_motion_absolute(
         fake_input, wl_fixed_from_double(x), wl_fixed_from_double(y));
-    wl_display_flush(wdisplay);
+    return wl_display_flush(wdisplay) < 0 ? -1 : 0;
+}
+
+static int axis_event(uint32_t axis, double value) {
+    org_kde_kwin_fake_input_axis(
+        fake_input, axis, wl_fixed_from_double(value));
+    return wl_display_flush(wdisplay) < 0 ? -1 : 0;
 }
 
 static int query_pointer(double *x, double *y) {
@@ -62,10 +109,74 @@ static void press_button(int button, int state) {
     wl_display_flush(wdisplay);
 }
 
+static int do_scroll(double vertical, double horizontal) {
+    if (vertical != 0.0) {
+        if (axis_event(0, vertical * AXIS_UNITS_PER_NOTCH) != 0) return 1;
+    }
+    if (horizontal != 0.0) {
+        if (axis_event(1, horizontal * AXIS_UNITS_PER_NOTCH) != 0) return 1;
+    }
+    return wl_display_roundtrip(wdisplay) < 0 ? 1 : 0;
+}
+
+static int do_drag(double x1, double y1, double x2, double y2, int ms) {
+    int rc = 0;
+    int pressed = 0;
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    if (move_abs(x1, y1) != 0 || wl_display_roundtrip(wdisplay) < 0) {
+        return 1;
+    }
+    usleep(30000);
+    if (interrupted) return 130;
+    press_button(272, 1);
+    pressed = 1;
+    if (wl_display_roundtrip(wdisplay) < 0) {
+        rc = 1;
+        goto cleanup;
+    }
+    int steps = 1;
+    if (ms > 0) {
+        steps = (ms + 15) / 16;
+        if (steps < 2) steps = 2;
+        if (steps > 250) steps = 250;
+    }
+    for (int i = 1; i <= steps; i++) {
+        if (interrupted) {
+            rc = 130;
+            goto cleanup;
+        }
+        double t = (double)i / (double)steps;
+        double e = t * t * (3.0 - 2.0 * t);
+        if (move_abs(x1 + (x2 - x1) * e, y1 + (y2 - y1) * e) != 0) {
+            rc = 1;
+            goto cleanup;
+        }
+        if (ms > 0) usleep((useconds_t)(ms * 1000 / steps));
+    }
+    if (move_abs(x2, y2) != 0) {
+        rc = 1;
+        goto cleanup;
+    }
+    if (wl_display_roundtrip(wdisplay) < 0) {
+        rc = 1;
+        goto cleanup;
+    }
+    usleep(30000);
+cleanup:
+    if (pressed) {
+        press_button(272, 0);
+        if (wl_display_roundtrip(wdisplay) < 0 && rc == 0) rc = 1;
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
-            "usage: kwinpointer pos | move X Y [ms] | click [button] | double [button] | down [button] | up [button]\n");
+            "usage: kwinpointer pos | move X Y [ms] | click [button] | double [button] | down [button] | up [button]\n"
+            "       kwinpointer scroll VERTICAL [HORIZONTAL]  (wheel notches, positive down/right)\n"
+            "       kwinpointer drag X1 Y1 X2 Y2 [ms]  (left-button drag)\n");
         return 2;
     }
     if (strcmp(argv[1], "pos") == 0) {
@@ -73,6 +184,37 @@ int main(int argc, char **argv) {
         if (!query_pointer(&x, &y)) return 1;
         printf("%.0f %.0f\n", x, y);
         return 0;
+    }
+    if (strcmp(argv[1], "scroll") == 0) {
+        if (argc < 3 || argc > 5) {
+            fprintf(stderr, "kwinpointer: bad arguments\n");
+            return 2;
+        }
+        double vertical = 0.0, horizontal = 0.0;
+        if (!parse_double(argv[2], &vertical) ||
+            (argc >= 4 && !parse_double(argv[3], &horizontal))) {
+            fprintf(stderr, "kwinpointer: bad arguments\n");
+            return 2;
+        }
+        if (vertical == 0.0 && horizontal == 0.0) return 0;
+        if (connect_wayland() != 0) return 1;
+        return do_scroll(vertical, horizontal) == 0 ? 0 : 1;
+    }
+    if (strcmp(argv[1], "drag") == 0) {
+        if (argc < 6 || argc > 7) {
+            fprintf(stderr, "kwinpointer: bad arguments\n");
+            return 2;
+        }
+        double x1, y1, x2, y2;
+        int ms = 350;
+        if (!parse_double(argv[2], &x1) || !parse_double(argv[3], &y1) ||
+            !parse_double(argv[4], &x2) || !parse_double(argv[5], &y2) ||
+            (argc == 7 && !parse_nonneg_int(argv[6], &ms))) {
+            fprintf(stderr, "kwinpointer: bad arguments\n");
+            return 2;
+        }
+        if (connect_wayland() != 0) return 1;
+        return do_drag(x1, y1, x2, y2, ms);
     }
     if (connect_wayland() != 0) return 1;
 

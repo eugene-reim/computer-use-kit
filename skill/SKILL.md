@@ -27,6 +27,7 @@ Post-click diffs are verification-only. `ui.py` prints
 `click-state=unchanged` and keeps the saved state from the last explicit
 `ui.py shot` (or new-window capture), so later `click-pixel` calls still map
 against that explicit shot. Run `ui.py shot` again to click from a new view.
+The same stable-state rule applies to default post-shots after scroll and drag.
 
 - `ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]` prints
   look-style metadata (`path=... root=... crop=... view=... scale=...
@@ -55,6 +56,25 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   State is updated to the new context.
 - `ui.py click-at X Y [same click options]` clicks root coordinates with the
   same X11 hit-test vs borrowed-pointer selection and default post-shot.
+- `ui.py scroll-pixel PX PY --dy N [--dx N] [--no-shot] [--shot]` and
+  `ui.py scroll-at X Y --dy N [--dx N] [--no-shot] [--shot]` send wheel
+  notches at mapped pixels or root coordinates. At least one of `--dy`/`--dx`
+  must be nonzero; positive `dy` scrolls down, positive `dx` scrolls right,
+  negative values scroll up/left (for example `scroll-pixel 300 200 --dy 3`,
+  `scroll-at 900 500 --dy -2 --dx 0`). They always use the borrowed shared
+  pointer: save `kwinpointer pos`, hide the overlay, move to the point, send
+  `kwinpointer scroll`, restore the saved pointer, re-show the overlay at the
+  point and pulse. Default post-shot is the stable-state flow; `--no-shot`
+  skips it. Output prints method, root point, deltas and
+  `pointer_restored=x,y`.
+- `ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]` and
+  `ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]` perform a
+  left-button drag between mapped pixels or root coordinates using smooth
+  absolute pointer motion (default 350 ms; `--ms` must be >= 0). They use the
+  same borrowed shared-pointer path, restore the saved pointer even on
+  errors, re-show the overlay at the drag end point and pulse, and run the
+  default stable-state post-shot unless `--no-shot` is passed. Output prints
+  method, start/end points, duration and `pointer_restored=x,y`.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
 [--shot]` uses AT-SPI through `ax.py click`, so accessible apps need no
   vision. On success it moves the overlay to the returned extents center when
@@ -101,6 +121,15 @@ given.
   `XAUTHORITY=/run/user/1000/xauth_*`, `XDG_RUNTIME_DIR` and
   `DBUS_SESSION_BUS_ADDRESS`. Read them from `/proc/<plasmashell-pid>/environ`
   when launching a GUI app from shell.
+- Python entry points (`ui.py`, `shot.py`/`look.py`, `cursorctl.py`,
+  `doctor.py`, `ax.py`, `ukey.py`) call `session_env.py` at `main()` start to
+  fill missing `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
+  `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY` and `XDG_CURRENT_DESKTOP` from the
+  same-UID `plasmashell` process environment. Existing environment values
+  always win; missing values stay missing if no suitable `plasmashell` is
+  found. The Python wrappers export the values for child processes; directly
+  executed C helpers such as `kwinpointer` and `xwin` still need them in the
+  shell environment.
 - `scripts/shot.py` is the primary screenshot helper; `scripts/look.py` remains
   a compatible wrapper with the same CLI and helper re-exports. Default full
   desktop capture goes through the current session cursor daemon Unix socket:
@@ -156,10 +185,18 @@ given.
   `clickat`, `show` and `label` reset the timer and re-show a hidden overlay;
   `hide` hides it manually and `quit` stops the daemon and removes its socket.
 - `scripts/kwinpointer` uses `org_kde_kwin_fake_input` v6 to move the shared
-  real Wayland pointer with absolute coordinates and click; it works across
-  native Wayland, Xwayland and Wine windows. It needs `WAYLAND_DISPLAY` and
-  `XDG_RUNTIME_DIR` (normally inherited by the shell). Use it as the
-  shared-pointer fallback, not as the default visible cursor.
+  real Wayland pointer with absolute coordinates, click, scroll and drag; it
+  works across native Wayland, Xwayland and Wine windows. It needs
+  `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` (normally inherited by the shell).
+  `scroll VERTICAL [HORIZONTAL]` takes wheel notches (positive scrolls
+  down/right, negative up/left; zero axes are skipped) and converts each notch
+  to 10 KDE fake-input axis units (axis 0 vertical, axis 1 horizontal);
+  10 units is one wheel notch in this KDE Plasma 6.8.4 session (verified with
+  Tk XWayland and GTK3 native Wayland scratch views). `drag X1 Y1 X2 Y2 [ms]`
+  performs a left-button drag (button 272) with smooth absolute motion
+  (default 350 ms) and releases the button on completion, interruption or
+  error. Use it as the shared-pointer fallback, not as the default visible
+  cursor.
 
 ## Input routes, in order
 
@@ -209,9 +246,13 @@ given.
 4. **Shared-pointer fallback via KDE fake input (`scripts/kwinpointer`).** Use
    when the overlay cannot deliver the click, such as a native Wayland surface
    that ignores XSendEvent. `kwinpointer pos` is read-only; `move`, `click`,
-   `double`, `down` and `up` move or click the shared real Wayland pointer.
-   Move first, confirm with `shot.py` (or the `look.py` wrapper), then click;
-   never race the user's mouse.
+   `double`, `down`, `up`, `scroll` and `drag` move, click, scroll or drag
+   with the shared real Wayland pointer. `scroll` values are wheel notches
+   (positive down/right, negative up/left); `drag` uses the left button with
+   smooth motion in the given milliseconds (default 350). Move first, confirm
+   with `shot.py` (or the `look.py` wrapper), then click; never race the user's
+   mouse. Prefer `ui.py` scroll/drag commands to get mapping and pointer
+   restoration automatically.
 5. **Direct XSendEvent fallback (`scripts/xwin`).** Use when the overlay is
    unavailable or only window metadata/events are needed: `xwin click <xid>
 X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
@@ -409,6 +450,10 @@ ui.py shot
 ui.py click-pixel 300 160
 ui.py click-pixel 300 160 --double --no-shot
 ui.py click-at 900 500 --button left
+ui.py scroll-pixel 300 160 --dy 3
+ui.py scroll-at 900 500 --dy -2 --dx 1 --no-shot
+ui.py drag-pixel 300 160 500 260 --ms 400
+ui.py drag-at 900 500 1100 620 --no-shot
 ui.py find "OKTOUCH" --app zenity --shot
 ui.py windows
 ui.py active
@@ -434,6 +479,9 @@ kwinpointer pos
 kwinpointer move 1200 700 160
 kwinpointer click 272
 kwinpointer double 272
+kwinpointer scroll 3 0
+kwinpointer scroll -2 1
+kwinpointer drag 300 400 700 500 350
 
 # keyboard
 ukey.py enter
@@ -463,7 +511,7 @@ ocr.py find "Save" --image <printed-path>
 ocr.py image <printed-path>
 ocr.py find "Save" --image <printed-path> --index 0
 
-# environment self-check (needs WAYLAND_DISPLAY and XDG_RUNTIME_DIR)
+# environment self-check (auto-discovers session env; needs plasmashell or env)
 doctor.py
 
 # silent X11/Xwayland controls and window metadata
@@ -566,7 +614,11 @@ selection.
   its daemon. Stale sockets are removed by the daemon on startup.
 - `kwinpointer pos` is the read-only check for the shared system pointer; the
   overlay cursor does not change those coordinates. `ui.py` borrowed-pointer
-  clicks briefly move the shared pointer and restore it before returning.
+  clicks, scrolls and drags briefly move the shared pointer, restore it in a
+  `finally` cleanup, and re-show the overlay at the action endpoint even when
+  the action or restore errors. Scroll/drag notches map to 10 fake-input axis
+  units per notch on this tested KDE Plasma 6.8.4 session; positive values
+  scroll down/right and negative up/left.
 - GTK4 X11 apps (for example zenity 4.x with `GDK_BACKEND=x11`) use XI2 and
   ignore core synthetic `XSendEvent` button events from `xwin click`. For such
   apps use AT-SPI (`ui.py find` / `ax.py`) or the borrowed-pointer path; Xaw,
