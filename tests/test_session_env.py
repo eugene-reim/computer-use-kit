@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import tempfile
@@ -10,7 +11,14 @@ sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 
 from session_env import ensure_session_env, session_environ
 
-import ax
+try:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi  # noqa: F401
+    import ax
+except (ImportError, ValueError):
+    ax = None
+
 import cursorctl
 import doctor
 import shot
@@ -116,6 +124,18 @@ class SessionEnvironTests(FakeProcTestCase):
         self.assertEqual(
             session_environ(self.proc, uid=self.uid), {"DISPLAY": ":60"})
 
+    def test_partial_first_plasmashell_merges_with_later_keys(self):
+        self.add_pid(100, "plasmashell", b"DISPLAY=:100\0")
+        self.add_pid(
+            200,
+            "plasmashell",
+            b"DISPLAY=:200\0WAYLAND_DISPLAY=wayland-2\0",
+        )
+        self.assertEqual(
+            session_environ(self.proc, uid=self.uid),
+            {"DISPLAY": ":100", "WAYLAND_DISPLAY": "wayland-2"},
+        )
+
 
 class EnsureSessionEnvTests(FakeProcTestCase):
     def test_existing_values_win_and_missing_values_are_filled(self):
@@ -148,6 +168,23 @@ class EnsureSessionEnvTests(FakeProcTestCase):
         returned = ensure_session_env(proc_root=self.proc)
         self.assertIs(returned, os.environ)
 
+    def test_cursorctl_socket_paths_read_xdg_runtime_dir_at_call_time(self):
+        session = "dynamic-env-session"
+        digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
+        expected_name = "cursor-%s-%s.sock" % (session, digest)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            unset_path = cursorctl.socket_path(session)
+        self.assertEqual(
+            unset_path,
+            Path("/tmp/opencode") / "computer-use" / expected_name,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ, {"XDG_RUNTIME_DIR": tmp}, clear=True
+            ):
+                discovered_path = cursorctl.socket_path(session)
+            self.assertEqual(discovered_path.parent, Path(tmp) / "computer-use")
+
 
 class EntryPointIntegrationTests(unittest.TestCase):
     def _assert_called_at_main_start(self, module, runner):
@@ -171,6 +208,7 @@ class EntryPointIntegrationTests(unittest.TestCase):
     def test_doctor_main_calls_ensure_session_env(self):
         self._assert_called_at_main_start(doctor, doctor.main)
 
+    @unittest.skipIf(ax is None, "AT-SPI/GI unavailable")
     def test_ax_main_calls_ensure_session_env(self):
         self._assert_called_at_main_start(ax, ax.main)
 

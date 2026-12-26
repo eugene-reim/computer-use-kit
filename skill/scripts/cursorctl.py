@@ -48,8 +48,10 @@ XWIN = SCRIPT_DIR / "xwin"
 DEFAULT_MOVE_MS = 140
 DEFAULT_IDLE_SECONDS = 15.0
 
-_xdg = os.environ.get("XDG_RUNTIME_DIR")
-SOCKET_DIR = (Path(_xdg) if _xdg else Path("/tmp/opencode")) / "computer-use"
+
+def socket_dir():
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    return (Path(xdg) if xdg else Path("/tmp/opencode")) / "computer-use"
 
 
 class CursorError(Exception):
@@ -101,7 +103,7 @@ def sanitize_label(text):
 def socket_path(session):
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session)[:48] or "session"
     digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
-    return SOCKET_DIR / ("cursor-%s-%s.sock" % (safe, digest))
+    return socket_dir() / ("cursor-%s-%s.sock" % (safe, digest))
 
 
 def _connect(sock, timeout):
@@ -149,8 +151,9 @@ def ensure_daemon(session, agent, color, sock, label, idle_seconds):
         )
     if not DAEMON.exists() or not os.access(DAEMON, os.X_OK):
         raise CursorError("missing %s; run %s" % (DAEMON, SCRIPT_DIR / "build.sh"))
-    SOCKET_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(SOCKET_DIR, 0o700)
+    folder = socket_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(folder, 0o700)
     log_path = Path(str(sock) + ".log")
     log = open(log_path, "ab")
     try:
