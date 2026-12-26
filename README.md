@@ -117,6 +117,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./shot.py window 0x2e00004 --crop 300,200,500,300
 ./shot.py changed desktop
 ./shot.py changed desktop --wait-change 2 --json
+# --regions N requires N >= 2; regions appears only when requested
 ./shot.py changed desktop --regions 3
 ./look.py desktop
 
@@ -182,6 +183,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
+  `regions` metadata appears only when `--regions` is requested (N >= 2);
+  first/resize modes return `regions: []` when it is requested.
   Default desktop capture goes through the session daemon's `capture`
   command so the overlay stays visible and excluded; direct KWin capture or
   hide/show fallback is used when the daemon is unavailable or errors.

@@ -6,6 +6,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -60,8 +61,14 @@ class FakeSocketServer:
                     resp = b""
                 if isinstance(resp, str):
                     resp = resp.encode("utf-8")
+                chunks = resp if isinstance(resp, (list, tuple)) else [resp]
                 try:
-                    conn.sendall(resp)
+                    for chunk in chunks:
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8")
+                        conn.sendall(chunk)
+                        if len(chunks) > 1:
+                            time.sleep(0.01)
                 except OSError:
                     pass
 
@@ -197,6 +204,53 @@ class ShotCaptureTests(unittest.TestCase):
         self.assertEqual(server.commands, ["capture"])
         self.assertIn("short", str(ctx.exception).lower())
 
+    def test_daemon_capture_header_split_across_recv_calls(self):
+        session = "split-header-session"
+        payload = bytes([1, 2, 3, 255, 4, 5, 6, 255])
+        response = [
+            b"ok cap",
+            b"ture width=2 ",
+            b"height=1 stride=8 format=16\n",
+            payload[:3],
+            payload[3:],
+        ]
+        server = self.start_server(session, lambda cmd: response)
+        im = shot.capture_workspace_daemon(session)
+        self.assertEqual(server.commands, ["capture"])
+        self.assertEqual(im.size, (2, 1))
+        self.assertEqual(im.getpixel((0, 0)), (1, 2, 3))
+        self.assertEqual(im.getpixel((1, 0)), (4, 5, 6))
+
+    def test_daemon_oversized_header_raises(self):
+        session = "oversized-header-session"
+        response = b"ok capture " + b"x" * 5000 + b"\n"
+        self.start_server(session, lambda cmd: response)
+        with self.assertRaises(shot.ShotError) as ctx:
+            shot.capture_workspace_daemon(session)
+        self.assertIn("too long", str(ctx.exception).lower())
+
+    def test_daemon_unsupported_format_raises_before_payload(self):
+        session = "unsupported-format-session"
+        header = (
+            b"ok capture width=2 height=1 stride=8 format=99\n"
+        )
+        self.start_server(session, lambda cmd: header)
+        with self.assertRaises(shot.ShotError) as ctx:
+            shot.capture_workspace_daemon(session)
+        self.assertIn("unsupported capture format 99", str(ctx.exception))
+
+    def test_daemon_short_payload_with_split_chunks_raises(self):
+        session = "short-split-session"
+        response = [
+            b"ok capture width=2 height=1 stride=8 format=16\n",
+            b"\x00" * 3,
+            b"\x00" * 4,
+        ]
+        self.start_server(session, lambda cmd: response)
+        with self.assertRaises(shot.ShotError) as ctx:
+            shot.capture_workspace_daemon(session)
+        self.assertIn("short", str(ctx.exception).lower())
+
     def test_default_capture_uses_daemon_when_socket_exists(self):
         session = "default-daemon"
         payload = bytes([1, 2, 3, 255, 4, 5, 6, 255])
@@ -322,6 +376,33 @@ class ShotRegionHelperTests(unittest.TestCase):
             expected.append([x, 0, x + 4, 12])
         boxes = shot._changed_boxes(prev, cur, shot.REGION_GAP)
         self.assertEqual(boxes, expected)
+
+    def test_changed_boxes_dense_vertical_stripes_avoids_quadratic_scan(self):
+        stripes = 200
+        spacing = 11
+        height = 15
+        size = (stripes * spacing, height)
+        prev = Image.new("RGB", size, (0, 0, 0))
+        cur = prev.copy()
+        draw = ImageDraw.Draw(cur)
+        expected = []
+        for index in range(stripes):
+            x = index * spacing
+            draw.rectangle((x, 0, x + 1, height - 1),
+                           fill=(255, 255, 255))
+            expected.append([x, 0, x + 2, height])
+        calls = 0
+        original = shot._boxes_close
+
+        def counting(first, second, gap):
+            nonlocal calls
+            calls += 1
+            return original(first, second, gap)
+
+        with mock.patch.object(shot, "_boxes_close", side_effect=counting):
+            boxes = shot._changed_boxes(prev, cur, shot.REGION_GAP)
+        self.assertEqual(boxes, expected)
+        self.assertLess(calls, 100000)
 
 
 class ShotCliTests(unittest.TestCase):

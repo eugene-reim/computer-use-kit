@@ -248,7 +248,8 @@ crop, view size, scale and mapping) and writes a compact image.
   default daemon-side capture excludes the current session overlay without
   hiding or flickering it. `--wait-change SECONDS` polls the baseline until a
   difference appears or the timeout expires (JSON timeout metadata when
-  `--json`); `--regions N` splits the change into up to N padded crops.
+  `--json`); `--regions N` (N >= 2) splits the change into up to N padded
+  crops.
 - `shot.py desktop` - full desktop captured through the current session daemon
   with no Spectacle process, scaled (default max width 1280). The daemon calls
   KWin ScreenShot2 with `hide-caller-windows=true`, so the overlay stays
@@ -262,11 +263,14 @@ crop, view size, scale and mapping) and writes a compact image.
   `--json` prints one JSON object with `path`, `root_x`, `root_y`, `full_w`,
   `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`, `view_h`,
   `scale`, `mapping`, `source`, `xid`, `overlay_included`, plus `changed`,
-  `bbox`, `timeout` and `regions` for `changed`. `--regions` implies JSON and
-  each region object has flattened keys (`path`, `bbox`, `root_x`, `root_y`,
-  `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`,
-  `view_h`, `scale`, `mapping`); top-level fields mirror the primary region,
-  and a single remaining region keeps single-image behavior.
+  `bbox` and `timeout` for `changed`; `regions` appears only when `--regions`
+  is requested. `--regions N` requires N >= 2, implies JSON, and each region
+  object has flattened keys (`path`, `bbox`, `root_x`, `root_y`, `full_w`,
+  `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`, `view_h`,
+  `scale`, `mapping`); top-level fields mirror the primary region, and a
+  single remaining region keeps single-image behavior. When `--regions` is
+  used, `first` and `resize` modes (and `changed=no` JSON) return an empty
+  `regions` list.
 - Coordinate mapping is printed: `root = (root_x + crop_x + px/scale,
 root_y + crop_y + py/scale)`.
 
@@ -588,13 +592,14 @@ selection.
   over its Unix socket and restores it afterward; an already hidden or
   idle-hidden overlay stays hidden and socket errors never fail a capture.
   Use `--show-overlay` only when deliberately testing the overlay itself.
-- `--regions N` on `shot.py changed` implies `--json` and emits a `regions`
-  list whose entries use flattened keys (`path`, `bbox`, `root_x`, `root_y`,
-  `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`,
-  `view_h`, `scale`, `mapping`); top-level metadata mirrors the primary
-  region. If only one region remains, the single-image behavior is kept;
-  `changed=no` JSON still includes an empty `regions` list when `--regions`
-  was requested.
+- `--regions N` on `shot.py changed` requires N >= 2, implies `--json` and
+  emits a `regions` list whose entries use flattened keys (`path`, `bbox`,
+  `root_x`, `root_y`, `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`,
+  `crop_h`, `view_w`, `view_h`, `scale`, `mapping`); top-level metadata
+  mirrors the primary region. `regions` appears only when `--regions` was
+  requested. If only one region remains, the single-image behavior is kept;
+  `changed=no`, `first` and `resize` JSON include an empty `regions` list
+  when `--regions` was requested.
 - `ukey.py type` temporarily switches KDE's active keyboard layout to US via
   `org.kde.keyboard` and restores it in a `finally` block. Older behavior sent
   physical keycodes into the active layout, so on Russian layout

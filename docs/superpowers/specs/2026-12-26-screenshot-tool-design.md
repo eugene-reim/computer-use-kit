@@ -70,7 +70,9 @@ Default output remains the existing metadata line plus `changed=...` lines.
 `--json` prints one JSON object with fields: `path`, `root_x`, `root_y`,
 `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`,
 `view_h`, `scale`, `mapping`, `source`, `xid`, `overlay_included`, and for
-`changed`: `changed`, `bbox`, `timeout`, `regions` when requested.
+`changed`: `changed`, `bbox`, `timeout`, and `regions` only when `--regions`
+is requested. `--regions N` requires N >= 2; first and resize modes return an
+empty `regions` list when `--regions` is requested.
 
 `look.py` re-exports the existing public helpers (`overlay_socket_path`,
 `overlay_hidden`, `capture_workspace`, etc.) and delegates its CLI to
@@ -83,13 +85,15 @@ Default output remains the existing metadata line plus `changed=...` lines.
 - `--wait-change SECONDS` on `changed`: compare against the stored baseline
   until a difference appears or timeout; emit the diff or `changed=no` with
   timeout metadata. Baseline updates follow existing `changed` semantics.
-- `--regions N` on `changed`: compute changed-pixel mask, group into up to N
-  padded bounding boxes (merge nearby boxes), write one crop per region and
-  emit JSON with a `regions` list of objects with flattened keys (`path`,
-  `bbox`, `root_x`, `root_y`, `full_w`, `full_h`, `crop_x`, `crop_y`,
+- `--regions N` (N >= 2) on `changed`: compute changed-pixel mask, group into
+  up to N padded bounding boxes (merge nearby boxes), write one crop per
+  region and emit JSON with a `regions` list of objects with flattened keys
+  (`path`, `bbox`, `root_x`, `root_y`, `full_w`, `full_h`, `crop_x`, `crop_y`,
   `crop_w`, `crop_h`, `view_w`, `view_h`, `scale`, `mapping`). Top-level
   metadata mirrors the primary region. If only one region remains, keep the
-  single-image behavior. `--regions` implies JSON output.
+  single-image behavior. `regions` appears only when `--regions` is
+  requested; first and resize modes return `regions: []` when requested.
+  `--regions` implies JSON output.
 
 ## Verification
 
