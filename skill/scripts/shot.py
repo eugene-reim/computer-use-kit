@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Screenshot and diff helpers with daemon-side overlay-free capture."""
 import argparse
+import bisect
 import contextlib
 import ctypes
 import hashlib
@@ -21,6 +22,8 @@ STATE_DIR.mkdir(parents=True, exist_ok=True)
 MAPPING = 'root_x+crop_x+px/scale,root_y+crop_y+py/scale'
 REGION_GAP = 8
 REGION_PAD = 18
+MAX_CAPTURE_HEADER = 4096
+SUPPORTED_CAPTURE_FORMATS = (4, 5, 14, 15, 16)
 
 
 class ShotError(Exception):
@@ -118,21 +121,27 @@ def capture_workspace_daemon(session=None):
             sock.sendall(b'capture\n')
             data = b''
             while b'\n' not in data:
-                if len(data) > 4096:
+                if len(data) > MAX_CAPTURE_HEADER:
                     raise ShotError('malformed capture header: too long')
                 chunk = sock.recv(4096)
                 if not chunk:
                     break
                 data += chunk
             if b'\n' not in data:
+                if len(data) > MAX_CAPTURE_HEADER:
+                    raise ShotError('malformed capture header: too long')
                 raise ShotError('malformed capture header: missing newline')
             header_bytes, rest = data.split(b'\n', 1)
+            if len(header_bytes) > MAX_CAPTURE_HEADER:
+                raise ShotError('malformed capture header: too long')
             line = header_bytes.decode('utf-8', 'replace').strip()
             if line == 'err' or line.startswith('err '):
                 raise ShotError('daemon capture failed: %s' % line)
             width, height, stride, fmt = _parse_capture_header(line)
             if width <= 0 or height <= 0 or stride < width * 4:
                 raise ShotError('malformed capture header: %r' % line)
+            if fmt not in SUPPORTED_CAPTURE_FORMATS:
+                raise ShotError('unsupported capture format %d' % fmt)
             expected = stride * height
             chunks = [rest] if rest else []
             got = len(rest)
@@ -531,14 +540,18 @@ def _changed_boxes(prev, cur, gap=REGION_GAP):
             if ri != rj:
                 parent[rj] = ri
 
+        run_x1 = [run[2] for run in runs]
         for i in range(active_count):
             box = nodes[i]
-            for j in range(active_count, len(nodes)):
-                if _boxes_close(box, nodes[j], gap):
-                    union(i, j)
-        for j in range(active_count, len(nodes) - 1):
-            if _boxes_close(nodes[j], nodes[j + 1], gap):
-                union(j, j + 1)
+            start = bisect.bisect_left(run_x1, box[0] - gap)
+            for j in range(start, len(runs)):
+                if runs[j][0] > box[2] + gap:
+                    break
+                if _boxes_close(box, runs[j], gap):
+                    union(i, active_count + j)
+        for j in range(len(runs) - 1):
+            if _boxes_close(runs[j], runs[j + 1], gap):
+                union(active_count + j, active_count + j + 1)
         comps = {}
         for i, box in enumerate(nodes):
             root = find(i)

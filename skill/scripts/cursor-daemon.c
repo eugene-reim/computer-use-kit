@@ -67,6 +67,9 @@ const struct wl_interface xdg_popup_interface = {
 #define DEFAULT_MOVE_MS 140
 #define DEFAULT_IDLE_SECONDS 15.0
 #define MAX_CLIENTS 16
+#define MAX_CAPTURE_DIM 16384
+#define MAX_CAPTURE_STRIDE (MAX_CAPTURE_DIM * 4)
+#define MAX_CAPTURE_PAYLOAD (512ULL * 1024ULL * 1024ULL)
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
@@ -115,6 +118,17 @@ struct client {
     size_t len;
 };
 static struct client clients[MAX_CLIENTS];
+
+struct capture_job {
+    int fd;
+    GThread *thread;
+    gboolean done;
+    GMutex mutex;
+};
+static struct capture_job *capture_jobs[MAX_CLIENTS];
+static int wake_pipe[2] = {-1, -1};
+static void handle_capture_command(int fd);
+static void (*capture_reply_fn)(int fd) = handle_capture_command;
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -535,6 +549,7 @@ static int send_all_timeout(int fd, const void *data, size_t len,
     size_t remaining = len;
     uint64_t deadline = now_ms() + (uint64_t)timeout_ms;
     while (remaining > 0) {
+        if (!running) return -1;
         ssize_t n = send(fd, p, remaining, MSG_NOSIGNAL);
         if (n > 0) {
             p += n;
@@ -572,6 +587,8 @@ struct capture_reader {
     GCond cond;
     gboolean done;
     gboolean stop;
+    gboolean overflow;
+    gsize max_bytes;
 };
 
 struct capture_frame {
@@ -604,6 +621,13 @@ static gpointer capture_reader_thread(gpointer arg) {
             ssize_t n = read(r->fd, buf, sizeof(buf));
             if (n > 0) {
                 g_mutex_lock(&r->mutex);
+                if (r->data->len + (gsize)n > r->max_bytes) {
+                    r->overflow = TRUE;
+                    r->done = TRUE;
+                    g_cond_broadcast(&r->cond);
+                    g_mutex_unlock(&r->mutex);
+                    break;
+                }
                 g_byte_array_append(r->data, buf, (guint)n);
                 g_cond_broadcast(&r->cond);
                 g_mutex_unlock(&r->mutex);
@@ -621,8 +645,8 @@ static gpointer capture_reader_thread(gpointer arg) {
     return NULL;
 }
 
-static gboolean variant_get_int64(GVariant *dict, const char *key,
-                                  gint64 *out) {
+static gboolean variant_get_int64_impl(GVariant *dict, const char *key,
+                                       gboolean allow_double, gint64 *out) {
     GVariant *value = g_variant_lookup_value(dict, key, NULL);
     if (value == NULL) return FALSE;
     gboolean ok = TRUE;
@@ -636,13 +660,98 @@ static gboolean variant_get_int64(GVariant *dict, const char *key,
         guint64 u = g_variant_get_uint64(value);
         if (u > (guint64)G_MAXINT64) ok = FALSE;
         else *out = (gint64)u;
-    } else if (g_variant_is_of_type(value, G_VARIANT_TYPE_DOUBLE)) {
+    } else if (allow_double &&
+               g_variant_is_of_type(value, G_VARIANT_TYPE_DOUBLE)) {
         *out = (gint64)g_variant_get_double(value);
     } else {
         ok = FALSE;
     }
     g_variant_unref(value);
     return ok;
+}
+
+static gboolean variant_get_int64(GVariant *dict, const char *key,
+                                  gint64 *out) {
+    return variant_get_int64_impl(dict, key, TRUE, out);
+}
+
+static gboolean variant_get_int64_strict(GVariant *dict, const char *key,
+                                         gint64 *out) {
+    return variant_get_int64_impl(dict, key, FALSE, out);
+}
+
+static gboolean variant_is_integer_type(GVariant *value) {
+    return g_variant_is_of_type(value, G_VARIANT_TYPE_INT32) ||
+           g_variant_is_of_type(value, G_VARIANT_TYPE_UINT32) ||
+           g_variant_is_of_type(value, G_VARIANT_TYPE_INT64) ||
+           g_variant_is_of_type(value, G_VARIANT_TYPE_UINT64);
+}
+
+static gboolean parse_capture_metadata(GVariant *meta, int *width_out,
+                                       int *height_out, int *stride_out,
+                                       int *format_out, char **err_out) {
+    *err_out = NULL;
+    gint64 value = 0;
+    if (!variant_get_int64(meta, "width", &value) || value <= 0 ||
+        value > MAX_CAPTURE_DIM) {
+        *err_out = g_strdup_printf(
+            "invalid screenshot metadata: bad width (limit %d)",
+            MAX_CAPTURE_DIM);
+        return FALSE;
+    }
+    int width = (int)value;
+    if (!variant_get_int64(meta, "height", &value) || value <= 0 ||
+        value > MAX_CAPTURE_DIM) {
+        *err_out = g_strdup_printf(
+            "invalid screenshot metadata: bad height (limit %d)",
+            MAX_CAPTURE_DIM);
+        return FALSE;
+    }
+    int height = (int)value;
+    if (!variant_get_int64(meta, "stride", &value) ||
+        value < (gint64)width * 4 || value > MAX_CAPTURE_STRIDE) {
+        *err_out = g_strdup_printf(
+            "invalid screenshot metadata: bad stride (limit %d)",
+            MAX_CAPTURE_STRIDE);
+        return FALSE;
+    }
+    int stride = (int)value;
+    GVariant *format_value = g_variant_lookup_value(meta, "format", NULL);
+    if (format_value == NULL) {
+        *err_out = g_strdup("invalid screenshot metadata: missing format");
+        return FALSE;
+    }
+    if (!variant_is_integer_type(format_value)) {
+        g_variant_unref(format_value);
+        *err_out = g_strdup("invalid screenshot metadata: bad format");
+        return FALSE;
+    }
+    g_variant_unref(format_value);
+    if (!variant_get_int64_strict(meta, "format", &value) ||
+        value < 0 || value > G_MAXINT) {
+        *err_out = g_strdup("invalid screenshot metadata: bad format");
+        return FALSE;
+    }
+    int format = (int)value;
+    if (format != 4 && format != 5 && format != 14 &&
+        format != 15 && format != 16) {
+        *err_out = g_strdup_printf(
+            "unsupported screenshot format: %d", format);
+        return FALSE;
+    }
+    guint64 expected64 = (guint64)stride * (guint64)height;
+    if (expected64 > (guint64)MAX_CAPTURE_PAYLOAD) {
+        *err_out = g_strdup_printf(
+            "screenshot payload too large: %" G_GUINT64_FORMAT
+            " bytes (limit %" G_GUINT64_FORMAT ")",
+            expected64, (guint64)MAX_CAPTURE_PAYLOAD);
+        return FALSE;
+    }
+    *width_out = width;
+    *height_out = height;
+    *stride_out = stride;
+    *format_out = format;
+    return TRUE;
 }
 
 static gboolean capture_workspace_frame(struct capture_frame *frame,
@@ -659,6 +768,7 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
     memset(&rd, 0, sizeof(rd));
     rd.fd = pfd[0];
     rd.data = data;
+    rd.max_bytes = (gsize)MAX_CAPTURE_PAYLOAD;
     g_mutex_init(&rd.mutex);
     g_cond_init(&rd.cond);
     GThread *thread = g_thread_new("capture-reader",
@@ -670,7 +780,7 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
     GVariant *res = NULL;
     GVariant *meta = NULL;
     gboolean ok = FALSE;
-    int width = 0, height = 0, stride = 0, format = 16;
+    int width = 0, height = 0, stride = 0, format = 0;
 
     conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
     if (!conn) {
@@ -722,31 +832,9 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
         goto done;
     }
     meta = g_variant_get_child_value(res, 0);
-    gint64 value = 0;
-    if (!variant_get_int64(meta, "width", &value) || value <= 0 ||
-        value > G_MAXINT) {
-        *err_out = g_strdup("invalid screenshot metadata: bad width");
+    if (!parse_capture_metadata(meta, &width, &height, &stride, &format,
+                                err_out)) {
         goto done;
-    }
-    width = (int)value;
-    if (!variant_get_int64(meta, "height", &value) || value <= 0 ||
-        value > G_MAXINT) {
-        *err_out = g_strdup("invalid screenshot metadata: bad height");
-        goto done;
-    }
-    height = (int)value;
-    if (!variant_get_int64(meta, "stride", &value) ||
-        value < (gint64)width * 4 || value > G_MAXINT) {
-        *err_out = g_strdup("invalid screenshot metadata: bad stride");
-        goto done;
-    }
-    stride = (int)value;
-    if (variant_get_int64(meta, "format", &value)) {
-        if (value < 0 || value > G_MAXINT) {
-            *err_out = g_strdup("invalid screenshot metadata: bad format");
-            goto done;
-        }
-        format = (int)value;
     }
 
     {
@@ -769,6 +857,10 @@ static gboolean capture_workspace_frame(struct capture_frame *frame,
         g_mutex_unlock(&rd.mutex);
         g_thread_join(thread);
         thread = NULL;
+        if (rd.overflow) {
+            *err_out = g_strdup("screenshot payload too large");
+            goto done;
+        }
         if (rd.data->len < expected) {
             *err_out = g_strdup_printf(
                 "short screenshot payload: got=%u expected=%" G_GSIZE_FORMAT,
@@ -833,7 +925,100 @@ static void handle_capture_command(int fd) {
     g_byte_array_unref(frame.data);
 }
 
-static void handle_command(int fd, char *line) {
+static int setup_wake_pipe(void) {
+    if (pipe2(wake_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
+        fprintf(stderr, "cursor-daemon: wake pipe failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static gpointer capture_job_thread(gpointer arg) {
+    struct capture_job *job = arg;
+    if (capture_reply_fn != NULL) {
+        capture_reply_fn(job->fd);
+    }
+    close(job->fd);
+    job->fd = -1;
+    g_mutex_lock(&job->mutex);
+    job->done = TRUE;
+    g_mutex_unlock(&job->mutex);
+    if (wake_pipe[1] >= 0) {
+        char byte = 1;
+        ssize_t ignored = write(wake_pipe[1], &byte, 1);
+        (void)ignored;
+    }
+    return NULL;
+}
+
+static int start_capture_job(int fd) {
+    int slot = -1;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (capture_jobs[i] == NULL) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        send_line(fd, "err capture too many concurrent captures\n");
+        close(fd);
+        return 1;
+    }
+    struct capture_job *job = g_new0(struct capture_job, 1);
+    job->fd = fd;
+    job->done = FALSE;
+    g_mutex_init(&job->mutex);
+    GError *error = NULL;
+    job->thread = g_thread_try_new("capture", capture_job_thread, job,
+                                   &error);
+    if (job->thread == NULL) {
+        char *clean = g_strdup(error ? error->message : "unknown error");
+        for (char *p = clean; *p; p++) {
+            if (*p == '\r' || *p == '\n') *p = ' ';
+        }
+        char *line = g_strdup_printf(
+            "err capture failed to start worker: %s\n", clean);
+        send_line(fd, line);
+        g_free(line);
+        g_free(clean);
+        if (error != NULL) g_error_free(error);
+        g_mutex_clear(&job->mutex);
+        g_free(job);
+        close(fd);
+        return 1;
+    }
+    capture_jobs[slot] = job;
+    return 1;
+}
+
+static void reap_capture_jobs(void) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct capture_job *job = capture_jobs[i];
+        if (job == NULL) continue;
+        g_mutex_lock(&job->mutex);
+        gboolean done = job->done;
+        g_mutex_unlock(&job->mutex);
+        if (!done) continue;
+        g_thread_join(job->thread);
+        g_mutex_clear(&job->mutex);
+        g_free(job);
+        capture_jobs[i] = NULL;
+    }
+}
+
+static void cleanup_capture_jobs(void) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        struct capture_job *job = capture_jobs[i];
+        if (job == NULL) continue;
+        g_thread_join(job->thread);
+        g_mutex_clear(&job->mutex);
+        g_free(job);
+        capture_jobs[i] = NULL;
+    }
+}
+
+static int handle_command(int fd, char *line) {
     while (*line == ' ' || *line == '\t') line++;
     size_t len = strlen(line);
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' ||
@@ -843,7 +1028,7 @@ static void handle_command(int fd, char *line) {
     if (strcmp(line, "ping") == 0) {
         send_line(fd, "pong\n");
     } else if (strcmp(line, "capture") == 0) {
-        handle_capture_command(fd);
+        return start_capture_job(fd);
     } else if (strcmp(line, "click") == 0) {
         reset_idle();
         hidden = 0;
@@ -907,6 +1092,7 @@ static void handle_command(int fd, char *line) {
     } else {
         send_line(fd, "err unknown\n");
     }
+    return 0;
 }
 
 static void close_client(int *fd) {
@@ -964,7 +1150,11 @@ static void read_client(struct client *c) {
         size_t consumed = (size_t)(nl - c->buf) + 1;
         memmove(c->buf, c->buf + consumed, c->len - consumed);
         c->len -= consumed;
-        handle_command(c->fd, line);
+        if (handle_command(c->fd, line)) {
+            c->fd = -1;
+            c->len = 0;
+            break;
+        }
         if (c->fd < 0) break;
     }
 }
@@ -1010,6 +1200,8 @@ static int setup_socket(void) {
 }
 
 static void cleanup(void) {
+    running = 0;
+    cleanup_capture_jobs();
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i].fd);
     if (listen_fd >= 0) {
         close(listen_fd);
@@ -1058,6 +1250,14 @@ static void cleanup(void) {
     if (display) {
         wl_display_disconnect(display);
         display = NULL;
+    }
+    if (wake_pipe[0] >= 0) {
+        close(wake_pipe[0]);
+        wake_pipe[0] = -1;
+    }
+    if (wake_pipe[1] >= 0) {
+        close(wake_pipe[1]);
+        wake_pipe[1] = -1;
     }
 }
 
@@ -1155,6 +1355,10 @@ int main(int argc, char **argv) {
         cleanup();
         return 1;
     }
+    if (setup_wake_pipe() < 0) {
+        cleanup();
+        return 1;
+    }
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
@@ -1189,7 +1393,7 @@ int main(int argc, char **argv) {
             if (timeout < 0 || t3 < timeout) timeout = t3;
         }
 
-        struct pollfd pfds[2 + MAX_CLIENTS];
+        struct pollfd pfds[3 + MAX_CLIENTS];
         int nfds = 0;
         pfds[nfds].fd = wl_display_get_fd(display);
         pfds[nfds].events = POLLIN;
@@ -1199,6 +1403,10 @@ int main(int argc, char **argv) {
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         int listen_idx = nfds++;
+        pfds[nfds].fd = wake_pipe[0];
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        int wake_idx = nfds++;
         int client_idx[MAX_CLIENTS];
         for (int i = 0; i < MAX_CLIENTS; i++) {
             client_idx[i] = -1;
@@ -1225,6 +1433,11 @@ int main(int argc, char **argv) {
             }
         }
         if (pfds[wl_idx].revents & (POLLERR | POLLHUP)) break;
+        if (pfds[wake_idx].revents & POLLIN) {
+            char drain[64];
+            while (read(wake_pipe[0], drain, sizeof(drain)) > 0) {}
+            reap_capture_jobs();
+        }
         if (pfds[listen_idx].revents & POLLIN) accept_clients();
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (client_idx[i] >= 0 && clients[i].fd >= 0 &&
