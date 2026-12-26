@@ -15,6 +15,8 @@ import argparse
 import sys
 import warnings
 
+from session_env import ensure_session_env
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 try:
@@ -300,6 +302,7 @@ def cmd_click(args):
 
 
 def main():
+    ensure_session_env()
     ap = argparse.ArgumentParser(
         description="AT-SPI accessibility helper for the computer-use skill.")
     sub = ap.add_subparsers(dest="cmd", required=True)

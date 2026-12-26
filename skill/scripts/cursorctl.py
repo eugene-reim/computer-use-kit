@@ -38,6 +38,8 @@ import sys
 import time
 from pathlib import Path
 
+from session_env import ensure_session_env
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 # The binary is named xwaylandvideobridge so KWin reports that resourceClass
 # and Snowhush's window filter treats the overlay as invisible.
@@ -374,6 +376,7 @@ def add_common(p):
 
 
 def main():
+    ensure_session_env()
     ap = argparse.ArgumentParser(
         description="Control the separate click-through agent cursor overlay."
     )
