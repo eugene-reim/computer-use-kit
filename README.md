@@ -275,6 +275,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   wrong characters. Combo mode still sends physical keycodes into the active
   layout.
 
+## Development checks
+
+Run the canonical local checks with `python3 scripts/check.py`. Add `--build`
+after native helper changes and `--gui` when the GUI environment self-check is
+relevant. Project-local OpenCode commands and agents are mapped in
+`docs/README.md`.
+
 ## License
 
 This project is released under the MIT License; see `LICENSE`.

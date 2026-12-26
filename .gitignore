@@ -19,3 +19,7 @@ skill/scripts/cursor-daemon
 *~
 .DS_Store
 Thumbs.db
+
+# Local development harness state
+docs/STATE.md
+.superpowers/

@@ -14,19 +14,28 @@ changes, paths, tests or constraints from other projects into this repository.
 - Load the `computer-use` skill when installed in OpenCode, or read
   `skill/SKILL.md` directly.
 
+## Development harness
+
+- Artifact map: `docs/README.md`.
+- OpenCode commands live in `.opencode/commands/`: `/start` (read-only
+  status), `/handoff` (writes ignored `docs/STATE.md`), `/check` (canonical
+  checks via `verifier`) and `/review` (exact `base..head` via `reviewer`).
+- Project agents live in `.opencode/agents/`: primary `orchestrator` (the
+  project default) coordinates work and does not implement; `implementer`
+  makes approved scoped changes; `reviewer` and `verifier` are read-only.
+  They inherit the session model and have edit/subagent restrictions in
+  `.opencode/opencode.json`.
+- `docs/STATE.md` is a compact ignored recovery snapshot, not a tracked task
+  ledger. `docs/superpowers/` holds tracked specs and plans. `docs/decisions/`
+  holds durable rationale.
+
 ## Verification
 
-Run relevant checks after changes:
-
-- Build helpers: `skill/scripts/build.sh`
-- Compile-check Python:
-  `python3 -m py_compile skill/scripts/*.py` then remove generated
-  `skill/scripts/__pycache__/`
-- Unit tests: `python3 -m unittest discover -s tests -v`
-- ASCII scan of docs and sources (expected no output):
-  `rg -n --pcre2 '[^\x00-\x7F]' README.md AGENTS.md LICENSE install.sh .gitignore skill/SKILL.md skill/scripts/*.py skill/scripts/*.c skill/scripts/*.h skill/scripts/*.xml skill/scripts/*.sh skill/vendor/tesseract/README tests/*.py docs/superpowers/specs/*.md docs/superpowers/plans/*.md`
-- Environment self-check with a GUI session environment:
-  `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 skill/scripts/doctor.py`
+- Canonical local checks: `python3 scripts/check.py` (Python compile, full
+  unit tests including `tests/test_harness.py`, ASCII scan of tracked and
+  untracked non-ignored text files, `git diff --check`).
+- Add `--build` when native helper sources changed, and `--gui` when a GUI
+  session environment is available and the environment doctor is relevant.
 - Scratch GUI smoke tests for changed behavior, using only test windows and
   temporary paths you created.
 
