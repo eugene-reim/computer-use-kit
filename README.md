@@ -18,10 +18,13 @@ verify the result with minimal vision round trips.
   per-session state and chooses a silent X11 click or the borrowed-pointer
   fallback. Post-click diff images are verification-only and do not replace
   the explicit shot coordinate state.
-- Fast KWin ScreenShot2 vision through `look.py`: desktop and X11 window
+- Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
-  external compositor screenshot tool. Desktop captures hide the current
-  session overlay by default (`--show-overlay` includes it explicitly).
+  external compositor screenshot tool. Default desktop capture uses the
+  session daemon's `capture` command, excluding the overlay without hide/show
+  flicker; `--show-overlay` includes it explicitly. Supports `--json`,
+  `--settle`, `--wait-change` and `--regions`; `look.py` remains a compatible
+  wrapper.
 - OCR through `ocr.py`: bundled Tesseract with `image`, `find` and
   `--version`, default `eng+rus` and `--psm 11`.
 - AT-SPI semantic clicks through `ax.py` and `ui.py find`.
@@ -57,12 +60,13 @@ Build dependencies:
 - `wayland-client` development files
 - `libX11` and `libXtst` development files
 - `cairo` and `pangocairo` development files
+- `gio-2.0` development files for the daemon-side `capture` command
 
 Runtime dependencies:
 
 - Python 3 with standard library
-- Pillow (`PIL`) for `look.py` image processing
-- PyGObject (`gi`) with GIO for KWin ScreenShot2 capture
+- Pillow (`PIL`) for `shot.py`/`look.py` image processing
+- PyGObject (`gi`) with GIO for KWin ScreenShot2 direct capture and fallback
 - Optional PyGObject AT-SPI support for `ax.py` and `ui.py find`
 - ImageMagick `import` for X11 window capture fallback
 - `wayland-info`, `gdbus` and a session D-Bus environment for `doctor.py`
@@ -105,11 +109,16 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./ui.py windows
 ./ui.py active
 
-# Look helpers (each capture prints its unique path=...)
+# Screenshot helpers (shot.py is primary; look.py remains compatible)
+./shot.py desktop
+./shot.py desktop --show-overlay
+./shot.py desktop --json --settle 0.5
+./shot.py window 0x2e00004
+./shot.py window 0x2e00004 --crop 300,200,500,300
+./shot.py changed desktop
+./shot.py changed desktop --wait-change 2 --json
+./shot.py changed desktop --regions 3
 ./look.py desktop
-./look.py desktop --show-overlay
-./look.py window 0x2e00004
-./look.py changed desktop
 
 # Keyboard input (text mode temporarily switches KDE layout to US and restores)
 ./ukey.py type "kwin scripts"
@@ -144,6 +153,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
     |-- scripts/
     |   |-- build.sh
     |   |-- ui.py
+    |   |-- shot.py
     |   |-- look.py
     |   |-- cursorctl.py
     |   |-- cursor-daemon.c
@@ -169,15 +179,24 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `/tmp/opencode/computer-use/last-ui-<hash>.json`, maps view pixels to root
   coordinates, selects X11 silent clicks or the borrowed-pointer fallback, and
   reports post-action diffs.
-- `skill/scripts/look.py`: fast KWin ScreenShot2 desktop capture and X11
-  window capture, crop and changed-region diff. Prints a metadata line with
-  root origin, crop, view size, scale and mapping.
+- `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
+  KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
+  diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
+  Default desktop capture goes through the session daemon's `capture`
+  command so the overlay stays visible and excluded; direct KWin capture or
+  hide/show fallback is used when the daemon is unavailable or errors.
+  Prints the existing metadata line by default.
+- `skill/scripts/look.py`: compatibility wrapper that re-exports the public
+  helpers from `shot.py` and delegates its CLI to `shot.main()` for existing
+  `ui.py`, `doctor.py` and documented commands.
 - `skill/scripts/cursorctl.py`: client for the per-session overlay daemon.
   Commands include `status`, `show`, `hide`, `move`, `click`, `clickat`,
   `label` and `quit`.
-- `skill/scripts/cursor-daemon.c`: overlay daemon source. `build.sh` compiles
-  it to `skill/scripts/xwaylandvideobridge`. The binary must keep that
-  basename; see safety notes.
+- `skill/scripts/cursor-daemon.c`: overlay daemon source. It also handles the
+  `capture` command with Gio D-Bus KWin ScreenShot2 and
+  `hide-caller-windows=true`. `build.sh` links `gio-2.0` and compiles it to
+  `skill/scripts/xwaylandvideobridge`. The binary must keep that basename; see
+  safety notes.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper with `apps`, `list` and
   `click`.
 - `skill/scripts/ocr.py`: OCR helper wrapping the bundled Tesseract runtime
@@ -198,7 +217,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `skill/scripts/wlr-layer-shell-unstable-v1.xml`: protocol definitions with
   their checked-in generated C/H protocol bindings.
 - `skill/scripts/build.sh`: compiles `xwin`, `kwinpointer` and
-  `xwaylandvideobridge`, and removes any stale `cursor-daemon` binary.
+  `xwaylandvideobridge` (linked with `gio-2.0`), and removes any stale
+  `cursor-daemon` binary.
 - `skill/vendor/tesseract/`: bundled Tesseract 5.5.6 runtime for Linux x86_64
   (Fedora build), shared library, `eng`/`rus` traineddata, configs, README and
   Apache-2.0 LICENSE.
@@ -229,8 +249,9 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   action. Ambiguous matches list candidates and require `--index`.
 - **Never launch Spectacle.** A background full-screen Spectacle capture was
   observed consuming 23 GB anonymous RSS, triggering the kernel OOM killer
-  and killing the whole OpenCode process group. Always use `look.py desktop`
-  (KWin ScreenShot2) for desktop capture and `look.py window` for X windows.
+  and killing the whole OpenCode process group. Always use `shot.py desktop`
+  (or the compatible `look.py` wrapper) for desktop capture and
+  `shot.py window` for X windows.
 - **Snowhush naming requirement.** The overlay daemon binary must stay named
   `skill/scripts/xwaylandvideobridge`. KWin derives the overlay resourceClass
   from the executable basename, and Snowhush's `invisible(window)` filter
@@ -265,9 +286,16 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `click-state=unchanged` after post-click diffs; `click-pixel` still maps
   against the last explicit `ui.py shot` or new-window capture. Take a new
   `ui.py shot` to click from a changed view.
-- **Overlay-free desktop captures.** `look.py` hides the current session
-  overlay over its Unix socket during desktop screenshots and diffs, then
-  restores visibility. Use `--show-overlay` when testing the overlay itself.
+- **Overlay-free desktop captures.** Default `desktop` and `changed desktop`
+  captures use the current session cursor daemon's `capture` command, which
+  calls KWin ScreenShot2 with `hide-caller-windows=true`; the overlay stays
+  visible (no hide/show flicker) and is excluded from the frame. `--show-overlay`
+  uses a direct KWin call with `hide-caller-windows=false` and never changes
+  overlay visibility. When the daemon socket is missing, old, or returns an
+  error, `shot.py` falls back to direct capture that hides a visible overlay
+  over its Unix socket and restores it afterward; an already hidden or
+  idle-hidden overlay stays hidden and socket errors never fail the capture.
+  Use `--show-overlay` when testing the overlay itself.
 - **Keyboard layout during typing.** `ukey.py type` queries
   `org.kde.keyboard`, temporarily switches to the configured English (US)
   layout and restores the previous layout afterwards; non-ASCII text is

@@ -299,6 +299,31 @@ def run_main(args):
     return buf.getvalue()
 
 
+class ShotRegionHelperTests(unittest.TestCase):
+    def test_limit_boxes_merges_more_than_limit_boxes(self):
+        boxes = [
+            [0, 0, 10, 10],
+            [50, 0, 60, 10],
+            [100, 0, 110, 10],
+            [0, 100, 10, 110],
+        ]
+        limited = shot._limit_boxes(boxes, 2, gap=1)
+        self.assertEqual(limited, [[0, 0, 110, 10], [0, 100, 10, 110]])
+
+    def test_changed_boxes_handles_many_separated_runs(self):
+        size = (480, 12)
+        prev = Image.new("RGB", size, (0, 0, 0))
+        cur = prev.copy()
+        draw = ImageDraw.Draw(cur)
+        expected = []
+        for index in range(30):
+            x = index * 16
+            draw.rectangle((x, 0, x + 3, 11), fill=(255, 255, 255))
+            expected.append([x, 0, x + 4, 12])
+        boxes = shot._changed_boxes(prev, cur, shot.REGION_GAP)
+        self.assertEqual(boxes, expected)
+
+
 class ShotCliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -818,6 +843,20 @@ class ShotCaptureErrorTests(unittest.TestCase):
             with self.assertRaises(shot.ShotError) as ctx:
                 shot._capture_workspace_raw()
         self.assertIn("gio", str(ctx.exception).lower())
+
+    def test_capture_window_corrupt_output_raises_shot_error(self):
+        for payload in (b"", b"not an image"):
+            with self.subTest(payload=payload):
+                out = Path(self.tmp.name) / "window.jpg"
+                out.write_bytes(payload)
+                with mock.patch.object(
+                    shot, "xinfo", return_value=(100, 80, 5, 6)
+                ):
+                    with mock.patch.object(shot.subprocess, "run") as run:
+                        run.return_value = mock.Mock(returncode=0)
+                        with self.assertRaises(shot.ShotError) as ctx:
+                            shot.capture_window(0x123, out, 100)
+                self.assertIn("window capture failed", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -85,9 +85,11 @@ Default output remains the existing metadata line plus `changed=...` lines.
   timeout metadata. Baseline updates follow existing `changed` semantics.
 - `--regions N` on `changed`: compute changed-pixel mask, group into up to N
   padded bounding boxes (merge nearby boxes), write one crop per region and
-  emit JSON with a `regions` list (`path`, `bbox`, `root`, `crop`, `view`,
-  `scale`, `mapping`). If only one region remains, keep the single-image
-  behavior. `--regions` implies JSON output.
+  emit JSON with a `regions` list of objects with flattened keys (`path`,
+  `bbox`, `root_x`, `root_y`, `full_w`, `full_h`, `crop_x`, `crop_y`,
+  `crop_w`, `crop_h`, `view_w`, `view_h`, `scale`, `mapping`). Top-level
+  metadata mirrors the primary region. If only one region remains, keep the
+  single-image behavior. `--regions` implies JSON output.
 
 ## Verification
 

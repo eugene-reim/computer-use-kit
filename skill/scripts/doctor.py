@@ -28,6 +28,7 @@ REQUIRED = [
     "xwin",
     "kwinpointer",
     "xwaylandvideobridge",
+    "shot.py",
     "look.py",
     "cursorctl.py",
     "ukey.py",
@@ -256,8 +257,17 @@ def check_overlay_binary_name():
 
 def check_look_and_spectacle():
     look = SCRIPT_DIR / "look.py"
-    if not look.is_file() or not os.access(look, os.X_OK):
-        report("FAIL", "look-desktop", "look.py missing or not executable")
+    shot = SCRIPT_DIR / "shot.py"
+    missing = [
+        path.name
+        for path in (look, shot)
+        if not path.is_file() or not os.access(path, os.X_OK)
+    ]
+    if missing:
+        report(
+            "FAIL", "look-desktop",
+            "%s missing or not executable" % ", ".join(missing),
+        )
         report("WARN", "spectacle-check", "skipped because look check unavailable")
         return
     LOOK_OUT.parent.mkdir(parents=True, exist_ok=True)
