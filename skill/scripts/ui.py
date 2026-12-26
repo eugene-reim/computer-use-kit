@@ -8,6 +8,10 @@ Commands:
   ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]
   ui.py click-pixel PX PY [--button left|right|middle] [--double] [--no-shot] [--shot]
   ui.py click-at X Y [--button left|right|middle] [--double] [--no-shot] [--shot]
+  ui.py scroll-pixel PX PY --dy N [--dx N] [--no-shot] [--shot]
+  ui.py scroll-at X Y --dy N [--dx N] [--no-shot] [--shot]
+  ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]
+  ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]
   ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains] [--shot]
   ui.py windows
   ui.py active
@@ -16,6 +20,7 @@ All commands accept --session ID before or after the command.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -216,11 +221,63 @@ def kwin_pos():
         raise UIError("kwinpointer pos returned %r" % res.stdout.strip())
 
 
-def borrowed_pointer_click(session, x, y, button, count):
-    saved = kwin_pos()
-    run([CURSORCTL, "--session", session, "hide"], timeout=15, check=False)
+def _best_effort(args, timeout=10):
     try:
-        run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"], timeout=10)
+        return run(args, timeout=timeout, check=False)
+    except UIError:
+        return None
+
+
+def _borrowed_pointer_action(session, endpoint_x, endpoint_y, action):
+    saved = kwin_pos()
+    try:
+        run([CURSORCTL, "--session", session, "hide"], timeout=15,
+            check=False)
+        action()
+    finally:
+        try:
+            _best_effort(
+                [KWINPOINTER, "move", str(saved[0]), str(saved[1]), "0"],
+                timeout=10)
+        finally:
+            time.sleep(0.05)
+            _best_effort(
+                [CURSORCTL, "--session", session, "move",
+                 str(int(endpoint_x)), str(int(endpoint_y)), "0"],
+                timeout=15)
+            _best_effort(
+                [CURSORCTL, "--session", session, "click"], timeout=15)
+    return saved
+
+
+def number_text(value):
+    value = float(value)
+    if value.is_integer():
+        return str(int(value))
+    return "%g" % value
+
+
+def check_scroll_deltas(dy, dx):
+    dy = float(dy)
+    dx = float(dx)
+    if not math.isfinite(dy) or not math.isfinite(dx):
+        raise UIError("scroll deltas must be finite numbers")
+    if dy == 0.0 and dx == 0.0:
+        raise UIError("scroll requires a nonzero --dy or --dx")
+    return dy, dx
+
+
+def check_drag_ms(ms):
+    ms = int(ms)
+    if ms < 0:
+        raise UIError("--ms must be >= 0")
+    return ms
+
+
+def borrowed_pointer_click(session, x, y, button, count):
+    def action():
+        run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"],
+            timeout=10)
         time.sleep(0.18)
         code = BUTTON_KWIN[button]
         if count >= 2:
@@ -229,14 +286,32 @@ def borrowed_pointer_click(session, x, y, button, count):
             run([KWINPOINTER, "click", str(code)], timeout=10)
         else:
             run([KWINPOINTER, "click", str(code)], timeout=10)
-    finally:
-        run([KWINPOINTER, "move", str(saved[0]), str(saved[1]), "0"],
-            timeout=10, check=False)
-        time.sleep(0.05)
-        run([CURSORCTL, "--session", session, "move", str(int(x)),
-             str(int(y)), "0"], timeout=15, check=False)
-        run([CURSORCTL, "--session", session, "click"], timeout=15, check=False)
-    return saved
+
+    return _borrowed_pointer_action(session, x, y, action)
+
+
+def borrowed_pointer_scroll(session, x, y, dy, dx):
+    dy, dx = check_scroll_deltas(dy, dx)
+
+    def action():
+        run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"],
+            timeout=10)
+        time.sleep(0.18)
+        run([KWINPOINTER, "scroll", number_text(dy), number_text(dx)],
+            timeout=10)
+
+    return _borrowed_pointer_action(session, x, y, action)
+
+
+def borrowed_pointer_drag(session, x1, y1, x2, y2, ms):
+    ms = check_drag_ms(ms)
+
+    def action():
+        run([KWINPOINTER, "drag", str(int(x1)), str(int(y1)),
+             str(int(x2)), str(int(y2)), str(ms)],
+            timeout=max(10, int(ms / 1000.0) + 10))
+
+    return _borrowed_pointer_action(session, x2, y2, action)
 
 
 def hittest(x, y):
@@ -410,6 +485,92 @@ def cmd_click_at(args, session):
     return 0
 
 
+def _post_shot_for_state(args, session, state, source, xid, pre_active):
+    if not do_shot_after(args):
+        return
+    if source == "window" and xid:
+        post_shot(session, state, "window", int(xid), pre_active)
+    else:
+        post_shot(session, state, "desktop", None, pre_active)
+
+
+def cmd_scroll_pixel(args, session):
+    dy, dx = check_scroll_deltas(args.dy, args.dx)
+    state = load_state(session)
+    if not state:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    _, _, sx, sy = compute_pixel(state, args.px, args.py)
+    source = "window" if (
+        state.get("source") == "window" and state.get("xid")) else "desktop"
+    xid = int(state["xid"]) if source == "window" else None
+    pre_active = active_xid() if do_shot_after(args) else None
+    saved = borrowed_pointer_scroll(session, sx, sy, dy, dx)
+    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s "
+          "pointer_restored=%d,%d"
+          % (sx, sy, number_text(dy), number_text(dx),
+             saved[0], saved[1]))
+    _post_shot_for_state(args, session, state, source, xid, pre_active)
+    return 0
+
+
+def cmd_scroll_at(args, session):
+    dy, dx = check_scroll_deltas(args.dy, args.dx)
+    x = int(round(args.x))
+    y = int(round(args.y))
+    state = load_state(session)
+    source = "window" if (
+        state and state.get("source") == "window" and state.get("xid")
+    ) else "desktop"
+    xid = int(state["xid"]) if source == "window" else None
+    pre_active = active_xid() if do_shot_after(args) else None
+    saved = borrowed_pointer_scroll(session, x, y, dy, dx)
+    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s "
+          "pointer_restored=%d,%d"
+          % (x, y, number_text(dy), number_text(dx),
+             saved[0], saved[1]))
+    _post_shot_for_state(args, session, state, source, xid, pre_active)
+    return 0
+
+
+def cmd_drag_pixel(args, session):
+    ms = check_drag_ms(args.ms)
+    state = load_state(session)
+    if not state:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    _, _, sx, sy = compute_pixel(state, args.sx, args.sy)
+    _, _, ex, ey = compute_pixel(state, args.ex, args.ey)
+    source = "window" if (
+        state.get("source") == "window" and state.get("xid")) else "desktop"
+    xid = int(state["xid"]) if source == "window" else None
+    pre_active = active_xid() if do_shot_after(args) else None
+    saved = borrowed_pointer_drag(session, sx, sy, ex, ey, ms)
+    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d "
+          "pointer_restored=%d,%d"
+          % (sx, sy, ex, ey, ms, saved[0], saved[1]))
+    _post_shot_for_state(args, session, state, source, xid, pre_active)
+    return 0
+
+
+def cmd_drag_at(args, session):
+    ms = check_drag_ms(args.ms)
+    x1 = int(round(args.x1))
+    y1 = int(round(args.y1))
+    x2 = int(round(args.x2))
+    y2 = int(round(args.y2))
+    state = load_state(session)
+    source = "window" if (
+        state and state.get("source") == "window" and state.get("xid")
+    ) else "desktop"
+    xid = int(state["xid"]) if source == "window" else None
+    pre_active = active_xid() if do_shot_after(args) else None
+    saved = borrowed_pointer_drag(session, x1, y1, x2, y2, ms)
+    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d "
+          "pointer_restored=%d,%d"
+          % (x1, y1, x2, y2, ms, saved[0], saved[1]))
+    _post_shot_for_state(args, session, state, source, xid, pre_active)
+    return 0
+
+
 def cmd_find(args, session):
     cmd = [AX, "click", args.text]
     if args.app:
@@ -494,18 +655,22 @@ def add_session(p):
     p.add_argument("--session", dest="session_sub", default=None)
 
 
+def add_shot_opts(p):
+    p.add_argument("--no-shot", action="store_true")
+    p.add_argument("--shot", action="store_true")
+
+
 def add_click_opts(p):
     p.add_argument("--button", choices=("left", "right", "middle"),
                    default="left")
     p.add_argument("--double", action="store_true")
-    p.add_argument("--no-shot", action="store_true")
-    p.add_argument("--shot", action="store_true")
+    add_shot_opts(p)
 
 
 def main():
     ensure_session_env()
     ap = argparse.ArgumentParser(
-        description="High-level UI screenshot and click helper.")
+        description="High-level UI screenshot, click, scroll and drag helper.")
     ap.add_argument("--session", default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -530,6 +695,44 @@ def main():
     p.add_argument("y", type=float)
     add_click_opts(p)
     p.set_defaults(func=cmd_click_at)
+
+    p = sub.add_parser("scroll-pixel")
+    add_session(p)
+    p.add_argument("px", type=float)
+    p.add_argument("py", type=float)
+    p.add_argument("--dy", type=float, required=True)
+    p.add_argument("--dx", type=float, default=0.0)
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_scroll_pixel)
+
+    p = sub.add_parser("scroll-at")
+    add_session(p)
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("--dy", type=float, required=True)
+    p.add_argument("--dx", type=float, default=0.0)
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_scroll_at)
+
+    p = sub.add_parser("drag-pixel")
+    add_session(p)
+    p.add_argument("sx", type=float)
+    p.add_argument("sy", type=float)
+    p.add_argument("ex", type=float)
+    p.add_argument("ey", type=float)
+    p.add_argument("--ms", type=int, default=350)
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_drag_pixel)
+
+    p = sub.add_parser("drag-at")
+    add_session(p)
+    p.add_argument("x1", type=float)
+    p.add_argument("y1", type=float)
+    p.add_argument("x2", type=float)
+    p.add_argument("y2", type=float)
+    p.add_argument("--ms", type=int, default=350)
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_drag_at)
 
     p = sub.add_parser("find")
     add_session(p)

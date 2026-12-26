@@ -13,10 +13,12 @@ verify the result with minimal vision round trips.
 - Visible per-session labeled overlay cursor: a click-through layer-shell
   arrow and pill showing the agent name and OpenCode session title. Each
   session gets its own colored overlay, Unix socket and daemon state.
-- `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`, `find`,
-  `windows` and `active`. It maps image pixels to root coordinates, keeps
-  per-session state and chooses a silent X11 click or the borrowed-pointer
-  fallback. Post-click diff images are verification-only and do not replace
+- `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
+  `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `find`, `windows` and
+  `active`. It maps image pixels to root coordinates, keeps per-session state
+  and chooses a silent X11 click or the borrowed-pointer fallback. Scroll and
+  drag use the borrowed shared-pointer path with pointer restore and overlay
+  re-show. Post-action diff images are verification-only and do not replace
   the explicit shot coordinate state.
 - Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
@@ -29,7 +31,12 @@ verify the result with minimal vision round trips.
   `--version`, default `eng+rus` and `--psm 11`.
 - AT-SPI semantic clicks through `ax.py` and `ui.py find`.
 - X11 hit-testing and silent `XSendEvent` controls through `xwin`, plus the
-  KWin fake-input borrowed-pointer fallback for native Wayland surfaces.
+  KWin fake-input borrowed-pointer fallback for clicks, wheel scrolling and
+  left-button drags on native Wayland surfaces.
+- Automatic session environment discovery: Python entry points fill missing
+  `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+  `XAUTHORITY` and `XDG_CURRENT_DESKTOP` from the same-UID `plasmashell`
+  process environment without overriding existing values.
 - Keyboard input through `ukey.py` using `/dev/uinput`: full key names and
   modifiers via combos, plus `ukey.py type TEXT` for US-ASCII text with
   automatic KDE layout detection and temporary English (US) switching.
@@ -105,6 +112,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 # High-level workflow: capture, map pixels, click, capture diff
 ./ui.py shot
 ./ui.py click-pixel 300 160
+./ui.py scroll-pixel 300 160 --dy 3
+./ui.py scroll-at 900 500 --dy -2 --dx 1 --no-shot
+./ui.py drag-pixel 300 160 500 260 --ms 400
+./ui.py drag-at 900 500 1100 620 --no-shot
 ./ui.py find "OK" --app zenity
 ./ui.py windows
 ./ui.py active
@@ -164,6 +175,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
     |   |-- xwin.c
     |   |-- kwinpointer.c
     |   |-- ukey.py
+    |   |-- session_env.py
     |   |-- fake-input.xml
     |   |-- fake-input-protocol.c
     |   |-- fake-input-client-protocol.h
@@ -178,8 +190,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   before GUI work.
 - `skill/scripts/ui.py`: primary stateful workflow. Keeps per-session state in
   `/tmp/opencode/computer-use/last-ui-<hash>.json`, maps view pixels to root
-  coordinates, selects X11 silent clicks or the borrowed-pointer fallback, and
-  reports post-action diffs.
+  coordinates, selects X11 silent clicks or the borrowed-pointer fallback,
+  and runs borrowed-pointer scroll/drag with saved-pointer restore, overlay
+  hide/re-show and post-action diffs. Scroll values are wheel notches
+  (positive down/right, negative up/left); drag defaults to 350 ms.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -213,8 +227,15 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `WARN` and `FAIL` lines and exits nonzero on failures.
 - `skill/scripts/xwin.c`: X11 window metadata, hit-testing, activation and
   silent window-local clicks/keys.
-- `skill/scripts/kwinpointer.c`: KDE fake-input helper to inspect and move or
-  click the shared system pointer.
+- `skill/scripts/kwinpointer.c`: KDE fake-input helper to inspect, move,
+  click, wheel-scroll and drag the shared system pointer. Scroll takes wheel
+  notches; each notch sends 10 axis units on horizontal/vertical axes (the
+  calibrated unit for this tested KDE session; positive down/right, negative
+  up/left, zero axes skipped). Drag uses left button 272 with smooth absolute
+  motion and safe button release.
+- `skill/scripts/session_env.py`: scans same-UID `/proc/*/environ` for
+  `plasmashell` and fills missing KDE session variables in Python entry points
+  without overriding existing values.
 - `skill/scripts/ukey.py`: short-lived `/dev/uinput` virtual keyboard helper
   for key combos and layout-aware US-ASCII text typing.
 - `skill/scripts/fake-input.xml` and
@@ -236,12 +257,21 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
   synthetic events.
 - **Borrowed pointer restores position.** The separate overlay cursor never
-  moves the shared system pointer. When a click must reach a native Wayland
-  surface, `ui.py` briefly borrows the shared pointer: it saves the position
-  with `kwinpointer pos`, hides the overlay, moves and clicks through KWin
-  fake input, restores the saved pointer position, then re-shows the overlay.
+  moves the shared system pointer. When a click, scroll or drag must reach a
+  native Wayland surface, `ui.py` briefly borrows the shared pointer: it saves
+  the position with `kwinpointer pos`, hides the overlay, moves and
+  clicks/scrolls/drags through KWin fake input, restores the saved pointer
+  position in cleanup, then re-shows the overlay at the action endpoint and
+  pulses even after an error. Direct `kwinpointer` scroll values are wheel
+  notches (positive down/right, negative up/left); calibrated unit is 10
+  fake-input axis units per notch on the tested KDE Plasma 6.8.4 session.
   Do not race the user's own mouse; move only for the task and do not click
   destructive controls without approval.
+- **Session environment discovery.** Python entry points (`ui.py`, `shot.py`,
+  `look.py`, `cursorctl.py`, `doctor.py`, `ax.py`, `ukey.py`) fill missing
+  display/session variables from the same-UID `plasmashell` environment at
+  `main()` start; existing values win and no `plasmashell` is a no-op. Directly
+  executed C helpers still need the environment in their parent shell.
 - **X11 GTK4 limitation.** GTK4 X11 apps (for example zenity 4.x with
   `GDK_BACKEND=x11`) use XI2 and ignore core synthetic `XSendEvent` button
   events from `xwin click`. Use AT-SPI (`ui.py find` or `ax.py`), the
@@ -286,10 +316,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - **uinput permissions.** `ukey.py` needs write access to `/dev/uinput`.
   Keys go to the currently focused window, so activate the intended window
   first and verify focus with a screenshot.
-- **Post-click diffs do not move clicks.** `ui.py` prints
-  `click-state=unchanged` after post-click diffs; `click-pixel` still maps
-  against the last explicit `ui.py shot` or new-window capture. Take a new
-  `ui.py shot` to click from a changed view.
+- **Post-action diffs do not move action state.** `ui.py` prints
+  `click-state=unchanged` after post-click, scroll and drag diffs; the
+  pixel-mapped commands still map against the last explicit `ui.py shot` or
+  new-window capture. Take a new `ui.py shot` to act from a changed view.
 - **Overlay-free desktop captures.** Default `desktop` and `changed desktop`
   captures use the current session cursor daemon's `capture` command, which
   calls KWin ScreenShot2 with `hide-caller-windows=true`; the overlay stays

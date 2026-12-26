@@ -46,8 +46,9 @@ alone when the UI change must also be verified with a screenshot.
 
 - Never launch Spectacle. Use `shot.py` (KWin ScreenShot2) for capture;
   `look.py` is a compatible wrapper for existing commands.
-- The borrowed-pointer fallback must always restore the saved shared pointer
-  position; do not leave the pointer moved.
+- The borrowed-pointer fallback (clicks, scrolls and drags) must always
+  restore the saved shared pointer position and re-show the hidden overlay;
+  do not leave the pointer moved or the overlay hidden.
 - Keep overlays hidden or cleanly stopped after scratch tests. Clean scratch
   daemons, sockets, pid files and test dialogs; close only processes you
   started.
@@ -63,7 +64,12 @@ alone when the UI change must also be verified with a screenshot.
 
 - `skill/SKILL.md`: operational instructions, routes, traps and helper
   examples.
-- `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping.
+- `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping;
+  click, scroll and drag commands with borrowed shared-pointer restore and
+  stable post-shot diffs.
+- `skill/scripts/session_env.py`: fills missing KDE display/session variables
+  from the same-UID `plasmashell` `/proc` environment at Python entry points;
+  existing values always win and a missing `plasmashell` is a no-op.
 - `skill/scripts/shot.py`: primary KWin ScreenShot2 desktop and X11 window
   capture, crops, changed-region diffs, JSON, settle/wait-change and regions.
   Default desktop capture uses the session daemon `capture` command, which
@@ -80,7 +86,9 @@ alone when the UI change must also be verified with a screenshot.
   PATH fallback.
 - `skill/scripts/doctor.py`: environment self-check.
 - `skill/scripts/xwin.c`, `kwinpointer.c`, `ukey.py`: X11, shared-pointer and
-  keyboard helpers.
+  keyboard helpers. `kwinpointer` supports `scroll VERTICAL [HORIZONTAL]` in
+  wheel notches (10 fake-input axis units per notch, positive down/right,
+  negative up/left) and left-button `drag X1 Y1 X2 Y2 [ms]` (default 350 ms).
 - `skill/scripts/build.sh`: helper build script.
 - `skill/vendor/tesseract/`: bundled Tesseract 5.5.6 Linux x86_64 runtime,
   language data, README and Apache-2.0 license.
