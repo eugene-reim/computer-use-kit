@@ -23,6 +23,9 @@ MAPPING = 'root_x+crop_x+px/scale,root_y+crop_y+py/scale'
 REGION_GAP = 8
 REGION_PAD = 18
 MAX_CAPTURE_HEADER = 4096
+MAX_CAPTURE_DIM = 16384
+MAX_CAPTURE_STRIDE = MAX_CAPTURE_DIM * 4
+MAX_CAPTURE_PAYLOAD = 512 * 1024 * 1024
 SUPPORTED_CAPTURE_FORMATS = (4, 5, 14, 15, 16)
 
 
@@ -108,6 +111,27 @@ def _parse_capture_header(line):
         raise ShotError('malformed capture header: %r' % line) from None
 
 
+def _validate_capture_metadata(width, height, stride, fmt,
+                               prefix='malformed capture header'):
+    if width <= 0 or width > MAX_CAPTURE_DIM:
+        raise ShotError(
+            '%s: bad width (limit %d)' % (prefix, MAX_CAPTURE_DIM))
+    if height <= 0 or height > MAX_CAPTURE_DIM:
+        raise ShotError(
+            '%s: bad height (limit %d)' % (prefix, MAX_CAPTURE_DIM))
+    if stride < width * 4 or stride > MAX_CAPTURE_STRIDE:
+        raise ShotError(
+            '%s: bad stride (limit %d)' % (prefix, MAX_CAPTURE_STRIDE))
+    if fmt not in SUPPORTED_CAPTURE_FORMATS:
+        raise ShotError('unsupported capture format %d' % fmt)
+    expected = stride * height
+    if expected > MAX_CAPTURE_PAYLOAD:
+        raise ShotError(
+            'capture payload too large: %d bytes (limit %d)'
+            % (expected, MAX_CAPTURE_PAYLOAD))
+    return expected
+
+
 def capture_workspace_daemon(session=None):
     """Capture the desktop through the session cursor daemon socket."""
     session = session or default_session()
@@ -123,7 +147,8 @@ def capture_workspace_daemon(session=None):
             while b'\n' not in data:
                 if len(data) > MAX_CAPTURE_HEADER:
                     raise ShotError('malformed capture header: too long')
-                chunk = sock.recv(4096)
+                remaining = MAX_CAPTURE_HEADER + 1 - len(data)
+                chunk = sock.recv(min(4096, remaining))
                 if not chunk:
                     break
                 data += chunk
@@ -138,11 +163,7 @@ def capture_workspace_daemon(session=None):
             if line == 'err' or line.startswith('err '):
                 raise ShotError('daemon capture failed: %s' % line)
             width, height, stride, fmt = _parse_capture_header(line)
-            if width <= 0 or height <= 0 or stride < width * 4:
-                raise ShotError('malformed capture header: %r' % line)
-            if fmt not in SUPPORTED_CAPTURE_FORMATS:
-                raise ShotError('unsupported capture format %d' % fmt)
-            expected = stride * height
+            expected = _validate_capture_metadata(width, height, stride, fmt)
             chunks = [rest] if rest else []
             got = len(rest)
             while got < expected:
@@ -231,12 +252,13 @@ def _capture_workspace_raw(show_overlay=False):
         h = int(meta['height'])
         stride = int(meta['stride'])
         fmt = int(meta.get('format', 16))
-        expected = stride * h
+        expected = _validate_capture_metadata(
+            w, h, stride, fmt, prefix='invalid KWin screenshot metadata')
         deadline = time.time() + 5.0
         while sum(len(c) for c in chunks) < expected and time.time() < deadline:
             time.sleep(0.01)
         data = b''.join(chunks)
-        if w <= 0 or h <= 0 or stride < w * 4 or len(data) < expected:
+        if len(data) < expected:
             raise ShotError(
                 'invalid KWin screenshot metadata %s bytes=%d'
                 % (meta, len(data)))

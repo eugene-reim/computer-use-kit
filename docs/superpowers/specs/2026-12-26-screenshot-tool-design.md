@@ -71,8 +71,8 @@ Default output remains the existing metadata line plus `changed=...` lines.
 `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`,
 `view_h`, `scale`, `mapping`, `source`, `xid`, `overlay_included`, and for
 `changed`: `changed`, `bbox`, `timeout`, and `regions` only when `--regions`
-is requested. `--regions N` requires N >= 2; first and resize modes return an
-empty `regions` list when `--regions` is requested.
+is requested. `--regions N` requires N >= 2; `changed=no`, first and resize
+modes return an empty `regions` list when `--regions` is requested.
 
 `look.py` re-exports the existing public helpers (`overlay_socket_path`,
 `overlay_hidden`, `capture_workspace`, etc.) and delegates its CLI to
@@ -92,8 +92,8 @@ empty `regions` list when `--regions` is requested.
   `crop_w`, `crop_h`, `view_w`, `view_h`, `scale`, `mapping`). Top-level
   metadata mirrors the primary region. If only one region remains, keep the
   single-image behavior. `regions` appears only when `--regions` is
-  requested; first and resize modes return `regions: []` when requested.
-  `--regions` implies JSON output.
+  requested; `changed=no`, first and resize modes return `regions: []` when
+  requested. `--regions` implies JSON output.
 
 ## Verification
 

@@ -239,6 +239,87 @@ class ShotCaptureTests(unittest.TestCase):
             shot.capture_workspace_daemon(session)
         self.assertIn("unsupported capture format 99", str(ctx.exception))
 
+    def test_daemon_rejects_out_of_bounds_metadata(self):
+        cases = {
+            "width-too-large": (
+                b"ok capture width=16385 height=1 stride=65540 format=16\n",
+                "bad width",
+            ),
+            "height-too-large": (
+                b"ok capture width=1 height=16385 stride=4 format=16\n",
+                "bad height",
+            ),
+            "stride-too-large": (
+                b"ok capture width=1 height=1 stride=65537 format=16\n",
+                "bad stride",
+            ),
+            "stride-too-small": (
+                b"ok capture width=2 height=1 stride=4 format=16\n",
+                "bad stride",
+            ),
+            "payload-too-large": (
+                b"ok capture width=16384 height=16384 stride=65536 "
+                b"format=16\n",
+                "too large",
+            ),
+        }
+        for name, (response, needle) in cases.items():
+            with self.subTest(case=name):
+                session = "bounds-%s" % name
+                self.start_server(session, lambda cmd, r=response: r)
+                with self.assertRaises(shot.ShotError) as ctx:
+                    shot.capture_workspace_daemon(session)
+                self.assertIn(needle, str(ctx.exception).lower())
+
+    def test_daemon_payload_boundary_is_not_rejected_as_too_large(self):
+        session = "payload-boundary"
+        header = (
+            b"ok capture width=16384 height=8192 stride=65536 format=16\n"
+        )
+        self.start_server(session, lambda cmd: header)
+        with self.assertRaises(shot.ShotError) as ctx:
+            shot.capture_workspace_daemon(session)
+        self.assertIn("short", str(ctx.exception).lower())
+        self.assertNotIn("too large", str(ctx.exception).lower())
+
+    def test_daemon_oversized_header_without_newline_rejected_promptly(self):
+        session = "oversized-no-newline"
+        path = shot.overlay_socket_path(session)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        release = threading.Event()
+        ready = threading.Event()
+        errors = []
+
+        def serve():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(path))
+                srv.listen(1)
+                ready.set()
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(b"ok capture " + b"x" * 4097)
+                    release.wait(2.0)
+            except OSError as exc:
+                errors.append(exc)
+            finally:
+                srv.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(2.0))
+        start = time.monotonic()
+        with self.assertRaises(shot.ShotError) as ctx:
+            shot.capture_workspace_daemon(session)
+        elapsed = time.monotonic() - start
+        release.set()
+        thread.join(2.0)
+        path.unlink(missing_ok=True)
+        self.assertFalse(errors, errors)
+        self.assertIn("too long", str(ctx.exception).lower())
+        self.assertLess(elapsed, 1.0)
+
     def test_daemon_short_payload_with_split_chunks_raises(self):
         session = "short-split-session"
         response = [
@@ -879,11 +960,46 @@ class ShotCliTests(unittest.TestCase):
         self.assertEqual(data["bbox"], [2, 2, 42, 52])
 
     def test_regions_requires_at_least_two(self):
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            with self.assertRaises(SystemExit):
-                shot.main(["changed", "desktop", "--regions", "1"])
-        self.assertIn("regions", err.getvalue().lower())
+        for value in ("0", "-1", "1"):
+            with self.subTest(value=value):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit):
+                        shot.main([
+                            "changed", "desktop", "--regions", value,
+                        ])
+                self.assertIn("regions", err.getvalue().lower())
+
+    def test_regions_empty_for_first_resize_and_no_change(self):
+        a = Image.new("RGB", (100, 100), (0, 0, 0))
+        b = Image.new("RGB", (120, 100), (0, 0, 0))
+        state = {"im": a}
+
+        def fake_capture(session=None, show_overlay=False, settle=0.0):
+            return state["im"]
+
+        out = self.out_dir / "regions-empty.jpg"
+        with mock.patch.object(shot, "capture_workspace",
+                               side_effect=fake_capture):
+            first = json.loads(run_main([
+                "changed", "desktop", "--regions", "2",
+                "--out", str(out),
+            ]))
+            same = json.loads(run_main([
+                "changed", "desktop", "--regions", "2",
+                "--out", str(out),
+            ]))
+            state["im"] = b
+            resized = json.loads(run_main([
+                "changed", "desktop", "--regions", "2",
+                "--out", str(out),
+            ]))
+        self.assertIs(first["changed"], True)
+        self.assertEqual(first["regions"], [])
+        self.assertIs(same["changed"], False)
+        self.assertEqual(same["regions"], [])
+        self.assertIs(resized["changed"], True)
+        self.assertEqual(resized["regions"], [])
 
 
 class ShotCaptureErrorTests(unittest.TestCase):
