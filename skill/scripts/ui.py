@@ -23,6 +23,8 @@ import sys
 import time
 from pathlib import Path
 
+from session_env import ensure_session_env
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOOK = SCRIPT_DIR / "look.py"
 XWIN = SCRIPT_DIR / "xwin"
@@ -501,6 +503,7 @@ def add_click_opts(p):
 
 
 def main():
+    ensure_session_env()
     ap = argparse.ArgumentParser(
         description="High-level UI screenshot and click helper.")
     ap.add_argument("--session", default=None)

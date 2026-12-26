@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from PIL import Image, ImageChops
 
+from session_env import ensure_session_env
+
 OUT_DIR = Path('/tmp/opencode/computer-use')
 STATE_DIR = OUT_DIR / 'state'
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -897,6 +899,7 @@ def cmd_changed(args):
 
 
 def main(argv=None):
+    ensure_session_env()
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
     for name in ('window', 'changed'):

@@ -20,6 +20,8 @@ import sys
 import time
 from pathlib import Path
 
+from session_env import ensure_session_env
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
 VENDOR_DIR = SKILL_DIR / "vendor" / "tesseract"
@@ -527,6 +529,7 @@ def check_atspi():
 
 def main():
     global counts
+    ensure_session_env()
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0}
     try:
         for name, func in [

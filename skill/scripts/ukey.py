@@ -28,6 +28,8 @@ import subprocess
 import sys
 import time
 
+from session_env import ensure_session_env
+
 UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
 UI_SET_EVBIT = 0x40045564
@@ -331,6 +333,7 @@ def send_combo(combo):
 
 
 def main(argv=None):
+    ensure_session_env()
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] == 'type':
         ap = argparse.ArgumentParser(prog='ukey.py type')
