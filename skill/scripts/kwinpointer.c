@@ -81,16 +81,23 @@ static int connect_wayland(void) {
     return 0;
 }
 
+static int flush_display(void) {
+    if (wl_display_flush(wdisplay) < 0 && errno != EAGAIN) {
+        return -1;
+    }
+    return 0;
+}
+
 static int move_abs(double x, double y) {
     org_kde_kwin_fake_input_pointer_motion_absolute(
         fake_input, wl_fixed_from_double(x), wl_fixed_from_double(y));
-    return wl_display_flush(wdisplay) < 0 ? -1 : 0;
+    return flush_display();
 }
 
 static int axis_event(uint32_t axis, double value) {
     org_kde_kwin_fake_input_axis(
         fake_input, axis, wl_fixed_from_double(value));
-    return wl_display_flush(wdisplay) < 0 ? -1 : 0;
+    return flush_display();
 }
 
 static int query_pointer(double *x, double *y) {
@@ -106,7 +113,7 @@ static int query_pointer(double *x, double *y) {
 
 static void press_button(int button, int state) {
     org_kde_kwin_fake_input_button(fake_input, button, state);
-    wl_display_flush(wdisplay);
+    flush_display();
 }
 
 static int do_scroll(double vertical, double horizontal) {
@@ -186,7 +193,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[1], "scroll") == 0) {
-        if (argc < 3 || argc > 5) {
+        if (argc < 3 || argc > 4) {
             fprintf(stderr, "kwinpointer: bad arguments\n");
             return 2;
         }

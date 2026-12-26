@@ -272,9 +272,10 @@ class UiScrollDragTests(unittest.TestCase):
     def test_borrowed_pointer_scroll_order_and_restore(self):
         commands, fake_run = self._fake_run()
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            saved = ui.borrowed_pointer_scroll(
+            saved, restored = ui.borrowed_pointer_scroll(
                 self.session, 900, 500, 3, -1)
         self.assertEqual(saved, (40, 50))
+        self.assertTrue(restored)
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["pos"]),
             ("cursorctl.py", ["--session", self.session, "hide"]),
@@ -315,9 +316,14 @@ class UiScrollDragTests(unittest.TestCase):
             return None
 
         commands, fake_run = self._fake_run(handler)
-        with mock.patch.object(ui, "run", side_effect=fake_run):
-            saved = ui.borrowed_pointer_scroll(self.session, 900, 500, 2, 0)
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stderr(err):
+            saved, restored = ui.borrowed_pointer_scroll(
+                self.session, 900, 500, 2, 0)
         self.assertEqual(saved, (40, 50))
+        self.assertFalse(restored)
+        self.assertIn("pointer restore failed", err.getvalue())
         seq = self._seq(commands)
         self.assertEqual(seq[-2:], [
             ("cursorctl.py", ["--session", self.session, "move",
@@ -325,12 +331,36 @@ class UiScrollDragTests(unittest.TestCase):
             ("cursorctl.py", ["--session", self.session, "click"]),
         ])
 
+    def test_scroll_restore_failure_reports_failed_marker(self):
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "kwinpointer" and \
+                    cmd_s[1:] == ["move", "40", "50", "0"]:
+                return FakeResult(stderr="restore failed\n", returncode=1)
+            return None
+
+        args = argparse.Namespace(x=100.0, y=200.0, dy=2.0, dx=0.0,
+                                  no_shot=True, shot=False)
+        commands, fake_run = self._fake_run(handler)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_scroll_at(args, self.session)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("scroll method=borrowed-pointer", text)
+        self.assertIn("pointer_restore=failed target=40,50", text)
+        self.assertNotIn("pointer_restored=", text)
+        self.assertIn("pointer restore failed", err.getvalue())
+
     def test_borrowed_pointer_drag_order_and_endpoint(self):
         commands, fake_run = self._fake_run()
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            saved = ui.borrowed_pointer_drag(
+            saved, restored = ui.borrowed_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
         self.assertEqual(saved, (40, 50))
+        self.assertTrue(restored)
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["pos"]),
             ("cursorctl.py", ["--session", self.session, "hide"]),
@@ -448,23 +478,42 @@ class UiScrollDragTests(unittest.TestCase):
 
     def test_drag_ms_validation(self):
         self._make_state()
-        bad = argparse.Namespace(x1=10.0, y1=20.0, x2=30.0, y2=40.0,
-                                 ms=-1, no_shot=True, shot=False)
-        with mock.patch.object(ui, "run") as run_mock:
-            with self.assertRaises(ui.UIError):
-                ui.cmd_drag_at(bad, self.session)
-        run_mock.assert_not_called()
+        for ms in (-1, 600001):
+            with self.subTest(ms=ms):
+                bad = argparse.Namespace(x1=10.0, y1=20.0, x2=30.0, y2=40.0,
+                                         ms=ms, no_shot=True, shot=False)
+                with mock.patch.object(ui, "run") as run_mock:
+                    with self.assertRaises(ui.UIError) as cm:
+                        ui.cmd_drag_at(bad, self.session)
+                run_mock.assert_not_called()
+                self.assertIn("600000", str(cm.exception))
+                pixel_bad = argparse.Namespace(
+                    sx=10.0, sy=20.0, ex=30.0, ey=40.0,
+                    ms=ms, no_shot=True, shot=False)
+                with mock.patch.object(ui, "run") as run_mock:
+                    with self.assertRaises(ui.UIError):
+                        ui.cmd_drag_pixel(pixel_bad, self.session)
+                run_mock.assert_not_called()
+                with mock.patch.object(ui, "run") as run_mock:
+                    with self.assertRaises(ui.UIError):
+                        ui.borrowed_pointer_drag(
+                            self.session, 10, 20, 30, 40, ms)
+                run_mock.assert_not_called()
 
-        zero = argparse.Namespace(x1=10.0, y1=20.0, x2=30.0, y2=40.0,
-                                  ms=0, no_shot=True, shot=False)
-        commands, fake_run = self._fake_run()
-        with mock.patch.object(ui, "run", side_effect=fake_run), \
-                contextlib.redirect_stdout(io.StringIO()):
-            rc = ui.cmd_drag_at(zero, self.session)
-        self.assertEqual(rc, 0)
-        self.assertIn(
-            ("kwinpointer", ["drag", "10", "20", "30", "40", "0"]),
-            self._seq(commands))
+        for valid_ms in (0, 600000):
+            with self.subTest(valid_ms=valid_ms):
+                good = argparse.Namespace(
+                    x1=10.0, y1=20.0, x2=30.0, y2=40.0,
+                    ms=valid_ms, no_shot=True, shot=False)
+                commands, fake_run = self._fake_run()
+                with mock.patch.object(ui, "run", side_effect=fake_run), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    rc = ui.cmd_drag_at(good, self.session)
+                self.assertEqual(rc, 0)
+                self.assertIn(
+                    ("kwinpointer", ["drag", "10", "20", "30", "40",
+                                     str(valid_ms)]),
+                    self._seq(commands))
 
     def test_parser_defaults_for_scroll_and_drag(self):
         captured = {}

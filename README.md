@@ -31,8 +31,9 @@ verify the result with minimal vision round trips.
   `--version`, default `eng+rus` and `--psm 11`.
 - AT-SPI semantic clicks through `ax.py` and `ui.py find`.
 - X11 hit-testing and silent `XSendEvent` controls through `xwin`, plus the
-  KWin fake-input borrowed-pointer fallback for clicks, wheel scrolling and
-  left-button drags on native Wayland surfaces.
+  KWin fake-input shared-pointer path: clicks use it as a fallback when no
+  usable X11 window is under the point (for example on native Wayland), while
+  wheel scrolling and left-button drags always use it.
 - Automatic session environment discovery: Python entry points fill missing
   `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
   `XAUTHORITY` and `XDG_CURRENT_DESKTOP` from the same-UID `plasmashell`
@@ -190,10 +191,14 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   before GUI work.
 - `skill/scripts/ui.py`: primary stateful workflow. Keeps per-session state in
   `/tmp/opencode/computer-use/last-ui-<hash>.json`, maps view pixels to root
-  coordinates, selects X11 silent clicks or the borrowed-pointer fallback,
-  and runs borrowed-pointer scroll/drag with saved-pointer restore, overlay
-  hide/re-show and post-action diffs. Scroll values are wheel notches
-  (positive down/right, negative up/left); drag defaults to 350 ms.
+  coordinates, selects X11 silent clicks or the borrowed-pointer fallback for
+  clicks, and always uses the borrowed shared pointer for scroll and drag,
+  with saved-pointer restore, overlay hide/re-show and post-action diffs.
+  Scroll values are wheel notches (positive down/right, negative up/left);
+  drag defaults to 350 ms and accepts `--ms` from 0 to 600000 inclusive.
+  Output reports `pointer_restored=x,y` after a successful restore; if the
+  restore command fails it prints a warning on stderr and
+  `pointer_restore=failed target=x,y` instead.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -257,14 +262,19 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
   synthetic events.
 - **Borrowed pointer restores position.** The separate overlay cursor never
-  moves the shared system pointer. When a click, scroll or drag must reach a
-  native Wayland surface, `ui.py` briefly borrows the shared pointer: it saves
-  the position with `kwinpointer pos`, hides the overlay, moves and
-  clicks/scrolls/drags through KWin fake input, restores the saved pointer
-  position in cleanup, then re-shows the overlay at the action endpoint and
-  pulses even after an error. Direct `kwinpointer` scroll values are wheel
-  notches (positive down/right, negative up/left); calibrated unit is 10
-  fake-input axis units per notch on the tested KDE Plasma 6.8.4 session.
+  moves the shared system pointer. `ui.py` clicks borrow the shared pointer
+  only when no usable X11 window handles the mapped point (for example on a
+  native Wayland surface); scroll and drag always use the borrowed shared
+  pointer. It saves the position with `kwinpointer pos`, hides the overlay,
+  moves and clicks/scrolls/drags through KWin fake input, restores the saved
+  pointer position in cleanup, then re-shows the overlay at the action
+  endpoint and pulses even after an error. Output prints `pointer_restored=x,y`
+  (the saved position) after a successful restore; if the restore command
+  fails it prints a warning on stderr and `pointer_restore=failed target=x,y`
+  instead without claiming restoration. Direct `kwinpointer` scroll values
+  are wheel notches (positive down/right, negative up/left); calibrated unit
+  is 10 fake-input axis units per notch on the tested KDE Plasma 6.8.4
+  session. Drag `--ms` must be between 0 and 600000 inclusive (default 350).
   Do not race the user's own mouse; move only for the task and do not click
   destructive controls without approval.
 - **Session environment discovery.** Python entry points (`ui.py`, `shot.py`,

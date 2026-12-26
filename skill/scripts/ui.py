@@ -39,6 +39,7 @@ AX = SCRIPT_DIR / "ax.py"
 WORK_DIR = Path("/tmp/opencode/computer-use")
 BUTTON_X = {"left": 1, "middle": 2, "right": 3}
 BUTTON_KWIN = {"left": 272, "right": 273, "middle": 274}
+MAX_DRAG_MS = 600000
 META_RE = re.compile(
     r"path=(\S+)\s+root=\((-?\d+),(-?\d+)\)\s+full=(\d+)x(\d+)\s+"
     r"crop=\((-?\d+),(-?\d+),(\d+),(\d+)\)\s+view=(\d+)x(\d+)\s+"
@@ -228,17 +229,27 @@ def _best_effort(args, timeout=10):
         return None
 
 
+def _best_effort_ok(args, timeout=10):
+    res = _best_effort(args, timeout=timeout)
+    return res is not None and res.returncode == 0
+
+
 def _borrowed_pointer_action(session, endpoint_x, endpoint_y, action):
     saved = kwin_pos()
+    restored = False
     try:
         run([CURSORCTL, "--session", session, "hide"], timeout=15,
             check=False)
         action()
     finally:
         try:
-            _best_effort(
+            restored = _best_effort_ok(
                 [KWINPOINTER, "move", str(saved[0]), str(saved[1]), "0"],
                 timeout=10)
+            if not restored:
+                print("ui.py: warning: pointer restore failed; "
+                      "saved target=%d,%d"
+                      % (int(saved[0]), int(saved[1])), file=sys.stderr)
         finally:
             time.sleep(0.05)
             _best_effort(
@@ -247,7 +258,14 @@ def _borrowed_pointer_action(session, endpoint_x, endpoint_y, action):
                 timeout=15)
             _best_effort(
                 [CURSORCTL, "--session", session, "click"], timeout=15)
-    return saved
+    return saved, restored
+
+
+def pointer_restore_status(saved, restored):
+    if restored:
+        return "pointer_restored=%d,%d" % (int(saved[0]), int(saved[1]))
+    return "pointer_restore=failed target=%d,%d" % (
+        int(saved[0]), int(saved[1]))
 
 
 def number_text(value):
@@ -269,8 +287,8 @@ def check_scroll_deltas(dy, dx):
 
 def check_drag_ms(ms):
     ms = int(ms)
-    if ms < 0:
-        raise UIError("--ms must be >= 0")
+    if ms < 0 or ms > MAX_DRAG_MS:
+        raise UIError("--ms must be between 0 and %d" % MAX_DRAG_MS)
     return ms
 
 
@@ -449,9 +467,11 @@ def cmd_click_pixel(args, session):
               % (hit["xid"], hit["local_x"], hit["local_y"], sx, sy,
                  button, count))
     else:
-        saved = borrowed_pointer_click(session, sx, sy, button, count)
-        print("click method=borrowed-pointer root=%d,%d button=%s count=%d "
-              "pointer_restored=%d,%d" % (sx, sy, button, count, saved[0], saved[1]))
+        saved, restored = borrowed_pointer_click(
+            session, sx, sy, button, count)
+        print("click method=borrowed-pointer root=%d,%d button=%s count=%d %s"
+              % (sx, sy, button, count,
+                 pointer_restore_status(saved, restored)))
     if do_shot_after(args):
         post_shot(session, state, "desktop", None, pre_active)
     return 0
@@ -474,9 +494,11 @@ def cmd_click_at(args, session):
               % (hit["xid"], hit["local_x"], hit["local_y"], x, y,
                  button, count))
     else:
-        saved = borrowed_pointer_click(session, x, y, button, count)
-        print("click method=borrowed-pointer root=%d,%d button=%s count=%d "
-              "pointer_restored=%d,%d" % (x, y, button, count, saved[0], saved[1]))
+        saved, restored = borrowed_pointer_click(
+            session, x, y, button, count)
+        print("click method=borrowed-pointer root=%d,%d button=%s count=%d %s"
+              % (x, y, button, count,
+                 pointer_restore_status(saved, restored)))
     if do_shot_after(args):
         if state and state.get("source") == "window" and state.get("xid"):
             post_shot(session, state, "window", int(state["xid"]), pre_active)
@@ -504,11 +526,10 @@ def cmd_scroll_pixel(args, session):
         state.get("source") == "window" and state.get("xid")) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved = borrowed_pointer_scroll(session, sx, sy, dy, dx)
-    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s "
-          "pointer_restored=%d,%d"
+    saved, restored = borrowed_pointer_scroll(session, sx, sy, dy, dx)
+    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s %s"
           % (sx, sy, number_text(dy), number_text(dx),
-             saved[0], saved[1]))
+             pointer_restore_status(saved, restored)))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -523,11 +544,10 @@ def cmd_scroll_at(args, session):
     ) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved = borrowed_pointer_scroll(session, x, y, dy, dx)
-    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s "
-          "pointer_restored=%d,%d"
+    saved, restored = borrowed_pointer_scroll(session, x, y, dy, dx)
+    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s %s"
           % (x, y, number_text(dy), number_text(dx),
-             saved[0], saved[1]))
+             pointer_restore_status(saved, restored)))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -543,10 +563,10 @@ def cmd_drag_pixel(args, session):
         state.get("source") == "window" and state.get("xid")) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved = borrowed_pointer_drag(session, sx, sy, ex, ey, ms)
-    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d "
-          "pointer_restored=%d,%d"
-          % (sx, sy, ex, ey, ms, saved[0], saved[1]))
+    saved, restored = borrowed_pointer_drag(session, sx, sy, ex, ey, ms)
+    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d %s"
+          % (sx, sy, ex, ey, ms,
+             pointer_restore_status(saved, restored)))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -563,10 +583,10 @@ def cmd_drag_at(args, session):
     ) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved = borrowed_pointer_drag(session, x1, y1, x2, y2, ms)
-    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d "
-          "pointer_restored=%d,%d"
-          % (x1, y1, x2, y2, ms, saved[0], saved[1]))
+    saved, restored = borrowed_pointer_drag(session, x1, y1, x2, y2, ms)
+    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d %s"
+          % (x1, y1, x2, y2, ms,
+             pointer_restore_status(saved, restored)))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 

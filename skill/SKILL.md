@@ -65,16 +65,20 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   pointer: save `kwinpointer pos`, hide the overlay, move to the point, send
   `kwinpointer scroll`, restore the saved pointer, re-show the overlay at the
   point and pulse. Default post-shot is the stable-state flow; `--no-shot`
-  skips it. Output prints method, root point, deltas and
-  `pointer_restored=x,y`.
+  skips it. Output prints method, root point, deltas and `pointer_restored=x,y`
+  (the saved position) after a successful restore; if the restore command
+  fails it warns on stderr and prints `pointer_restore=failed target=x,y`
+  instead without claiming restoration.
 - `ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]` and
   `ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]` perform a
   left-button drag between mapped pixels or root coordinates using smooth
-  absolute pointer motion (default 350 ms; `--ms` must be >= 0). They use the
-  same borrowed shared-pointer path, restore the saved pointer even on
-  errors, re-show the overlay at the drag end point and pulse, and run the
-  default stable-state post-shot unless `--no-shot` is passed. Output prints
-  method, start/end points, duration and `pointer_restored=x,y`.
+  absolute pointer motion (default 350 ms; `--ms` must be between 0 and
+  600000 inclusive). They use the same borrowed shared-pointer path, restore
+  the saved pointer even on errors, re-show the overlay at the drag end point
+  and pulse, and run the default stable-state post-shot unless `--no-shot` is
+  passed. Output prints method, start/end points, duration and
+  `pointer_restored=x,y` after a successful restore, or
+  `pointer_restore=failed target=x,y` plus a stderr warning if restore fails.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
 [--shot]` uses AT-SPI through `ax.py click`, so accessible apps need no
   vision. On success it moves the overlay to the returned extents center when
@@ -194,9 +198,9 @@ given.
   10 units is one wheel notch in this KDE Plasma 6.8.4 session (verified with
   Tk XWayland and GTK3 native Wayland scratch views). `drag X1 Y1 X2 Y2 [ms]`
   performs a left-button drag (button 272) with smooth absolute motion
-  (default 350 ms) and releases the button on completion, interruption or
-  error. Use it as the shared-pointer fallback, not as the default visible
-  cursor.
+  (`ms` from 0 to 600000 inclusive, default 350 ms) and releases the button
+  on completion, interruption or error. Use it as the shared-pointer
+  fallback, not as the default visible cursor.
 
 ## Input routes, in order
 
@@ -613,12 +617,15 @@ selection.
   target another session; use `quit` to remove that session's socket and stop
   its daemon. Stale sockets are removed by the daemon on startup.
 - `kwinpointer pos` is the read-only check for the shared system pointer; the
-  overlay cursor does not change those coordinates. `ui.py` borrowed-pointer
-  clicks, scrolls and drags briefly move the shared pointer, restore it in a
-  `finally` cleanup, and re-show the overlay at the action endpoint even when
-  the action or restore errors. Scroll/drag notches map to 10 fake-input axis
-  units per notch on this tested KDE Plasma 6.8.4 session; positive values
-  scroll down/right and negative up/left.
+  overlay cursor does not change those coordinates. `ui.py` clicks use the
+  borrowed shared pointer only when no usable X11 window handles the point;
+  scroll and drag always use it. They briefly move the shared pointer, try
+  to restore it in a `finally` cleanup, and re-show the overlay at the action
+  endpoint even when the action or restore errors. Output prints
+  `pointer_restored=x,y` only after a successful restore; a failed restore
+  prints a stderr warning and `pointer_restore=failed target=x,y`. Scroll/drag
+  notches map to 10 fake-input axis units per notch on this tested KDE Plasma
+  6.8.4 session; positive values scroll down/right and negative up/left.
 - GTK4 X11 apps (for example zenity 4.x with `GDK_BACKEND=x11`) use XI2 and
   ignore core synthetic `XSendEvent` button events from `xwin click`. For such
   apps use AT-SPI (`ui.py find` / `ax.py`) or the borrowed-pointer path; Xaw,
