@@ -48,9 +48,10 @@ mapping=... source=window|desktop xid=...`). By default it captures the
 - Default post-click capture uses `look.py changed` for the window or desktop
   (`--no-shot` disables it). The diff output is verification-only: it prints
   `click-state=unchanged` and does not replace the saved shot state used by
-  `click-pixel`. If the window closed or a new real X11 active window
-  appeared, it captures that new window via `look.py window` and prints
-  `new-window ...`; state is updated to the new context.
+  `click-pixel`. If a new real X11 active window appeared, it captures that
+  window via `look.py window` and prints `new-window ...`; if the captured
+  window closed, it takes a fresh desktop capture instead of following an
+  unrelated active window. State is updated to the new context.
 - `ui.py click-at X Y [same click options]` clicks root coordinates with the
   same X11 hit-test vs borrowed-pointer selection and default post-shot.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]

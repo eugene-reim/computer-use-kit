@@ -270,8 +270,6 @@ def emit_changed_result(session, res_stdout, source, xid, persist=True):
         print(format_meta(st))
         if changed_line:
             print(changed_line)
-        if not persist:
-            print("click-state=unchanged")
         return st, changed_line
     if changed_line:
         print(changed_line)
@@ -292,11 +290,12 @@ def post_shot(session, state, source, xid, pre_active, max_width=None, out=None)
             if changed_line.startswith("changed=no") and post_active and \
                     post_active != pre_active:
                 return capture_new_window(session, post_active, max_width, out)
-            return state if state is not None else st
-        # Window may have closed; try a new active X window, else desktop.
-        post_active = active_xid()
-        if post_active:
-            return capture_new_window(session, post_active, max_width, out)
+            if state is not None:
+                print("click-state=unchanged")
+                return state
+            return st
+        # The captured window closed; replace stale state with a fresh
+        # desktop capture rather than switching to an unrelated window.
         print("window-closed xid=%s" % xid_text(xid))
         return capture_desktop(session, max_width or 1280, out)
     # Desktop source. Diff output is only for verification and must not
@@ -315,6 +314,7 @@ def post_shot(session, state, source, xid, pre_active, max_width=None, out=None)
         return capture_new_window(session, post_active, max_width, out)
     if persist:
         return st
+    print("click-state=unchanged")
     return state
 
 
