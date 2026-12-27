@@ -232,14 +232,38 @@ class UiSharedPointerTests(unittest.TestCase):
             ui.time, "monotonic", side_effect=lambda: self.clock[0])
         self.monotonic_patch.start()
         self.addCleanup(self.monotonic_patch.stop)
-        self.daemon_move_patch = mock.patch.object(
-            ui, "_daemon_move", return_value="ok move")
-        self.daemon_move = self.daemon_move_patch.start()
-        self.addCleanup(self.daemon_move_patch.stop)
+        self.sock = Path("/tmp/opencode/test.sock")
+        self.socket_path_patch = mock.patch.object(
+            ui.cursorctl_lib, "socket_path", return_value=self.sock)
+        self.socket_path = self.socket_path_patch.start()
+        self.addCleanup(self.socket_path_patch.stop)
+        self.daemon_commands = []
+
+        def record_daemon(sock, command, timeout=1.0):
+            self.daemon_commands.append(command)
+            return "ok " + command.split()[0]
+
+        self.send_cmd_patch = mock.patch.object(
+            ui.cursorctl_lib, "send_cmd", side_effect=record_daemon)
+        self.send_cmd = self.send_cmd_patch.start()
+        self.addCleanup(self.send_cmd_patch.stop)
+        self.status_patch = mock.patch.object(
+            ui, "cursorctl", return_value=FakeResult())
+        self.status = self.status_patch.start()
+        self.addCleanup(self.status_patch.stop)
 
     def tearDown(self):
         ui.WORK_DIR = self.old_work_dir
         self.tmp.cleanup()
+
+    def _daemon_error(self, predicate, message):
+        def handler(sock, command, timeout=1.0):
+            self.daemon_commands.append(command)
+            if predicate(command):
+                return "err " + message
+            return "ok " + command.split()[0]
+
+        self.send_cmd.side_effect = handler
 
     def _make_state(self, source="desktop", xid=None, root_x=0, root_y=0,
                     full_w=1920, full_h=1080, crop=(0, 0, 1920, 1080),
@@ -270,8 +294,9 @@ class UiSharedPointerTests(unittest.TestCase):
     def _seq(commands):
         return [(Path(c[0]).name, c[1:]) for c in commands]
 
-    def _cursor(self, *args):
-        return ("cursorctl.py", ["--session", self.session] + list(args))
+    def _assert_no_cursorctl_cli(self, commands):
+        self.assertFalse(any(
+            Path(c[0]).name == "cursorctl.py" for c in commands))
 
     def test_scroll_rejects_zero_deltas(self):
         args = argparse.Namespace(x=100.0, y=200.0, dy=0.0, dx=0.0,
@@ -280,6 +305,7 @@ class UiSharedPointerTests(unittest.TestCase):
             with self.assertRaises(ui.UIError):
                 ui.cmd_scroll_at(args, self.session)
         run_mock.assert_not_called()
+        self.assertEqual(self.daemon_commands, [])
 
     def test_scroll_rejects_zero_pixel_deltas(self):
         self._make_state()
@@ -289,6 +315,7 @@ class UiSharedPointerTests(unittest.TestCase):
             with self.assertRaises(ui.UIError):
                 ui.cmd_scroll_pixel(args, self.session)
         run_mock.assert_not_called()
+        self.assertEqual(self.daemon_commands, [])
 
     def test_scroll_accepts_negative_deltas_and_no_shot(self):
         args = argparse.Namespace(x=100.0, y=200.0, dy=-2.0, dx=-1.0,
@@ -306,8 +333,11 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "100", "200", "0"]),
             ("kwinpointer", ["scroll", "-2", "-1"]),
-            self._cursor("move", "100", "200", "0"),
-            self._cursor("scroll", "-2", "-1"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 200 0",
+            "scroll -2 -1",
         ])
         text = out.getvalue()
         self.assertIn("scroll method=shared-pointer", text)
@@ -326,16 +356,18 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "900", "500", "0"]),
             ("kwinpointer", ["scroll", "3", "-1"]),
-            self._cursor("move", "900", "500", "0"),
-            self._cursor("scroll", "3", "-1"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 900 500 0",
+            "scroll 3 -1",
         ])
 
     def test_shared_pointer_scroll_formats_fractional_deltas(self):
         commands, fake_run = self._fake_run()
         with mock.patch.object(ui, "run", side_effect=fake_run):
             ui.shared_pointer_scroll(self.session, 900, 500, 1.5, -2.25)
-        self.assertIn(self._cursor("scroll", "1.5", "-2.25"),
-                      self._seq(commands))
+        self.assertIn("scroll 1.5 -2.25", self.daemon_commands)
 
     def test_shared_pointer_scroll_failure_skips_overlay(self):
         def handler(cmd_s):
@@ -353,6 +385,7 @@ class UiSharedPointerTests(unittest.TestCase):
             ("kwinpointer", ["move", "900", "500", "0"]),
             ("kwinpointer", ["scroll", "2", "0"]),
         ])
+        self.assertEqual(self.daemon_commands, [])
 
     def test_shared_pointer_drag_order_and_overlay(self):
         events = []
@@ -368,21 +401,18 @@ class UiSharedPointerTests(unittest.TestCase):
             events.append(("run", cmd_s))
             return None
 
-        self.daemon_move.side_effect = (
-            lambda *args, **kwargs: events.append(("daemon_move", args)))
+        def daemon_send(sock, command, timeout=1.0):
+            events.append(("daemon", command))
+            return "ok " + command.split()[0]
+
+        self.send_cmd.side_effect = daemon_send
         commands, fake_run = self._fake_run(handler)
         with mock.patch.object(ui, "run", side_effect=fake_run), \
                 mock.patch.object(ui.subprocess, "Popen",
                                   side_effect=fake_popen):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-end"),
-        ])
-        self.daemon_move.assert_called_once_with(
-            self.session, 400, 420, 350)
+        self.assertEqual(commands, [])
         spawn = [e for e in events if e[0] == "spawn"]
         self.assertEqual(len(spawn), 1)
         self.assertEqual(
@@ -391,7 +421,15 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertTrue(spawn[0][2].get("text"))
         names = [e[0] for e in events]
         self.assertEqual(names, [
-            "run", "run", "spawn", "daemon_move", "wait", "run"])
+            "daemon", "daemon", "spawn", "daemon", "wait", "daemon"])
+        self.assertEqual(
+            [e[1] for e in events if e[0] == "daemon"],
+            [
+                "move 100 120 0",
+                "drag-start",
+                "move 400 420 350",
+                "drag-end",
+            ])
         self.assertTrue(proc.communicate_calls)
         self.assertIsNotNone(proc.communicate_calls[0])
         self.assertGreater(proc.communicate_calls[0], 10)
@@ -406,12 +444,15 @@ class UiSharedPointerTests(unittest.TestCase):
                 ui.shared_pointer_drag(
                     self.session, 100, 120, 400, 420, 350)
         self.assertIn("cannot run kwinpointer", str(cm.exception))
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-cancel"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "drag-cancel",
         ])
-        self.daemon_move.assert_not_called()
+        self.assertFalse(any(
+            command.startswith("move 400 420")
+            for command in self.daemon_commands))
 
     def test_shared_pointer_drag_process_failure_cancels_drag(self):
         proc = FakeProcess(returncode=2, stderr="drag failed")
@@ -423,14 +464,14 @@ class UiSharedPointerTests(unittest.TestCase):
                 ui.shared_pointer_drag(
                     self.session, 100, 120, 400, 420, 350)
         self.assertIn("kwinpointer failed: drag failed", str(cm.exception))
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-cancel"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 350",
+            "drag-cancel",
         ])
-        self.daemon_move.assert_called_once_with(
-            self.session, 400, 420, 350)
-        self.assertNotIn(self._cursor("drag-end"), self._seq(commands))
+        self.assertNotIn("drag-end", self.daemon_commands)
 
     def test_shared_pointer_drag_timeout_cleans_up(self):
         proc = FakeProcess(timeout_once=True)
@@ -444,12 +485,14 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertIn("timeout after", str(cm.exception))
         self.assertTrue(proc.killed)
         self.assertEqual(len(proc.communicate_calls), 2)
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-cancel"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 350",
+            "drag-cancel",
         ])
-        self.assertNotIn(self._cursor("drag-end"), self._seq(commands))
+        self.assertNotIn("drag-end", self.daemon_commands)
 
     def test_shared_pointer_drag_early_process_failure_cancels_overlay(self):
         proc = FakeProcess(returncode=2, stderr="drag failed",
@@ -462,21 +505,20 @@ class UiSharedPointerTests(unittest.TestCase):
                 ui.shared_pointer_drag(
                     self.session, 100, 120, 400, 420, 350)
         self.assertIn("kwinpointer failed: drag failed", str(cm.exception))
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-cancel"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "drag-cancel",
         ])
-        self.daemon_move.assert_not_called()
+        self.assertFalse(any(
+            command.startswith("move 400 420")
+            for command in self.daemon_commands))
 
     def test_shared_pointer_drag_start_failure_cancels_overlay(self):
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "cursorctl.py" and \
-                    cmd_s[3] == "drag-start":
-                raise ui.UIError("drag-start failed")
-            return None
-
-        commands, fake_run = self._fake_run(handler)
+        self._daemon_error(
+            lambda command: command == "drag-start", "drag-start failed")
+        commands, fake_run = self._fake_run()
         proc = FakeProcess(returncode=0)
         err = io.StringIO()
         with mock.patch.object(ui, "run", side_effect=fake_run), \
@@ -486,15 +528,20 @@ class UiSharedPointerTests(unittest.TestCase):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
         self.assertIn("drag-start failed", err.getvalue())
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-cancel"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "drag-cancel",
         ])
-        self.daemon_move.assert_not_called()
+        self.assertFalse(any(
+            command.startswith("move 400 420")
+            for command in self.daemon_commands))
 
     def test_shared_pointer_drag_endpoint_move_failure_warns_and_ends(self):
-        self.daemon_move.side_effect = ui.UIError("endpoint move failed")
+        self._daemon_error(
+            lambda command: command.startswith("move 400 420"),
+            "endpoint move failed")
         commands, fake_run = self._fake_run()
         proc = FakeProcess(returncode=0)
         err = io.StringIO()
@@ -505,15 +552,24 @@ class UiSharedPointerTests(unittest.TestCase):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
         self.assertIn("endpoint move failed", err.getvalue())
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-end"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 350",
+            "drag-end",
         ])
 
     def test_shared_pointer_drag_interrupt_kills_and_cancels(self):
         proc = FakeProcess(returncode=0)
-        self.daemon_move.side_effect = KeyboardInterrupt
+
+        def daemon_send(sock, command, timeout=1.0):
+            self.daemon_commands.append(command)
+            if command.startswith("move 400 420"):
+                raise KeyboardInterrupt
+            return "ok " + command.split()[0]
+
+        self.send_cmd.side_effect = daemon_send
         commands, fake_run = self._fake_run()
         with mock.patch.object(ui, "run", side_effect=fake_run), \
                 mock.patch.object(ui.subprocess, "Popen",
@@ -522,10 +578,12 @@ class UiSharedPointerTests(unittest.TestCase):
                 ui.shared_pointer_drag(
                     self.session, 100, 120, 400, 420, 350)
         self.assertTrue(proc.killed)
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-cancel"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 350",
+            "drag-cancel",
         ])
 
     def test_shared_pointer_drag_long_timeout_sized_to_ms(self):
@@ -537,37 +595,40 @@ class UiSharedPointerTests(unittest.TestCase):
                                   return_value=proc):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, ms)
-        self.daemon_move.assert_called_once_with(
-            self.session, 400, 420, ms)
+        self.assertIn("move 400 420 20000", self.daemon_commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 20000",
+            "drag-end",
+        ])
         self.sleep_mock.assert_called_once_with(0.03)
         self.assertTrue(proc.communicate_calls)
         self.assertGreaterEqual(proc.communicate_calls[0], 29.5)
         self.assertLess(proc.communicate_calls[0], 31.0)
 
     def test_shared_pointer_drag_overlay_startup_not_counted(self):
-        commands = []
-
-        def fake_run(cmd, timeout=30, check=True):
-            cmd_s = [str(c) for c in cmd]
-            commands.append(cmd_s)
-            if Path(cmd_s[0]).name == "cursorctl.py" and \
-                    cmd_s[3] == "drag-start":
+        def daemon_send(sock, command, timeout=1.0):
+            self.daemon_commands.append(command)
+            if command == "drag-start":
                 self.clock[0] += 0.1
-            return FakeResult()
+            return "ok " + command.split()[0]
 
+        self.send_cmd.side_effect = daemon_send
+        commands, fake_run = self._fake_run()
         proc = FakeProcess(returncode=0)
         with mock.patch.object(ui, "run", side_effect=fake_run), \
                 mock.patch.object(ui.subprocess, "Popen",
                                   return_value=proc):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-end"),
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 350",
+            "drag-end",
         ])
-        self.daemon_move.assert_called_once_with(
-            self.session, 400, 420, 350)
         self.sleep_mock.assert_called_once_with(0.03)
 
     def test_shared_pointer_drag_accounts_press_delay(self):
@@ -583,8 +644,12 @@ class UiSharedPointerTests(unittest.TestCase):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
         self.sleep_mock.assert_called_once_with(0.03)
-        self.daemon_move.assert_called_once_with(
-            self.session, 400, 420, 350)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 350",
+            "drag-end",
+        ])
 
     def test_shared_pointer_drag_shortens_duration_for_extra_elapsed(self):
         def slow_sleep(duration):
@@ -598,8 +663,12 @@ class UiSharedPointerTests(unittest.TestCase):
                                   return_value=proc):
             ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
-        self.daemon_move.assert_called_once_with(
-            self.session, 400, 420, 330)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "drag-start",
+            "move 400 420 330",
+            "drag-end",
+        ])
 
     def test_shared_pointer_click_order_and_overlay(self):
         commands, fake_run = self._fake_run()
@@ -608,8 +677,11 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "300", "200", "0"]),
             ("kwinpointer", ["click", "272"]),
-            self._cursor("move", "300", "200", "0"),
-            self._cursor("click", "left"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 300 200 0",
+            "click left",
         ])
 
     def test_shared_pointer_click_middle_kind(self):
@@ -619,8 +691,10 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "305", "205", "0"]),
             ("kwinpointer", ["click", "274"]),
-            self._cursor("move", "305", "205", "0"),
-            self._cursor("click", "middle"),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "move 305 205 0",
+            "click middle",
         ])
 
     def test_shared_pointer_double_right_click_sequence(self):
@@ -631,8 +705,10 @@ class UiSharedPointerTests(unittest.TestCase):
             ("kwinpointer", ["move", "310", "210", "0"]),
             ("kwinpointer", ["click", "273"]),
             ("kwinpointer", ["click", "273"]),
-            self._cursor("move", "310", "210", "0"),
-            self._cursor("click", "right"),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "move 310 210 0",
+            "click right",
         ])
 
     def test_shared_pointer_click_failure_skips_overlay(self):
@@ -651,20 +727,17 @@ class UiSharedPointerTests(unittest.TestCase):
             ("kwinpointer", ["move", "300", "200", "0"]),
             ("kwinpointer", ["click", "272"]),
         ])
+        self.assertEqual(self.daemon_commands, [])
 
     def test_click_overlay_failure_keeps_result_and_post_shot(self):
         state = self._make_state()
         args = argparse.Namespace(
             x=300.0, y=200.0, button="left", double=False,
             no_shot=False, shot=False, x11_silent=False)
-
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "cursorctl.py" and \
-                    cmd_s[3] == "click":
-                raise ui.UIError("overlay click failed")
-            return None
-
-        commands, fake_run = self._fake_run(handler)
+        self._daemon_error(
+            lambda command: command.startswith("click"),
+            "overlay click failed")
+        commands, fake_run = self._fake_run()
         post = mock.Mock(return_value=state)
         out = io.StringIO()
         err = io.StringIO()
@@ -683,27 +756,25 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertIn("overlay click failed", err.getvalue())
         post.assert_called_once_with(
             self.session, state, "desktop", None, None)
-        self.assertIn(("kwinpointer", ["move", "300", "200", "0"]),
-                      self._seq(commands))
-        self.assertIn(("kwinpointer", ["click", "272"]),
-                      self._seq(commands))
-        self.assertIn(self._cursor("move", "300", "200", "0"),
-                      self._seq(commands))
-        self.assertIn(self._cursor("click", "left"), self._seq(commands))
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "300", "200", "0"]),
+            ("kwinpointer", ["click", "272"]),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 300 200 0",
+            "click left",
+        ])
 
     def test_scroll_overlay_failure_keeps_result_and_post_shot(self):
         state = self._make_state()
         args = argparse.Namespace(
             x=300.0, y=200.0, dy=3.0, dx=0.0,
             no_shot=False, shot=False)
-
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "cursorctl.py" and \
-                    cmd_s[3] == "move":
-                raise ui.UIError("overlay move failed")
-            return None
-
-        commands, fake_run = self._fake_run(handler)
+        self._daemon_error(
+            lambda command: command.startswith("move"),
+            "overlay move failed")
+        commands, fake_run = self._fake_run()
         post = mock.Mock(return_value=state)
         out = io.StringIO()
         err = io.StringIO()
@@ -722,29 +793,25 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertIn("overlay move failed", err.getvalue())
         post.assert_called_once_with(
             self.session, state, "desktop", None, None)
-        self.assertIn(("kwinpointer", ["move", "300", "200", "0"]),
-                      self._seq(commands))
-        self.assertIn(("kwinpointer", ["scroll", "3", "0"]),
-                      self._seq(commands))
-        self.assertIn(self._cursor("move", "300", "200", "0"),
-                      self._seq(commands))
-        self.assertNotIn(self._cursor("click"), self._seq(commands))
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "300", "200", "0"]),
+            ("kwinpointer", ["scroll", "3", "0"]),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, ["move 300 200 0"])
         self.assertFalse(any(
-            s[0] == "cursorctl.py" and s[1][3] == "scroll"
-            for s in self._seq(commands)))
+            command.startswith(("scroll", "click"))
+            for command in self.daemon_commands))
 
     def test_drag_overlay_failure_keeps_result_and_post_shot(self):
         state = self._make_state()
         args = argparse.Namespace(
             x1=10.0, y1=20.0, x2=30.0, y2=40.0, ms=300,
             no_shot=False, shot=False)
-
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "cursorctl.py":
-                raise ui.UIError("overlay unavailable")
-            return None
-
-        commands, fake_run = self._fake_run(handler)
+        self._daemon_error(
+            lambda command: command.startswith("move"),
+            "overlay unavailable")
+        commands, fake_run = self._fake_run()
         proc = FakeProcess(returncode=0)
         popen_calls = []
 
@@ -775,24 +842,19 @@ class UiSharedPointerTests(unittest.TestCase):
             self.session, state, "desktop", None, None)
         self.assertEqual(popen_calls, [[
             str(ui.KWINPOINTER), "drag", "10", "20", "30", "40", "300"]])
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "10", "20", "0"),
-        ])
-        self.daemon_move.assert_not_called()
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, ["move 10 20 0"])
+        self.assertNotIn("drag-start", self.daemon_commands)
+        self.assertNotIn("move 30 40 300", self.daemon_commands)
 
     def test_drag_end_overlay_failure_warns_but_keeps_result(self):
         state = self._make_state()
         args = argparse.Namespace(
             x1=10.0, y1=20.0, x2=30.0, y2=40.0, ms=300,
             no_shot=True, shot=False)
-
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "cursorctl.py" and \
-                    cmd_s[3] == "drag-end":
-                raise ui.UIError("drag-end failed")
-            return None
-
-        commands, fake_run = self._fake_run(handler)
+        self._daemon_error(
+            lambda command: command == "drag-end", "drag-end failed")
+        commands, fake_run = self._fake_run()
         proc = FakeProcess(returncode=0)
         out = io.StringIO()
         err = io.StringIO()
@@ -805,13 +867,14 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("overlay update failed", err.getvalue())
         self.assertIn("drag-end failed", err.getvalue())
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "10", "20", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-end"),
+        self.assertEqual(commands, [])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 10 20 0",
+            "drag-start",
+            "move 30 40 300",
+            "drag-end",
         ])
-        self.daemon_move.assert_called_once_with(
-            self.session, 30, 40, 300)
 
     def test_scroll_pixel_maps_through_state(self):
         self._make_state(root_x=100, root_y=200, full_w=1000, full_h=800,
@@ -828,8 +891,11 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "130", "260", "0"]),
             ("kwinpointer", ["scroll", "2", "0"]),
-            self._cursor("move", "130", "260", "0"),
-            self._cursor("scroll", "2", "0"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 130 260 0",
+            "scroll 2 0",
         ])
         text = out.getvalue()
         self.assertIn("scroll method=shared-pointer", text)
@@ -860,13 +926,14 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(popen_calls, [[
             str(ui.KWINPOINTER), "drag", "130", "260", "210", "380", "420"]])
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "130", "260", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-end"),
+        self.assertEqual(commands, [])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 130 260 0",
+            "drag-start",
+            "move 210 380 420",
+            "drag-end",
         ])
-        self.daemon_move.assert_called_once_with(
-            self.session, 210, 380, 420)
         self.assertFalse(any("changed" in c for c in commands))
         text = out.getvalue()
         self.assertIn("drag method=shared-pointer", text)
@@ -893,8 +960,11 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "100", "120", "0"]),
             ("kwinpointer", ["click", "272"]),
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("click", "left"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "click left",
         ])
         text = out.getvalue()
         self.assertIn("click method=shared-pointer", text)
@@ -919,8 +989,11 @@ class UiSharedPointerTests(unittest.TestCase):
             ("kwinpointer", ["move", "900", "500", "0"]),
             ("kwinpointer", ["click", "273"]),
             ("kwinpointer", ["click", "273"]),
-            self._cursor("move", "900", "500", "0"),
-            self._cursor("click", "right"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 900 500 0",
+            "click right",
         ])
         text = out.getvalue()
         self.assertIn("click method=shared-pointer", text)
@@ -969,8 +1042,11 @@ class UiSharedPointerTests(unittest.TestCase):
             ("xwin", ["hittest", "100", "200"]),
             ("xwin", ["click", "48234508", "10", "20",
                       "button=1", "count=1"]),
-            self._cursor("move", "100", "200", "0"),
-            self._cursor("click", "left"),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 200 0",
+            "click left",
         ])
         text = out.getvalue()
         self.assertIn("click method=x11", text)
@@ -988,10 +1064,10 @@ class UiSharedPointerTests(unittest.TestCase):
         def handler(cmd_s):
             if Path(cmd_s[0]).name == "xwin" and cmd_s[1] == "hittest":
                 return FakeResult(hit_line)
-            if Path(cmd_s[0]).name == "cursorctl.py":
-                raise ui.UIError("overlay down")
             return None
 
+        self._daemon_error(
+            lambda command: command.startswith("move"), "overlay down")
         args = argparse.Namespace(
             x=100.0, y=200.0, button="left", double=False,
             no_shot=True, shot=False, x11_silent=True)
@@ -1010,8 +1086,8 @@ class UiSharedPointerTests(unittest.TestCase):
             ("xwin", ["hittest", "100", "200"]),
             ("xwin", ["click", "48234508", "10", "20",
                       "button=1", "count=1"]),
-            self._cursor("move", "100", "200", "0"),
         ])
+        self.assertEqual(self.daemon_commands, ["move 100 200 0"])
         self.assertIn("click method=x11", out.getvalue())
 
     def test_click_at_x11_silent_click_failure_skips_overlay(self):
@@ -1041,6 +1117,7 @@ class UiSharedPointerTests(unittest.TestCase):
             ("xwin", ["click", "48234508", "10", "20",
                       "button=1", "count=1"]),
         ])
+        self.assertEqual(self.daemon_commands, [])
 
     def test_click_at_x11_silent_falls_back_without_hit(self):
         def handler(cmd_s):
@@ -1062,8 +1139,10 @@ class UiSharedPointerTests(unittest.TestCase):
             ("xwin", ["hittest", "900", "500"]),
             ("kwinpointer", ["move", "900", "500", "0"]),
             ("kwinpointer", ["click", "272"]),
-            self._cursor("move", "900", "500", "0"),
-            self._cursor("click", "left"),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "move 900 500 0",
+            "click left",
         ])
         text = out.getvalue()
         self.assertIn("click method=shared-pointer", text)
@@ -1086,8 +1165,10 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self._seq(commands), [
             ("xwin", ["click", "291", "100", "120",
                       "button=1", "count=1"]),
-            self._cursor("move", "100", "120", "0"),
-            self._cursor("click", "left"),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "move 100 120 0",
+            "click left",
         ])
         text = out.getvalue()
         self.assertIn("click method=x11", text)
@@ -1119,6 +1200,7 @@ class UiSharedPointerTests(unittest.TestCase):
             ("xwin", ["click", "291", "100", "120",
                       "button=1", "count=1"]),
         ])
+        self.assertEqual(self.daemon_commands, [])
 
     def test_find_overlay_failure_keeps_ax_click_result(self):
         def handler(cmd_s):
@@ -1126,10 +1208,10 @@ class UiSharedPointerTests(unittest.TestCase):
                 return FakeResult(
                     "clicked app=Test role=button name=OK "
                     "extents=100,200,80,30\n")
-            if Path(cmd_s[0]).name == "cursorctl.py":
-                raise ui.UIError("overlay down")
             return None
 
+        self._daemon_error(
+            lambda command: command.startswith("move"), "overlay down")
         args = argparse.Namespace(text="OK", app=None, role=None,
                                   index=None, contains=False, shot=False)
         commands, fake_run = self._fake_run(handler)
@@ -1147,8 +1229,8 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertIn("overlay down", err.getvalue())
         self.assertEqual(self._seq(commands), [
             ("ax.py", ["click", "OK"]),
-            self._cursor("move", "140", "215", "0"),
         ])
+        self.assertEqual(self.daemon_commands, ["move 140 215 0"])
 
     def test_scroll_at_default_post_shot_unchanged(self):
         state = self._make_state()
@@ -1171,6 +1253,11 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertTrue(any(
             Path(c[0]).name == "look.py" and "changed" in c
             for c in commands))
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 100 200 0",
+            "scroll 2 0",
+        ])
         text = out.getvalue()
         self.assertIn("scroll method=shared-pointer", text)
         self.assertIn("click-state=unchanged", text)
@@ -1199,13 +1286,14 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(popen_calls, [[
             str(ui.KWINPOINTER), "drag", "10", "20", "30", "40", "300"]])
-        self.assertEqual(self._seq(commands), [
-            self._cursor("move", "10", "20", "0"),
-            self._cursor("drag-start"),
-            self._cursor("drag-end"),
+        self.assertEqual(commands, [])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "move 10 20 0",
+            "drag-start",
+            "move 30 40 300",
+            "drag-end",
         ])
-        self.daemon_move.assert_called_once_with(
-            self.session, 30, 40, 300)
         post.assert_called_once_with(
             self.session, state, "window", 0x123, 0x123)
 
@@ -1313,37 +1401,106 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertTrue(captured["click-at"].x11_silent)
 
 
-class UiDaemonMoveTests(unittest.TestCase):
+class UiDaemonCommandTests(unittest.TestCase):
+    sock = Path("/tmp/opencode/test.sock")
+
     def test_daemon_move_sends_direct_move_command(self):
-        sock = Path("/tmp/opencode/test.sock")
         with mock.patch.object(ui.cursorctl_lib, "socket_path",
-                               return_value=sock) as socket_path, \
+                               return_value=self.sock) as socket_path, \
                 mock.patch.object(ui.cursorctl_lib, "send_cmd",
-                                  return_value="ok move") as send_cmd:
+                                  return_value="ok move") as send_cmd, \
+                mock.patch.object(ui, "cursorctl") as cursorctl:
             resp = ui._daemon_move("test-session", 400.4, 420.6, 350)
         socket_path.assert_called_once_with("test-session")
         send_cmd.assert_called_once_with(
-            sock, "move 400 420 350", timeout=1.0)
+            self.sock, "move 400 420 350", timeout=1.0)
+        cursorctl.assert_not_called()
         self.assertEqual(resp, "ok move")
+
+    def test_daemon_command_auto_starts_daemon_via_status(self):
+        with mock.patch.object(ui.cursorctl_lib, "socket_path",
+                               return_value=self.sock), \
+                mock.patch.object(
+                    ui.cursorctl_lib, "send_cmd",
+                    side_effect=[ui.cursorctl_lib.CursorError(
+                        "cannot talk to daemon"), "ok move"]) as send_cmd, \
+                mock.patch.object(ui, "cursorctl") as cursorctl:
+            resp = ui._daemon_move("test-session", 10, 20, 30)
+        cursorctl.assert_called_once_with("test-session", "status")
+        self.assertEqual(send_cmd.call_args_list, [
+            mock.call(self.sock, "move 10 20 30", timeout=1.0),
+            mock.call(self.sock, "move 10 20 30", timeout=1.0),
+        ])
+        self.assertEqual(resp, "ok move")
+
+    def test_daemon_command_status_failure_propagates_warning_error(self):
+        with mock.patch.object(ui.cursorctl_lib, "socket_path",
+                               return_value=self.sock), \
+                mock.patch.object(
+                    ui.cursorctl_lib, "send_cmd",
+                    side_effect=ui.cursorctl_lib.CursorError("missing")), \
+                mock.patch.object(ui, "cursorctl",
+                                  side_effect=ui.UIError("no wayland")):
+            with self.assertRaises(ui.UIError) as cm:
+                ui._daemon_move("test-session", 10, 20, 30)
+        self.assertIn("no wayland", str(cm.exception))
 
     def test_daemon_move_wraps_socket_error(self):
         with mock.patch.object(ui.cursorctl_lib, "socket_path",
-                               return_value=Path("/tmp/opencode/x.sock")), \
-                mock.patch.object(ui.cursorctl_lib, "send_cmd",
-                                  side_effect=ui.cursorctl_lib.CursorError(
-                                      "cannot talk to daemon")):
+                               return_value=self.sock), \
+                mock.patch.object(
+                    ui.cursorctl_lib, "send_cmd",
+                    side_effect=ui.cursorctl_lib.CursorError(
+                        "cannot talk to daemon")) as send_cmd, \
+                mock.patch.object(ui, "cursorctl") as cursorctl:
             with self.assertRaises(ui.UIError) as cm:
                 ui._daemon_move("test-session", 10, 20, 30)
         self.assertIn("cannot talk to daemon", str(cm.exception))
+        cursorctl.assert_called_once_with("test-session", "status")
+        self.assertEqual(send_cmd.call_count, 2)
 
     def test_daemon_move_rejects_error_reply(self):
         with mock.patch.object(ui.cursorctl_lib, "socket_path",
-                               return_value=Path("/tmp/opencode/x.sock")), \
+                               return_value=self.sock), \
                 mock.patch.object(ui.cursorctl_lib, "send_cmd",
-                                  return_value="err usage: move"):
+                                  return_value="err usage: move") as send_cmd,\
+                mock.patch.object(ui, "cursorctl") as cursorctl:
             with self.assertRaises(ui.UIError) as cm:
                 ui._daemon_move("test-session", 10, 20, 30)
         self.assertIn("daemon error", str(cm.exception))
+        send_cmd.assert_called_once_with(
+            self.sock, "move 10 20 30", timeout=1.0)
+        cursorctl.assert_not_called()
+
+    def test_daemon_click_and_scroll_direct_commands(self):
+        responses = ["ok click", "ok click", "ok scroll"]
+        with mock.patch.object(ui.cursorctl_lib, "socket_path",
+                               return_value=self.sock), \
+                mock.patch.object(ui.cursorctl_lib, "send_cmd",
+                                  side_effect=responses) as send_cmd:
+            ui._daemon_click("test-session", None)
+            ui._daemon_click("test-session", "middle")
+            ui._daemon_scroll("test-session", -1.5, 2.25)
+        self.assertEqual(send_cmd.call_args_list, [
+            mock.call(self.sock, "click", timeout=1.0),
+            mock.call(self.sock, "click middle", timeout=1.0),
+            mock.call(self.sock, "scroll -1.5 2.25", timeout=1.0),
+        ])
+
+    def test_overlay_move_pulse_uses_direct_socket_only(self):
+        with mock.patch.object(ui.cursorctl_lib, "socket_path",
+                               return_value=self.sock), \
+                mock.patch.object(ui.cursorctl_lib, "send_cmd",
+                                  return_value="ok") as send_cmd, \
+                mock.patch.object(ui, "run") as run_mock, \
+                mock.patch.object(ui, "cursorctl") as cursorctl:
+            ui.overlay_move_pulse("test-session", 140, 215)
+        run_mock.assert_not_called()
+        cursorctl.assert_not_called()
+        self.assertEqual(send_cmd.call_args_list, [
+            mock.call(self.sock, "move 140 215 0", timeout=1.0),
+            mock.call(self.sock, "click", timeout=1.0),
+        ])
 
 
 if __name__ == "__main__":

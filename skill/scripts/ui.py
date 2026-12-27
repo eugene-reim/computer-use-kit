@@ -17,10 +17,12 @@ Commands:
   ui.py active
 All commands accept --session ID before or after the command.
 
-Overlay indicator effects are user-facing feedback only: clicks play
+Overlay indicator effects are user-facing feedback only and are sent directly
+to the session daemon Unix socket by real pointer actions: clicks play
 button-specific pulses, scrolls play directional chevrons, drags animate the
 dashed drag state alongside the background kwinpointer process, and moving
-leaves a fading trail. Screenshots exclude the overlay by default.
+leaves a fading trail. Screenshots exclude the overlay by default. There is no
+public manual indicator movement or click command.
 """
 import argparse
 import hashlib
@@ -226,11 +228,15 @@ def _overlay_best_effort(fn):
 
 
 def _daemon_cmd(session, command, timeout=1.0):
+    sock = cursorctl_lib.socket_path(session)
     try:
-        sock = cursorctl_lib.socket_path(session)
         resp = cursorctl_lib.send_cmd(sock, command, timeout=timeout)
-    except cursorctl_lib.CursorError as e:
-        raise UIError(str(e))
+    except cursorctl_lib.CursorError:
+        cursorctl(session, "status")
+        try:
+            resp = cursorctl_lib.send_cmd(sock, command, timeout=timeout)
+        except cursorctl_lib.CursorError as e:
+            raise UIError(str(e))
     if not resp.startswith("ok"):
         raise UIError("daemon error: %s" % (resp or "no response"))
     return resp
@@ -242,17 +248,24 @@ def _daemon_move(session, x, y, ms, timeout=1.0):
         timeout=timeout)
 
 
+def _daemon_click(session, kind=None):
+    command = "click" if kind is None else "click %s" % kind
+    return _daemon_cmd(session, command)
+
+
+def _daemon_scroll(session, dy, dx):
+    return _daemon_cmd(
+        session, "scroll %s %s" % (number_text(dy), number_text(dx)))
+
+
 def overlay_move_pulse(session, x, y, kind=None):
-    cursorctl(session, "move", str(int(x)), str(int(y)), "0")
-    if kind is None:
-        cursorctl(session, "click")
-    else:
-        cursorctl(session, "click", kind)
+    _daemon_move(session, x, y, 0)
+    _daemon_click(session, kind)
 
 
 def overlay_scroll(session, x, y, dy, dx):
-    cursorctl(session, "move", str(int(x)), str(int(y)), "0")
-    cursorctl(session, "scroll", number_text(dy), number_text(dx))
+    _daemon_move(session, x, y, 0)
+    _daemon_scroll(session, dy, dx)
 
 
 def _shared_pointer_action(session, endpoint_x, endpoint_y, action,
@@ -355,15 +368,15 @@ def shared_pointer_drag(session, x1, y1, x2, y2, ms):
     overlay_dirty = False
     try:
         try:
-            cursorctl(session, "move", str(int(x1)), str(int(y1)), "0")
+            _daemon_move(session, x1, y1, 0)
             overlay_dirty = True
-            cursorctl(session, "drag-start")
+            _daemon_cmd(session, "drag-start")
             overlay_started = True
         except UIError as overlay_error:
             _warn_overlay(overlay_error)
             if overlay_dirty and not overlay_started:
                 _overlay_best_effort(
-                    lambda: cursorctl(session, "drag-cancel"))
+                    lambda: _daemon_cmd(session, "drag-cancel"))
                 overlay_dirty = False
         try:
             proc = subprocess.Popen(
@@ -406,11 +419,11 @@ def shared_pointer_drag(session, x1, y1, x2, y2, ms):
                 pass
         if overlay_dirty or overlay_started:
             _overlay_best_effort(
-                lambda: cursorctl(session, "drag-cancel"))
+                lambda: _daemon_cmd(session, "drag-cancel"))
         raise
     if overlay_started:
         try:
-            cursorctl(session, "drag-end")
+            _daemon_cmd(session, "drag-end")
         except UIError as overlay_error:
             _warn_overlay(overlay_error)
 
