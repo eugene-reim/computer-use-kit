@@ -152,8 +152,9 @@ def ocr_elements(data, state):
 # --- Pillow-only CV candidate pass -----------------------------------------
 # Constants tuned so that a uniform image yields no candidates, a single
 # speckle pixel is ignored, and drawn shapes produce conservative boxes.
-CV_DOWNSCALE = 2          # grayscale downscale factor before edge detection;
-# sharp resampling preserves narrow gaps between adjacent controls
+CV_DOWNSCALE = 1          # grayscale downscale factor before edge detection;
+# 1 keeps narrow gaps between adjacent controls and avoids resampling halos
+# (LANCZOS ringing) that bridge gaps or add inner edge rings
 CV_EDGE_THRESHOLD = 32    # minimum edge magnitude kept in the binary mask
 CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
 # two boxes that are already valid standalone candidates are never merged so
@@ -161,6 +162,9 @@ CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
 CV_MIN_SIDE = 14          # drop candidates narrower or shorter than this
 CV_MAX_AREA_RATIO = 0.15  # drop candidates covering more of the image area
 CV_MAX_SPAN_RATIO = 0.60  # drop candidates wider/taller than this ratio
+CV_DEDUPE_OVERLAP = 0.80  # drop duplicate candidates covering this much of
+# the smaller box when the two boxes are comparable in size
+CV_DEDUPE_AREA_RATIO = 0.25  # minimum smaller/larger area ratio for duplicates
 
 
 def _edge_components(mask, sw, sh):
@@ -278,6 +282,33 @@ def _keep_box(box, width, height):
     return not _too_large(box, width, height)
 
 
+def _dedupe_boxes(boxes):
+    """Drop concentric/overlapping duplicate candidates, keeping tighter ones.
+
+    Boxes are visited tightest-first so an outer ring or halo box is dropped
+    in favor of the tighter box around the same control. Boxes that differ
+    greatly in area (a container and a small child) are both kept.
+    """
+    ordered = sorted(
+        boxes, key=lambda b: (b["w"] * b["h"], -b["edges"], b["y"], b["x"]))
+    kept = []
+    for cand in ordered:
+        area = cand["w"] * cand["h"]
+        duplicate = False
+        for other in kept:
+            other_area = other["w"] * other["h"]
+            smaller = min(area, other_area)
+            larger = max(area, other_area)
+            if larger <= 0 or smaller < larger * CV_DEDUPE_AREA_RATIO:
+                continue
+            if _overlap_ratio(cand, other) >= CV_DEDUPE_OVERLAP:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(cand)
+    return kept
+
+
 def cv_candidates(image):
     """Return edge-box candidates in image pixels as {"x", "y", "w", "h"}."""
     width, height = image.size
@@ -285,7 +316,9 @@ def cv_candidates(image):
         return []
     sw = max(1, width // CV_DOWNSCALE)
     sh = max(1, height // CV_DOWNSCALE)
-    gray = image.convert("L").resize((sw, sh), Image.LANCZOS)
+    gray = image.convert("L")
+    if CV_DOWNSCALE != 1:
+        gray = gray.resize((sw, sh), Image.BOX)
     edges = gray.filter(ImageFilter.FIND_EDGES)
     table = [255 if v >= CV_EDGE_THRESHOLD else 0 for v in range(256)]
     mask = edges.point(table).tobytes()
@@ -310,6 +343,7 @@ def cv_candidates(image):
             break
         boxes = merged
     boxes = [b for b in boxes if _keep_box(b, width, height)]
+    boxes = _dedupe_boxes(boxes)
     boxes.sort(key=lambda b: (-b["edges"], -(b["w"] * b["h"]),
                               b["y"], b["x"]))
     return [{"x": b["x"], "y": b["y"], "w": b["w"], "h": b["h"]}
