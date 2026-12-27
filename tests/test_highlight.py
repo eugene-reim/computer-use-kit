@@ -52,12 +52,43 @@ class HighlightLogicTests(unittest.TestCase):
     def test_box_validation(self):
         self.assertEqual(ui.check_highlight_box(10.4, 20.6, 30, 40),
                          (10, 21, 30, 40))
+        self.assertEqual(
+            ui.check_highlight_box(ui.MAX_HIGHLIGHT_COORD,
+                                   ui.MAX_HIGHLIGHT_COORD, 10, 10),
+            (ui.MAX_HIGHLIGHT_COORD, ui.MAX_HIGHLIGHT_COORD, 10, 10))
         for args in ((10, 20, 0, 5), (10, 20, 5, -1),
                      (float("nan"), 0, 5, 5),
                      (0, float("inf"), 5, 5),
+                     (ui.MAX_HIGHLIGHT_COORD + 1, 0, 5, 5),
+                     (0, ui.MAX_HIGHLIGHT_COORD + 1, 5, 5),
                      (0, 0, ui.MAX_HIGHLIGHT_DIM + 1, 5)):
             with self.subTest(args=args), self.assertRaises(ui.UIError):
                 ui.check_highlight_box(*args)
+
+    def test_padded_box_dimension_limit(self):
+        with self.assertRaises(ui.UIError):
+            ui.pad_highlight_box(0, 0, ui.MAX_HIGHLIGHT_DIM, 10, 0)
+        with self.assertRaises(ui.UIError):
+            ui.pad_highlight_box(0, 0, 10, ui.MAX_HIGHLIGHT_DIM, 0)
+        with self.assertRaises(ui.UIError):
+            ui.pad_highlight_box(ui.MAX_HIGHLIGHT_COORD + 1, 0, 10, 10, 6)
+
+    def test_compute_pixel_rejects_zero_scale(self):
+        state = ui.parse_look_meta(meta_line("/tmp/full.jpg", scale=1.0))
+        state["scale"] = 0.0
+        with self.assertRaises(ui.UIError):
+            ui.compute_pixel(state, 10, 10)
+        with self.assertRaises(ui.UIError):
+            ui.compute_pixel_box(state, 10, 10, 5, 5)
+
+    def test_compute_pixel_missing_scale_defaults_to_one(self):
+        state = ui.parse_look_meta(meta_line(
+            "/tmp/full.jpg", root_x=10, root_y=20,
+            crop=(0, 0, 100, 100), view=(100, 100), scale=1.0))
+        state["scale"] = None
+        self.assertEqual(ui.compute_pixel(state, 5, 7), (5, 7, 15, 27))
+        self.assertEqual(ui.compute_pixel_box(state, 5, 7, 10, 8),
+                         (15, 27, 10, 8))
 
     def test_option_validation(self):
         self.assertEqual(
@@ -196,9 +227,14 @@ class HighlightCommandTests(unittest.TestCase):
             out.getvalue())
 
     def test_highlight_at_rejects_invalid_options_before_daemon(self):
-        for kwargs in ({"padding": -1}, {"grow_ms": -1},
+        for kwargs in ({"padding": -1},
+                       {"padding": ui.MAX_HIGHLIGHT_PADDING + 1},
+                       {"grow_ms": -1},
                        {"hold_ms": ui.MAX_HIGHLIGHT_MS + 1},
-                       {"fade_ms": -1}, {"w": 0}, {"h": -5}):
+                       {"fade_ms": -1}, {"w": 0}, {"h": -5},
+                       {"x": ui.MAX_HIGHLIGHT_COORD + 1},
+                       {"y": ui.MAX_HIGHLIGHT_COORD + 1},
+                       {"w": ui.MAX_HIGHLIGHT_DIM}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ui.UIError):
                 with contextlib.redirect_stdout(io.StringIO()):
                     ui.cmd_highlight_at(self._args(**kwargs), self.session)

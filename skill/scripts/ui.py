@@ -32,10 +32,13 @@ send clicks, drags, scrolls or key input. highlight-pixel maps a pixel box
 through the last explicit ui.py shot state. By default the box is padded 6
 pixels on all sides and extended 4 extra pixels to the right and bottom so it
 looks like a selection dragged slightly past the element; --padding N sets the
-base padding while the 4-pixel right/bottom extension stays. The default
-animation grows from the top-left for 500 ms, holds and pulses for 1200 ms,
-then fades for 300 ms. Explicit highlight commands may auto-start the session
-daemon without moving or showing the main ownership indicator. Screenshots
+base padding (0..1024) while the 4-pixel right/bottom extension stays. Root
+x/y are clamped to non-negative and must be at most 1000000; the padded width
+and height must be at most 8192 each. The default animation grows from the
+top-left for 500 ms, holds and pulses for 1200 ms, then fades for 300 ms.
+Explicit highlight commands may auto-start the session daemon without moving
+or showing the main ownership indicator. A new highlight replaces the active
+one, and hide/quit cancel it; idle auto-hide leaves it running. Screenshots
 exclude the highlight by default.
 
 Overlay indicator effects are user-facing feedback only and are sent directly
@@ -95,6 +98,7 @@ DEFAULT_HIGHLIGHT_FADE_MS = 300
 MAX_HIGHLIGHT_PADDING = 1024
 MAX_HIGHLIGHT_MS = 600000
 MAX_HIGHLIGHT_DIM = 8192
+MAX_HIGHLIGHT_COORD = 1000000
 META_RE = re.compile(
     r"path=(\S+)\s+root=\((-?\d+),(-?\d+)\)\s+full=(\d+)x(\d+)\s+"
     r"crop=\((-?\d+),(-?\d+),(\d+),(\d+)\)\s+view=(\d+)x(\d+)\s+"
@@ -756,10 +760,21 @@ def capture_new_window(session, xid, max_width=None, out=None):
     return st
 
 
-def compute_pixel(state, px, py):
-    scale = float(state.get("scale") or 1.0)
-    if scale <= 0:
+def _state_scale(state):
+    raw_scale = state.get("scale")
+    if raw_scale is None:
+        return 1.0
+    try:
+        scale = float(raw_scale)
+    except (TypeError, ValueError):
         raise UIError("invalid state scale")
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise UIError("invalid state scale")
+    return scale
+
+
+def compute_pixel(state, px, py):
+    scale = _state_scale(state)
     vw = int(state.get("view_w") or 0)
     vh = int(state.get("view_h") or 0)
     if px < 0 or py < 0 or px >= vw or py >= vh:
@@ -1169,6 +1184,9 @@ def check_highlight_box(x, y, w, h):
         raise UIError(
             "highlight width and height must be at most %d"
             % MAX_HIGHLIGHT_DIM)
+    if xi > MAX_HIGHLIGHT_COORD or yi > MAX_HIGHLIGHT_COORD:
+        raise UIError(
+            "highlight x and y must be at most %d" % MAX_HIGHLIGHT_COORD)
     return xi, yi, wi, hi
 
 
@@ -1215,6 +1233,9 @@ def pad_highlight_box(x, y, w, h, padding=DEFAULT_HIGHLIGHT_PADDING):
     xi, yi, wi, hi = int(x), int(y), int(w), int(h)
     if wi <= 0 or hi <= 0:
         raise UIError("highlight width and height must be positive")
+    if xi > MAX_HIGHLIGHT_COORD or yi > MAX_HIGHLIGHT_COORD:
+        raise UIError(
+            "highlight x and y must be at most %d" % MAX_HIGHLIGHT_COORD)
     x0 = xi - pad
     y0 = yi - pad
     x1 = xi + wi + pad + HIGHLIGHT_EXTRA_RIGHT_BOTTOM
@@ -1223,6 +1244,9 @@ def pad_highlight_box(x, y, w, h, padding=DEFAULT_HIGHLIGHT_PADDING):
         x0 = 0
     if y0 < 0:
         y0 = 0
+    if x0 > MAX_HIGHLIGHT_COORD or y0 > MAX_HIGHLIGHT_COORD:
+        raise UIError(
+            "highlight x and y must be at most %d" % MAX_HIGHLIGHT_COORD)
     pw = x1 - x0
     ph = y1 - y0
     if pw <= 0 or ph <= 0:
@@ -1248,12 +1272,7 @@ def compute_pixel_box(state, px, py, pw, ph):
     px, py, pw, ph = nums
     if pw <= 0.0 or ph <= 0.0:
         raise UIError("highlight pixel width and height must be positive")
-    try:
-        scale = float(state.get("scale") or 1.0)
-    except (TypeError, ValueError):
-        raise UIError("invalid state scale")
-    if not math.isfinite(scale) or scale <= 0.0:
-        raise UIError("invalid state scale")
+    scale = _state_scale(state)
     vw = int(state.get("view_w") or 0)
     vh = int(state.get("view_h") or 0)
     if px < 0.0 or py < 0.0 or px >= vw or py >= vh:
@@ -1529,7 +1548,10 @@ def main():
     p.add_argument("y", type=float)
     p.add_argument("w", type=float)
     p.add_argument("h", type=float)
-    p.add_argument("--padding", type=int, default=DEFAULT_HIGHLIGHT_PADDING)
+    p.add_argument("--padding", type=int, default=DEFAULT_HIGHLIGHT_PADDING,
+                   help="base padding in px (0..%d); padded size max %dx%d"
+                        % (MAX_HIGHLIGHT_PADDING, MAX_HIGHLIGHT_DIM,
+                           MAX_HIGHLIGHT_DIM))
     p.add_argument("--grow-ms", dest="grow_ms", type=int,
                    default=DEFAULT_HIGHLIGHT_GROW_MS)
     p.add_argument("--hold-ms", dest="hold_ms", type=int,
@@ -1544,7 +1566,10 @@ def main():
     p.add_argument("py", type=float)
     p.add_argument("pw", type=float)
     p.add_argument("ph", type=float)
-    p.add_argument("--padding", type=int, default=DEFAULT_HIGHLIGHT_PADDING)
+    p.add_argument("--padding", type=int, default=DEFAULT_HIGHLIGHT_PADDING,
+                   help="base padding in px (0..%d); padded size max %dx%d"
+                        % (MAX_HIGHLIGHT_PADDING, MAX_HIGHLIGHT_DIM,
+                           MAX_HIGHLIGHT_DIM))
     p.add_argument("--grow-ms", dest="grow_ms", type=int,
                    default=DEFAULT_HIGHLIGHT_GROW_MS)
     p.add_argument("--hold-ms", dest="hold_ms", type=int,

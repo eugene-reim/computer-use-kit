@@ -36,17 +36,20 @@ verify the result with minimal vision round trips.
   defaults to 6 px base padding on all sides plus 4 extra px right/bottom
   (like a selection dragged slightly past the element); `--padding N` sets the
   base padding and `--grow-ms`/`--hold-ms`/`--fade-ms` tune the timing.
-  Highlighting is strictly visual: it never moves the pointer, never calls
-  `kwinpointer`, emits no click, drag, scroll or key input, and does not move
-  or show the main ownership indicator. Find a target with vision, OCR,
-  AT-SPI or `ui.py find`, then highlight its pixel box or root rectangle.
-  Screenshots exclude the highlight by default and `hide`/`quit` cancel it;
-  `--show-overlay` includes it for verification.
+  `--padding` accepts 0..1024, the padded rectangle must be at most 8192x8192,
+  and root x/y must be at most 1000000. Highlighting is strictly visual: it
+  never moves the pointer, never calls `kwinpointer`, emits no click, drag,
+  scroll or key input, and does not move or show the main ownership indicator.
+  Find a target with vision, OCR, AT-SPI or `ui.py find`, then highlight its
+  pixel box or root rectangle. Screenshots exclude the highlight by default;
+  a new highlight replaces the active one, explicit `hide`/`quit` cancel it,
+  and idle auto-hide of the main indicator leaves it running. `--show-overlay`
+  includes it for verification.
 - `ui.py` high-level workflow: `shot`, `map`, `click-map`, `click-pixel`,
   `click-at`, `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`,
   `move-pixel`, `move-at`, `highlight-at`, `highlight-pixel`, `find`,
-  `windows` and `active`. It maps image pixels to root coordinates,
-  keeps per-session state and uses the real shared pointer via
+  `windows` and `active`. It maps image pixels to root
+  coordinates, keeps per-session state and uses the real shared pointer via
   `kwinpointer` for clicks, scrolls, drags and moves by default, leaving the
   pointer at the action endpoint and moving the overlay indicator there
   without hiding it or restoring the pointer. Clicks and scrolls keep their
@@ -319,12 +322,17 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   state.
   `highlight-at` and `highlight-pixel` are visual-only: they pad the box
   (default 6 px base plus 4 extra px right/bottom, `--padding N` overrides the
-  base), clamp root x/y to non-negative, map pixel boxes through the last
-  explicit shot state, and send raw daemon `highlight X Y W H grow_ms hold_ms
-  fade_ms` (auto-starting the daemon through `cursorctl.py status` without
-  moving or showing the main indicator). They never call `kwinpointer` or emit
-  input, print `highlight root=...,grow_ms=...,hold_ms=...,fade_ms=...`, and
-  exit 1 if the highlight cannot be shown.
+  base in 0..1024), clamp root x/y to non-negative up to 1000000, enforce a
+  padded width/height of at most 8192, map pixel boxes through the last
+  explicit shot state, and send the raw daemon `highlight X Y W H grow_ms
+  hold_ms fade_ms` command (auto-starting the daemon through `cursorctl.py
+  status` without moving or showing the main indicator). They never call
+  `kwinpointer` or emit input, print
+  `highlight root=...,grow_ms=...,hold_ms=...,fade_ms=...`, and exit 1 if the
+  highlight cannot be shown. A new highlight replaces the active one; cancel
+  it with `hide`/`quit` (or by replacing it). `ui.py` does not send
+  `highlight-cancel`; that internal protocol command is for tests/internal
+  use only.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -344,10 +352,12 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `move`, `move-cancel`, `click [left|right|middle]`, `scroll DY [DX]`,
   `drag-start` / `drag-end` / `drag-cancel`, `highlight X Y W H grow_ms
   hold_ms fade_ms` / `highlight-cancel` and the `state` query
-  for `ui.py` actions; they are not public CLI commands. `ui.py`
-  sends those commands directly to the socket; only the placement move and
-  explicit highlight auto-start the daemon via `status`. `state` includes
-  `positioned=0|1` and `highlight=0|1`; `hide` cancels an active highlight.
+  for `ui.py` actions; they are not public CLI commands. `ui.py` sends the
+  indicator action and `highlight` commands directly to the socket (not
+  `highlight-cancel`); only the placement move and explicit highlight
+  auto-start the daemon via `status`. `state` includes `positioned=0|1` and
+  `highlight=0|1`; `hide` and `quit` cancel an active highlight, replacement
+  replaces it, and idle auto-hide leaves it running.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
   320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
   soft radial halo plus a thin colored ring and compact dark label pill (no
@@ -359,7 +369,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   buffer scale 1) draws the visual highlight with a thin rounded session-color
   border, soft outer glow, low-alpha fill, corner accents, smooth grow from
   top-left, hold pulse and fade before destroy; a new highlight replaces the
-  active one and `hide`/`quit` clean it up. It starts hidden without drawing at the
+  active one and `hide`/`quit` clean it up while idle auto-hide only hides the
+  main indicator. It starts hidden without drawing at the
   default `500,300` point; the first move of an unpositioned daemon snaps
   unconditionally to its target (even after an explicit show) and sets
   `positioned=1` in `state`, a later move after an idle hide animates from the

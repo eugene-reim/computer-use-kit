@@ -8,7 +8,256 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = r'''
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <gio/gio.h>
+#include <wayland-client.h>
+#include <cairo/cairo.h>
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+
+static int test_surface_destroy_calls;
+static int test_layer_destroy_calls;
+static int test_buffer_destroy_calls;
+static int test_pool_destroy_calls;
+static int test_surface_commit_calls;
+static int test_surface_attach_calls;
+static int test_surface_damage_calls;
+static int test_last_damage_w;
+static int test_last_damage_h;
+static int test_layer_set_size_calls;
+static int test_layer_size_w;
+static int test_layer_size_h;
+static int test_layer_set_margin_calls;
+static int test_layer_margin_top;
+static int test_layer_margin_left;
+static int test_input_region_calls;
+static int test_ack_configure_calls;
+static int test_buffer_creates;
+static int test_pool_creates;
+static struct wl_surface *test_last_attached_surface;
+static struct wl_buffer *test_last_attached_buffer;
+
+static void test_reset_wayland_stubs(void) {
+    test_surface_destroy_calls = 0;
+    test_layer_destroy_calls = 0;
+    test_buffer_destroy_calls = 0;
+    test_pool_destroy_calls = 0;
+    test_surface_commit_calls = 0;
+    test_surface_attach_calls = 0;
+    test_surface_damage_calls = 0;
+    test_last_damage_w = 0;
+    test_last_damage_h = 0;
+    test_layer_set_size_calls = 0;
+    test_layer_size_w = 0;
+    test_layer_size_h = 0;
+    test_layer_set_margin_calls = 0;
+    test_layer_margin_top = 0;
+    test_layer_margin_left = 0;
+    test_input_region_calls = 0;
+    test_ack_configure_calls = 0;
+    test_buffer_creates = 0;
+    test_pool_creates = 0;
+    test_last_attached_surface = NULL;
+    test_last_attached_buffer = NULL;
+}
+
+static struct wl_surface *test_wl_compositor_create_surface(
+        struct wl_compositor *compositor) {
+    (void)compositor;
+    return (struct wl_surface *)(uintptr_t)0x101;
+}
+
+static void test_wl_surface_set_buffer_scale(struct wl_surface *surface,
+                                             int32_t scale) {
+    (void)surface;
+    (void)scale;
+}
+
+static struct wl_region *test_wl_compositor_create_region(
+        struct wl_compositor *compositor) {
+    (void)compositor;
+    return (struct wl_region *)(uintptr_t)0x102;
+}
+
+static void test_wl_region_destroy(struct wl_region *region) {
+    (void)region;
+}
+
+static void test_wl_surface_set_input_region(struct wl_surface *surface,
+                                             struct wl_region *region) {
+    if (surface != NULL && region != NULL) test_input_region_calls++;
+}
+
+static void test_wl_surface_commit(struct wl_surface *surface) {
+    (void)surface;
+    test_surface_commit_calls++;
+}
+
+static void test_wl_surface_destroy(struct wl_surface *surface) {
+    (void)surface;
+    test_surface_destroy_calls++;
+}
+
+static void test_wl_surface_attach(struct wl_surface *surface,
+                                   struct wl_buffer *buffer,
+                                   int32_t x, int32_t y) {
+    (void)x;
+    (void)y;
+    test_surface_attach_calls++;
+    test_last_attached_surface = surface;
+    test_last_attached_buffer = buffer;
+}
+
+static void test_wl_surface_damage_buffer(struct wl_surface *surface,
+                                          int32_t x, int32_t y,
+                                          int32_t width, int32_t height) {
+    (void)surface;
+    (void)x;
+    (void)y;
+    test_surface_damage_calls++;
+    test_last_damage_w = width;
+    test_last_damage_h = height;
+}
+
+static struct wl_shm_pool *test_wl_shm_create_pool(struct wl_shm *shm,
+                                                   int32_t fd,
+                                                   int32_t size) {
+    (void)shm;
+    (void)fd;
+    (void)size;
+    test_pool_creates++;
+    return (struct wl_shm_pool *)(uintptr_t)(0x200 + test_pool_creates);
+}
+
+static struct wl_buffer *test_wl_shm_pool_create_buffer(
+        struct wl_shm_pool *pool, int32_t offset, int32_t width,
+        int32_t height, int32_t stride, uint32_t format) {
+    (void)pool;
+    (void)offset;
+    (void)width;
+    (void)height;
+    (void)stride;
+    (void)format;
+    test_buffer_creates++;
+    return (struct wl_buffer *)(uintptr_t)(0x300 + test_buffer_creates);
+}
+
+static void test_wl_shm_pool_destroy(struct wl_shm_pool *pool) {
+    (void)pool;
+    test_pool_destroy_calls++;
+}
+
+static int test_wl_buffer_add_listener(
+        struct wl_buffer *buffer, const struct wl_buffer_listener *listener,
+        void *data) {
+    (void)buffer;
+    (void)listener;
+    (void)data;
+    return 0;
+}
+
+static void test_wl_buffer_destroy(struct wl_buffer *buffer) {
+    (void)buffer;
+    test_buffer_destroy_calls++;
+}
+
+static struct zwlr_layer_surface_v1 *test_zwlr_get_layer_surface(
+        struct zwlr_layer_shell_v1 *shell, struct wl_surface *surface,
+        struct wl_output *output, uint32_t layer, const char *namespace) {
+    (void)shell;
+    (void)surface;
+    (void)output;
+    (void)layer;
+    (void)namespace;
+    return (struct zwlr_layer_surface_v1 *)(uintptr_t)0x401;
+}
+
+static int test_zwlr_layer_surface_add_listener(
+        struct zwlr_layer_surface_v1 *layer_surface,
+        const struct zwlr_layer_surface_v1_listener *listener, void *data) {
+    (void)layer_surface;
+    (void)listener;
+    (void)data;
+    return 0;
+}
+
+static void test_zwlr_layer_surface_set_size(
+        struct zwlr_layer_surface_v1 *layer_surface,
+        uint32_t width, uint32_t height) {
+    (void)layer_surface;
+    test_layer_set_size_calls++;
+    test_layer_size_w = (int)width;
+    test_layer_size_h = (int)height;
+}
+
+static void test_zwlr_layer_surface_set_anchor(
+        struct zwlr_layer_surface_v1 *layer_surface, uint32_t anchor) {
+    (void)layer_surface;
+    (void)anchor;
+}
+
+static void test_zwlr_layer_surface_set_exclusive_zone(
+        struct zwlr_layer_surface_v1 *layer_surface, int32_t zone) {
+    (void)layer_surface;
+    (void)zone;
+}
+
+static void test_zwlr_layer_surface_set_keyboard_interactivity(
+        struct zwlr_layer_surface_v1 *layer_surface,
+        uint32_t keyboard_interactivity) {
+    (void)layer_surface;
+    (void)keyboard_interactivity;
+}
+
+static void test_zwlr_layer_surface_set_margin(
+        struct zwlr_layer_surface_v1 *layer_surface,
+        int32_t top, int32_t right, int32_t bottom, int32_t left) {
+    (void)layer_surface;
+    (void)right;
+    (void)bottom;
+    test_layer_set_margin_calls++;
+    test_layer_margin_top = top;
+    test_layer_margin_left = left;
+}
+
+static void test_zwlr_layer_surface_destroy(
+        struct zwlr_layer_surface_v1 *layer_surface) {
+    (void)layer_surface;
+    test_layer_destroy_calls++;
+}
+
+static void test_zwlr_layer_surface_ack_configure(
+        struct zwlr_layer_surface_v1 *layer_surface, uint32_t serial) {
+    (void)layer_surface;
+    (void)serial;
+    test_ack_configure_calls++;
+}
+
+#define wl_compositor_create_surface test_wl_compositor_create_surface
+#define wl_surface_set_buffer_scale test_wl_surface_set_buffer_scale
+#define wl_compositor_create_region test_wl_compositor_create_region
+#define wl_region_destroy test_wl_region_destroy
+#define wl_surface_set_input_region test_wl_surface_set_input_region
+#define wl_surface_commit test_wl_surface_commit
+#define wl_surface_destroy test_wl_surface_destroy
+#define wl_surface_attach test_wl_surface_attach
+#define wl_surface_damage_buffer test_wl_surface_damage_buffer
+#define wl_shm_create_pool test_wl_shm_create_pool
+#define wl_shm_pool_create_buffer test_wl_shm_pool_create_buffer
+#define wl_shm_pool_destroy test_wl_shm_pool_destroy
+#define wl_buffer_add_listener test_wl_buffer_add_listener
+#define wl_buffer_destroy test_wl_buffer_destroy
+#define zwlr_layer_shell_v1_get_layer_surface test_zwlr_get_layer_surface
+#define zwlr_layer_surface_v1_add_listener test_zwlr_layer_surface_add_listener
+#define zwlr_layer_surface_v1_set_size test_zwlr_layer_surface_set_size
+#define zwlr_layer_surface_v1_set_anchor test_zwlr_layer_surface_set_anchor
+#define zwlr_layer_surface_v1_set_exclusive_zone \
+    test_zwlr_layer_surface_set_exclusive_zone
+#define zwlr_layer_surface_v1_set_keyboard_interactivity \
+    test_zwlr_layer_surface_set_keyboard_interactivity
+#define zwlr_layer_surface_v1_set_margin test_zwlr_layer_surface_set_margin
+#define zwlr_layer_surface_v1_destroy test_zwlr_layer_surface_destroy
+#define zwlr_layer_surface_v1_ack_configure \
+    test_zwlr_layer_surface_ack_configure
 
 static gboolean test_fail_thread_create = FALSE;
 static GThread *test_thread_try_new(const char *name, GThreadFunc func,
@@ -1738,6 +1987,312 @@ static void test_highlight_commands_and_render(void) {
     trail_reset();
 }
 
+static void test_highlight_idle_and_lifecycle(void) {
+    char resp[256];
+    g_atomic_int_set(&shutdown_flag, 0);
+    hidden = 0;
+    idle_hidden = 0;
+    hl_active = 1;
+    hl_x = 10;
+    hl_y = 20;
+    hl_w = 100;
+    hl_h = 80;
+    hl_conf_w = 100;
+    hl_conf_h = 80;
+    hl_grow_ms = 500;
+    hl_hold_ms = 1200;
+    hl_fade_ms = 300;
+    do_hide(1);
+    CHECK(hidden == 1, "idle hide hides main indicator");
+    CHECK(idle_hidden == 1, "idle hide marks idle flag");
+    CHECK(hl_active == 1, "idle hide leaves active highlight running");
+    CHECK(hl_x == 10 && hl_y == 20 && hl_w == 100 && hl_h == 80 &&
+          hl_conf_w == 100 && hl_conf_h == 80 &&
+          hl_grow_ms == 500 && hl_hold_ms == 1200 && hl_fade_ms == 300,
+          "idle hide preserves highlight state");
+
+    hidden = 0;
+    hl_active = 1;
+    do_hide(0);
+    CHECK(hidden == 1, "explicit hide hides main indicator");
+    CHECK(idle_hidden == 0, "explicit hide clears idle flag");
+    CHECK(hl_active == 0, "explicit hide cancels active highlight");
+    CHECK(hl_x == 0 && hl_y == 0 && hl_w == 0 && hl_h == 0 &&
+          hl_conf_w == 0 && hl_conf_h == 0,
+          "explicit hide clears highlight box state");
+
+    g_atomic_int_set(&shutdown_flag, 0);
+    hidden = 1;
+    hl_active = 1;
+    command_reply("hide", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok hide\n") == 0,
+          "hide replies ok while already hidden");
+    CHECK(hl_active == 0,
+          "explicit hide cancels highlight even when main indicator hidden");
+
+    g_atomic_int_set(&shutdown_flag, 0);
+    hidden = 1;
+    hl_active = 1;
+    command_reply("quit", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok quit\n") == 0, "quit replies ok");
+    CHECK(shutdown_requested(), "quit requests shutdown");
+    CHECK(hl_active == 0, "quit cancels active highlight");
+    g_atomic_int_set(&shutdown_flag, 0);
+
+    hidden = 0;
+    hl_active = 1;
+    hl_x = 5;
+    hl_y = 6;
+    hl_w = 100;
+    hl_h = 80;
+    hl_conf_w = 100;
+    hl_conf_h = 80;
+    hl_configured = 1;
+    CHECK(highlight_start(1, 2, 50, 40, 10, 20, 30) == -1,
+          "highlight_start fails without Wayland globals");
+    CHECK(hl_active == 0 && hl_x == 0 && hl_y == 0 &&
+          hl_w == 0 && hl_h == 0 && hl_conf_w == 0 && hl_conf_h == 0 &&
+          !hl_configured,
+          "replacement failure clears previous highlight state");
+    highlight_cancel();
+    highlight_cancel();
+    CHECK(hl_active == 0 && !hl_configured &&
+          hl_x == 0 && hl_y == 0 && hl_w == 0 && hl_h == 0 &&
+          hl_conf_w == 0 && hl_conf_h == 0,
+          "repeated highlight_cancel is safe");
+
+    command_reply("highlight 10 20 100 80 500 1200 300",
+                  resp, sizeof(resp));
+    CHECK(strcmp(resp, "err highlight unavailable\n") == 0,
+          "valid highlight command without Wayland reports unavailable");
+
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+}
+
+static void test_highlight_configure_clip_and_fade(void) {
+    int w = 0, h = 0;
+    highlight_configured_dims(200, 100, 60, 80, &w, &h);
+    CHECK(w == 60 && h == 80,
+          "configure size honored when compositor clamps");
+    highlight_configured_dims(200, 100, 0, 0, &w, &h);
+    CHECK(w == 200 && h == 100,
+          "zero configure size falls back to requested box");
+    highlight_configured_dims(200, 100, 999999, 999999, &w, &h);
+    CHECK(w == HIGHLIGHT_MAX_DIM && h == HIGHLIGHT_MAX_DIM,
+          "configure size capped to highlight maximum");
+
+    hl_w = 200;
+    hl_h = 100;
+    hl_conf_w = 0;
+    hl_conf_h = 0;
+    hl_last_draw_ms = 123;
+    hl_configured = 0;
+    highlight_apply_configure(60, 80);
+    CHECK(hl_configured == 1, "highlight configure marks configured");
+    CHECK(hl_conf_w == 60 && hl_conf_h == 80,
+          "highlight configure records clamped surface size");
+    CHECK(hl_last_draw_ms == 0,
+          "highlight configure resets draw throttle for resized surface");
+    hl_last_draw_ms = 456;
+    highlight_apply_configure(60, 80);
+    CHECK(hl_conf_w == 60 && hl_conf_h == 80 && hl_last_draw_ms == 456,
+          "repeated configure with same size keeps draw throttle");
+    highlight_apply_configure(0, 0);
+    CHECK(hl_conf_w == 200 && hl_conf_h == 100,
+          "zero configure returns to requested content size");
+
+    enum { BUF_W = 40, BUF_H = 60 };
+    size_t pixel_bytes = (size_t)BUF_W * (size_t)BUF_H * 4;
+    unsigned char *raw = calloc(1, pixel_bytes + 32);
+    if (!raw) {
+        fprintf(stderr, "FAIL: highlight buffer alloc\\n");
+        failures++;
+        return;
+    }
+    memset(raw, 0xAA, 16);
+    memset(raw + 16 + pixel_bytes, 0x55, 16);
+    unsigned char *pixels = raw + 16;
+    draw_highlight_buffer(pixels, BUF_W, BUF_H, 200, 100,
+                          1.0, 0.0, 1.0);
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        pixels, CAIRO_FORMAT_ARGB32, BUF_W, BUF_H, BUF_W * 4);
+    int border = highlight_test_alpha(cs, 3, BUF_H / 2);
+    int fill = highlight_test_alpha(cs, BUF_W / 2, BUF_H / 2);
+    int edge = highlight_test_alpha(cs, BUF_W - 1, BUF_H / 2);
+    cairo_surface_destroy(cs);
+    CHECK(border > 0, "edge-clipped highlight draws left border");
+    CHECK(fill > 0 && fill < border,
+          "edge-clipped highlight draws translucent fill");
+    CHECK(edge > 0, "edge-clipped highlight reaches configured right edge");
+    int guard_ok = 1;
+    for (int i = 0; i < 16; i++) {
+        if (raw[i] != 0xAA || raw[16 + pixel_bytes + (size_t)i] != 0x55) {
+            guard_ok = 0;
+        }
+    }
+    CHECK(guard_ok, "edge-clipped highlight writes only configured size");
+    free(raw);
+
+    hl_active = 1;
+    hl_configured = 1;
+    hl_surface = (struct wl_surface *)(uintptr_t)1;
+    hl_w = 100;
+    hl_h = 80;
+    hl_conf_w = 100;
+    hl_conf_h = 80;
+    hl_grow_ms = 100;
+    hl_hold_ms = 100;
+    hl_fade_ms = 100;
+    hl_start_ms = 1000;
+    hl_last_draw_ms = 0;
+    CHECK(draw_highlight_frame(2000) == 1,
+          "faded highlight frame reports done before buffer allocation");
+    CHECK(hl_surface == (struct wl_surface *)(uintptr_t)1,
+          "done check does not touch Wayland surface");
+    hl_surface = NULL;
+    hl_active = 0;
+    hl_configured = 0;
+    hl_x = 0;
+    hl_y = 0;
+    hl_w = 0;
+    hl_h = 0;
+    hl_conf_w = 0;
+    hl_conf_h = 0;
+    hl_start_ms = 0;
+    hl_last_draw_ms = 0;
+    hl_grow_ms = 0;
+    hl_hold_ms = 0;
+    hl_fade_ms = 0;
+}
+
+static void test_highlight_wayland_green_lifecycle(void) {
+    char resp[256];
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_reset_wayland_stubs();
+    compositor = (struct wl_compositor *)(uintptr_t)0x100;
+    shm = (struct wl_shm *)(uintptr_t)0x200;
+    layer_shell = (struct zwlr_layer_shell_v1 *)(uintptr_t)0x300;
+    hl_active = 0;
+    hl_configured = 0;
+    hidden = 1;
+    positioned = 0;
+
+    CHECK(highlight_start(10, 20, 200, 100, 500, 1200, 300) == 0,
+          "highlight_start succeeds with Wayland stubs");
+    CHECK(hl_active == 1 && hl_surface != NULL && hl_layer_surface != NULL,
+          "highlight start activates surface state");
+    CHECK(!hl_configured, "highlight starts unconfigured before configure");
+    CHECK(hl_x == 10 && hl_y == 20 && hl_w == 200 && hl_h == 100 &&
+          hl_conf_w == 200 && hl_conf_h == 100,
+          "highlight start records requested and initial surface box");
+    CHECK(test_layer_set_size_calls == 1 &&
+          test_layer_size_w == 200 && test_layer_size_h == 100,
+          "highlight requests configured content size");
+    CHECK(test_layer_set_margin_calls == 1 &&
+          test_layer_margin_top == 20 && test_layer_margin_left == 10,
+          "highlight sets position margin");
+    CHECK(test_input_region_calls == 1,
+          "highlight installs empty input region");
+    CHECK(test_surface_commit_calls >= 1,
+          "highlight commits initial surface");
+
+    hl_layer_surface_configure(NULL, hl_layer_surface, 42, 60, 80);
+    CHECK(test_ack_configure_calls == 1, "highlight acknowledges configure");
+    CHECK(hl_configured == 1 &&
+          hl_conf_w == 60 && hl_conf_h == 80,
+          "highlight configure honors clamped compositor size");
+
+    uint64_t start = hl_start_ms;
+    CHECK(draw_highlight_frame(start + 500) == 0,
+          "highlight draw succeeds at full hold");
+    CHECK(hl_bufs[0].buffer != NULL && hl_bufs[0].busy == 1,
+          "highlight frame allocates and marks buffer busy");
+    CHECK(hl_bufs[0].width == 60 && hl_bufs[0].height == 80 &&
+          hl_bufs[0].size == (size_t)60 * 80 * 4,
+          "highlight buffer matches configured size");
+    CHECK(test_surface_attach_calls == 1 &&
+          test_last_attached_surface == hl_surface &&
+          test_last_attached_buffer == hl_bufs[0].buffer,
+          "highlight frame attaches configured buffer");
+    CHECK(test_last_damage_w == 60 && test_last_damage_h == 80,
+          "highlight frame damages configured buffer size");
+    cairo_surface_t *bs = cairo_image_surface_create_for_data(
+        hl_bufs[0].data, CAIRO_FORMAT_ARGB32, 60, 80, 60 * 4);
+    int border_alpha = highlight_test_alpha(bs, 3, 40);
+    int edge_alpha = highlight_test_alpha(bs, 59, 40);
+    cairo_surface_destroy(bs);
+    CHECK(border_alpha > 0, "highlight frame renders border content");
+    CHECK(edge_alpha > 0, "highlight frame clips content at surface edge");
+
+    CHECK(draw_highlight_frame(start + 505) == 0 &&
+          test_surface_attach_calls == 1,
+          "highlight draw applies frame throttle");
+    CHECK(draw_highlight_frame(start + 530) == 0 &&
+          hl_bufs[1].buffer != NULL &&
+          test_surface_attach_calls == 2,
+          "highlight draw uses second double buffer");
+
+    CHECK(highlight_start(30, 40, 120, 60, 10, 20, 30) == 0,
+          "new highlight start replaces active highlight");
+    CHECK(hl_active == 1 && hl_configured == 0 &&
+          hl_x == 30 && hl_y == 40 && hl_w == 120 && hl_h == 60 &&
+          hl_conf_w == 120 && hl_conf_h == 60,
+          "replacement resets highlight state to new box");
+    CHECK(test_surface_destroy_calls >= 1 &&
+          test_layer_destroy_calls >= 1,
+          "replacement destroys previous highlight surface");
+    CHECK(hl_bufs[0].buffer == NULL && hl_bufs[1].buffer == NULL &&
+          hl_bufs[0].data == NULL && hl_bufs[1].data == NULL,
+          "replacement destroys previous highlight buffers");
+    CHECK(test_buffer_destroy_calls >= 2,
+          "replacement destroys Wayland buffers");
+
+    hl_layer_surface_configure(NULL, hl_layer_surface, 43, 0, 0);
+    CHECK(hl_configured == 1 &&
+          hl_conf_w == 120 && hl_conf_h == 60,
+          "zero configure keeps requested highlight size");
+    uint64_t second_start = hl_start_ms;
+    CHECK(draw_highlight_frame(second_start + 1000) == 1,
+          "expired highlight frame reports done");
+    CHECK(draw_highlight_frame(second_start + 1000) == 1,
+          "done highlight frame is idempotent before cancel");
+
+    highlight_cancel();
+    CHECK(hl_active == 0 && hl_surface == NULL &&
+          hl_layer_surface == NULL && !hl_configured,
+          "highlight cancel destroys surface state");
+    CHECK(hl_bufs[0].buffer == NULL && hl_bufs[1].buffer == NULL &&
+          hl_bufs[0].data == NULL && hl_bufs[1].data == NULL &&
+          hl_conf_w == 0 && hl_conf_h == 0,
+          "highlight cancel clears buffers and configured size");
+    CHECK(test_surface_destroy_calls >= 2 &&
+          test_layer_destroy_calls >= 2,
+          "highlight cancel destroys final surface");
+
+    command_reply("highlight 10 20 100 80 500 1200 300",
+                  resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok highlight\n") == 0,
+          "valid highlight command succeeds with Wayland stubs");
+    CHECK(hl_active == 1, "highlight command activates highlight");
+    highlight_cancel();
+    CHECK(hl_active == 0, "highlight command result cancels cleanly");
+
+    compositor = NULL;
+    shm = NULL;
+    layer_shell = NULL;
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+}
+
 int main(void) {
     setenv("DBUS_SESSION_BUS_ADDRESS",
            "unix:path=/tmp/opencode/no-such-session-bus", 1);
@@ -1789,6 +2344,13 @@ int main(void) {
     test_capture_aborts_on_shutdown();
     g_atomic_int_set(&shutdown_flag, 0);
     test_highlight_commands_and_render();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_highlight_idle_and_lifecycle();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_highlight_configure_clip_and_fade();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_highlight_wayland_green_lifecycle();
+    g_atomic_int_set(&shutdown_flag, 0);
     g_cond_clear(&fake_cond);
     g_mutex_clear(&fake_mutex);
     g_mutex_clear(&blocked_mutex);

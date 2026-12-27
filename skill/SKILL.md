@@ -181,15 +181,19 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   move, show or label the main ownership indicator. The target app receives no
   input events from a highlight. Default padding is 6 px on all sides plus 4
   extra px on the right and bottom so it resembles a selection dragged
-  slightly past the element; `--padding N` sets the base padding and the 4 px
-  right/bottom extension stays. Root x/y are clamped to non-negative values.
-  The animation defaults to 500 ms grow from the top-left, 1200 ms hold with a
-  subtle glow pulse, then 300 ms fade and surface destroy; grow/hold/fade are
-  non-negative integers up to 600000 ms. Explicit highlight may auto-start the
-  daemon through `cursorctl.py status` without showing the main indicator.
-  Output is `highlight root=x,y,w,h grow_ms=... hold_ms=... fade_ms=...`;
-  failure to show the highlight prints an error and exits 1. Screenshots
-  exclude the highlight by default, like the main overlay.
+  slightly past the element; `--padding N` sets the base padding (0..1024) and
+  the 4 px right/bottom extension stays. Root x/y are clamped to non-negative
+  values and must be at most 1000000; the padded width and height must be at
+  most 8192 each. The animation defaults to 500 ms grow from the top-left,
+  1200 ms hold with a subtle glow pulse, then 300 ms fade and surface destroy;
+  grow/hold/fade are non-negative integers up to 600000 ms. Explicit
+  highlight may auto-start the daemon through `cursorctl.py status` without
+  showing the main indicator. A new highlight replaces the active one, and
+  `hide`/`quit` cancel it; idle auto-hide only hides the main indicator and
+  leaves an active highlight running. Output is
+  `highlight root=x,y,w,h grow_ms=... hold_ms=... fade_ms=...`; failure to
+  show the highlight prints an error and exits 1. Screenshots exclude the
+  highlight by default, like the main overlay.
 - `ui.py windows` lists concise X11 windows plus accessible app names;
   `ui.py active` prints the active real X11 window or `active=none
 fallback=desktop`.
@@ -742,8 +746,11 @@ manage identity and visibility, and `quit` stops it. `hide` and `quit` also
 cancel and destroy any active visual highlight. It has no public manual
 indicator movement or click commands; only `ui.py` real-pointer actions send
 internal indicator protocol commands directly to the daemon socket, and
-`ui.py highlight-at`/`highlight-pixel` send the internal `highlight` /
-`highlight-cancel` commands directly. The label
+`ui.py highlight-at`/`highlight-pixel` send the internal `highlight` command
+only. A new highlight replaces the active one, `hide`/`quit` cancel it, and
+`highlight-cancel` remains internal/test only (not sent by `ui.py`); idle
+auto-hide only hides the main indicator and leaves an active highlight
+running. The label
 shows the agent name and the OpenCode session title (Cyrillic/UTF-8 is
 supported); if the title is missing or empty it falls back to the session id.
 `--label TEXT`, `COMPUTER_USE_LABEL` and `cursorctl.py label TEXT` override the
@@ -763,13 +770,14 @@ uses the real shared pointer through `kwinpointer` for click, scroll, drag and
 move by default. It leaves the pointer at the action endpoint and moves the
 overlay ownership indicator there without hiding it or restoring the pointer.
 `highlight-at`/`highlight-pixel` are visual-only: they send the internal
-`highlight X Y W H grow_ms hold_ms fade_ms` (or `highlight-cancel`) command
-directly to the daemon socket, may auto-start the daemon via `cursorctl.py
-status` without moving/showing the main indicator, and never call
-`kwinpointer` or emit system input. The daemon draws the highlight on a
-separate click-through layer surface using the session color and destroys it
-after the fade; `hide`/`quit` and the direct-capture fallback cancel it too,
-and `state` reports `highlight=0|1`.
+`highlight X Y W H grow_ms hold_ms fade_ms` command directly to the daemon
+socket, may auto-start the daemon via `cursorctl.py status` without
+moving/showing the main indicator, and never call `kwinpointer` or emit
+system input. The daemon draws the highlight on a separate click-through
+layer surface using the session color and destroys it after the fade; a new
+highlight replaces the active one, and explicit `hide`/`quit` plus the
+direct-capture fallback cancel it too (idle auto-hide leaves it running).
+`state` reports `highlight=0|1`.
 Clicks and scrolls glide the pointer and indicator first when the daemon
 reports a positioned start, and `move-at`/`move-pixel` expose explicit
 synchronized point-to-point moves; failed glides fall back to an instant move,

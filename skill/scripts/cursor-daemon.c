@@ -20,7 +20,8 @@
  * "computer-use-highlight", empty input region, buffer scale 1) draws the
  * visual-only animated selection highlight: thin rounded session-color border,
  * soft outer glow, low-alpha translucent fill and corner accents that grow
- * from the top-left, hold with a subtle pulse and fade before destroy. It is
+ * from the top-left, hold with a subtle pulse and fade before destroy. It uses
+ * the compositor configure size (clipping content at screen edges) and is
  * independent of the main indicator surface and never moves the pointer.
  * Controlled over a Unix
  * socket with newline commands:
@@ -41,7 +42,8 @@
  *                    highlight over root rectangle X,Y,W,H; a new highlight
  *                    replaces an active one without moving the indicator
  *   highlight-cancel cancel the active highlight immediately
- *   hide / show      hide or show the overlay (hide also cancels highlight)
+ *   hide / show      hide or show the overlay (explicit hide also cancels the
+ *                    highlight; idle auto-hide leaves it running)
  *   label TEXT       change the human label and redraw
  *   label            print current label
  *   state            print hidden/idle/position/positioned/highlight/
@@ -174,6 +176,8 @@ struct shm_buffer {
     struct wl_buffer *buffer;
     void *data;
     size_t size;
+    int width;
+    int height;
     int busy;
 };
 static struct shm_buffer bufs[2];
@@ -186,6 +190,7 @@ static struct shm_buffer hl_bufs[2];
 static int hl_configured;
 static int hl_active;
 static int hl_x, hl_y, hl_w, hl_h;
+static int hl_conf_w, hl_conf_h;
 static uint64_t hl_start_ms;
 static uint64_t hl_last_draw_ms;
 static int hl_grow_ms, hl_hold_ms, hl_fade_ms;
@@ -343,6 +348,8 @@ static int create_buffer_dims(struct shm_buffer *b, int width, int height,
     }
     b->data = data;
     b->size = size;
+    b->width = width;
+    b->height = height;
     b->busy = 0;
     wl_buffer_add_listener(b->buffer, &buffer_listener, b);
     return 0;
@@ -742,6 +749,25 @@ static void set_empty_input_region(void) {
     set_empty_input_region_for(surface);
 }
 
+static void destroy_shm_buffer(struct shm_buffer *b) {
+    if (b->buffer) {
+        wl_buffer_destroy(b->buffer);
+        b->buffer = NULL;
+    }
+    if (b->data) {
+        munmap(b->data, b->size);
+        b->data = NULL;
+    }
+    b->size = 0;
+    b->width = 0;
+    b->height = 0;
+    b->busy = 0;
+}
+
+static void destroy_highlight_buffers(void) {
+    for (int i = 0; i < 2; i++) destroy_shm_buffer(&hl_bufs[i]);
+}
+
 static void destroy_highlight_surface(void) {
     if (hl_layer_surface) {
         zwlr_layer_surface_v1_destroy(hl_layer_surface);
@@ -751,19 +777,30 @@ static void destroy_highlight_surface(void) {
         wl_surface_destroy(hl_surface);
         hl_surface = NULL;
     }
-    for (int i = 0; i < 2; i++) {
-        if (hl_bufs[i].buffer) {
-            wl_buffer_destroy(hl_bufs[i].buffer);
-            hl_bufs[i].buffer = NULL;
-        }
-        if (hl_bufs[i].data) {
-            munmap(hl_bufs[i].data, hl_bufs[i].size);
-            hl_bufs[i].data = NULL;
-        }
-        hl_bufs[i].size = 0;
-        hl_bufs[i].busy = 0;
-    }
+    destroy_highlight_buffers();
     hl_configured = 0;
+}
+
+static void highlight_configured_dims(int req_w, int req_h,
+                                      uint32_t cfg_w, uint32_t cfg_h,
+                                      int *out_w, int *out_h) {
+    uint32_t max_dim = (uint32_t)HIGHLIGHT_MAX_DIM;
+    int w = cfg_w > 0 ? (int)(cfg_w > max_dim ? max_dim : cfg_w) : req_w;
+    int h = cfg_h > 0 ? (int)(cfg_h > max_dim ? max_dim : cfg_h) : req_h;
+    *out_w = w;
+    *out_h = h;
+}
+
+static void highlight_apply_configure(uint32_t cfg_w, uint32_t cfg_h) {
+    int w = 0, h = 0;
+    highlight_configured_dims(hl_w, hl_h, cfg_w, cfg_h, &w, &h);
+    if (w != hl_conf_w || h != hl_conf_h) {
+        destroy_highlight_buffers();
+        hl_conf_w = w;
+        hl_conf_h = h;
+        hl_last_draw_ms = 0;
+    }
+    hl_configured = 1;
 }
 
 static void highlight_cancel(void) {
@@ -771,6 +808,7 @@ static void highlight_cancel(void) {
     destroy_highlight_surface();
     hl_active = 0;
     hl_x = hl_y = hl_w = hl_h = 0;
+    hl_conf_w = hl_conf_h = 0;
     hl_start_ms = 0;
     hl_last_draw_ms = 0;
     hl_grow_ms = hl_hold_ms = hl_fade_ms = 0;
@@ -902,6 +940,27 @@ static void draw_highlight_content(cairo_t *cr, int width, int height,
     cairo_restore(cr);
 }
 
+static void draw_highlight_buffer(void *data, int buf_w, int buf_h,
+                                  int content_w, int content_h,
+                                  double grow, double pulse, double alpha) {
+    if (!data || buf_w <= 0 || buf_h <= 0) return;
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        data, CAIRO_FORMAT_ARGB32, buf_w, buf_h, buf_w * 4);
+    cairo_t *cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_rectangle(cr, 0.0, 0.0, (double)buf_w, (double)buf_h);
+    cairo_clip(cr);
+    draw_highlight_content(cr, content_w, content_h, grow, pulse, alpha);
+    cairo_restore(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(cs);
+    cairo_surface_destroy(cs);
+}
+
 static int draw_highlight_frame(uint64_t now) {
     if (!hl_active || !hl_configured || !hl_surface ||
         hl_w <= 0 || hl_h <= 0) {
@@ -912,7 +971,12 @@ static int draw_highlight_frame(uint64_t now) {
         elapsed, hl_grow_ms, hl_hold_ms, hl_fade_ms);
     if (st.done) return 1;
     if (hl_last_draw_ms != 0 && now < hl_last_draw_ms + 16) return 0;
-    if (hl_w > HIGHLIGHT_MAX_DIM || hl_h > HIGHLIGHT_MAX_DIM) return 1;
+    int surf_w = hl_conf_w > 0 ? hl_conf_w : hl_w;
+    int surf_h = hl_conf_h > 0 ? hl_conf_h : hl_h;
+    if (surf_w <= 0 || surf_h <= 0 ||
+        surf_w > HIGHLIGHT_MAX_DIM || surf_h > HIGHLIGHT_MAX_DIM) {
+        return 1;
+    }
     struct shm_buffer *b = NULL;
     for (int i = 0; i < 2; i++) {
         if (!hl_bufs[i].busy) {
@@ -921,25 +985,20 @@ static int draw_highlight_frame(uint64_t now) {
         }
     }
     if (!b) return 0;
+    if (b->buffer && (b->width != surf_w || b->height != surf_h)) {
+        destroy_shm_buffer(b);
+    }
     if (!b->buffer) {
-        if (create_buffer_dims(b, hl_w, hl_h,
+        if (create_buffer_dims(b, surf_w, surf_h,
                                "cursor-highlight") < 0) {
             return 1;
         }
     }
     b->busy = 1;
-    cairo_surface_t *cs = cairo_image_surface_create_for_data(
-        b->data, CAIRO_FORMAT_ARGB32, hl_w, hl_h, hl_w * 4);
-    cairo_t *cr = cairo_create(cs);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    draw_highlight_content(cr, hl_w, hl_h, st.grow, st.pulse, st.alpha);
-    cairo_destroy(cr);
-    cairo_surface_flush(cs);
-    cairo_surface_destroy(cs);
+    draw_highlight_buffer(b->data, surf_w, surf_h, hl_w, hl_h,
+                          st.grow, st.pulse, st.alpha);
     wl_surface_attach(hl_surface, b->buffer, 0, 0);
-    wl_surface_damage_buffer(hl_surface, 0, 0, hl_w, hl_h);
+    wl_surface_damage_buffer(hl_surface, 0, 0, surf_w, surf_h);
     wl_surface_commit(hl_surface);
     hl_last_draw_ms = now;
     if (display) wl_display_flush(display);
@@ -951,10 +1010,8 @@ static void hl_layer_surface_configure(void *data,
                                        uint32_t serial, uint32_t width,
                                        uint32_t height) {
     (void)data;
-    (void)width;
-    (void)height;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
-    hl_configured = 1;
+    highlight_apply_configure(width, height);
 }
 
 static void hl_layer_surface_closed(void *data,
@@ -1003,6 +1060,8 @@ static int highlight_start(int x, int y, int w, int h, int grow_ms,
     hl_y = y;
     hl_w = w;
     hl_h = h;
+    hl_conf_w = w;
+    hl_conf_h = h;
     hl_grow_ms = grow_ms;
     hl_hold_ms = hold_ms;
     hl_fade_ms = fade_ms;
@@ -1065,7 +1124,7 @@ static const struct wl_registry_listener registry_listener = {
 };
 
 static void do_hide(int by_idle) {
-    highlight_cancel();
+    if (!by_idle) highlight_cancel();
     if (hidden) return;
     hidden = 1;
     idle_hidden = by_idle ? 1 : 0;
@@ -1784,6 +1843,7 @@ static int handle_command(int fd, char *line) {
         send_line(fd, "ok show\n");
     } else if (strcmp(line, "quit") == 0) {
         send_line(fd, "ok quit\n");
+        highlight_cancel();
         request_shutdown();
     } else if (strcmp(line, "pos") == 0) {
         char out[128];
