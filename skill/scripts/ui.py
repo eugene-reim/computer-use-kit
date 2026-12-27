@@ -1019,10 +1019,11 @@ def cmd_map(args, session):
             data = json.loads(res.stdout)
             ocr_els = element_map.ocr_elements(data, state)
             ocr_status = "on"
-        except (UIError, ValueError) as e:
+        except Exception as e:
             print("ui.py: warning: ocr unavailable: %s" % e,
                   file=sys.stderr)
             ocr_status = "unavailable"
+            ocr_els = []
 
     if not args.no_ax:
         try:
@@ -1108,7 +1109,8 @@ def cmd_click_map(args, session):
     index = args.index
     if index < 1 or index > len(elements):
         raise UIError(
-            "element %d out of range (1..%d)" % (index, len(elements)))
+            "element %d out of range (1..%d); run ui.py map first"
+            % (index, len(elements)))
     el = elements[index - 1]
     center = el.get("center") or {}
     px = float(center["px"])
