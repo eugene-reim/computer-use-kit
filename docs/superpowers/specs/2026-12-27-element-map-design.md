@@ -198,9 +198,11 @@ test screenshots, with these properties:
   resolution avoids resampling halos that bridge narrow gaps between adjacent
   controls or add inner edge rings.
 - 8-connected components on the edge mask, boxes mapped back to view pixels.
-  Nearby fragment components merge with a small gap, except that two boxes
-  already valid as standalone candidates never merge, so adjacent controls do
-  not chain into one box.
+  Connected components bridged by a tiny in-gap fragment are split at narrow
+  sparse gaps between dense control sides before merging. Nearby fragment
+  components merge with a small gap, except that two merge groups already
+  containing a valid standalone candidate never merge, so adjacent controls
+  (including rounded or anti-aliased ones) do not chain into one box.
 - Dedupe overlapping or concentric candidates, keeping the tighter box: a
   candidate is dropped when its overlap is at least 0.80 of the smaller box
   and the smaller area is at least 0.25 of the larger (comparable duplicates
