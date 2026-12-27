@@ -15,9 +15,9 @@ available language), --psm 11 (sparse text), --min-conf 30.
 Coordinates are in pixels of the source image; cx,cy are the box center.
 
 Default image for find (when --image is omitted): COMPUTER_USE_IMAGE if set,
-else the last ui.py shot recorded for OPENCODE_SESSION_ID in
-/tmp/opencode/computer-use/last-ui-<sha256[:16]>.json, else the newest .jpg
-or .png directly under /tmp/opencode/computer-use/.
+else the last ui.py shot recorded for OPENCODE_SESSION_ID (or default-session
+when unset) in /tmp/opencode/computer-use/last-ui-<sha256[:16]>.json, else the
+newest .jpg or .png directly under /tmp/opencode/computer-use/.
 
 find semantics:
   Case-insensitive exact match first (word exact, or line exact for a multiword
@@ -563,19 +563,19 @@ def resolve_find_image(args):
     env_image = os.environ.get("COMPUTER_USE_IMAGE")
     if env_image:
         return Path(env_image), "COMPUTER_USE_IMAGE"
-    session = os.environ.get("OPENCODE_SESSION_ID")
-    if session:
-        state = session_state_path(session)
-        try:
-            data = json.loads(state.read_text())
-        except (OSError, ValueError):
-            data = None
-        if isinstance(data, dict):
-            value = data.get("path")
-            if isinstance(value, str) and value:
-                candidate = Path(value)
-                if candidate.is_file():
-                    return candidate, "session last-ui state"
+    session = (
+        os.environ.get("OPENCODE_SESSION_ID") or "default-session")
+    state = session_state_path(session)
+    try:
+        data = json.loads(state.read_text())
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        value = data.get("path")
+        if isinstance(value, str) and value:
+            candidate = Path(value)
+            if candidate.is_file():
+                return candidate, "session last-ui state"
     newest = newest_image()
     if newest is not None:
         return newest, "newest image in %s" % WORK_DIR

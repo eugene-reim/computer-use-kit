@@ -163,8 +163,11 @@ alone when the UI change must also be verified with a screenshot.
   (`start`, `status`, `list`, `env`, `run`, `stop`, internal `_bootstrap`).
   State lives under `/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/`
   (mode 0700) with `session.json`, `env.json` (mode 0600), private
-  `run`/`config`/`cache`/`state`/`data`/`logs`; per-session locks live outside
-  the session directory under `.locks/`. `start` is idempotent and reuses a
+  `run`/`config`/`cache`/`state`/`data`/`logs`; the exported
+  `XDG_RUNTIME_DIR` is a short `/tmp/opencode/v<digest8>` symlink to the
+  session's `run` directory so socket paths stay within the Unix limit;
+  per-session locks live outside the session directory under `.locks/`.
+  `start` is idempotent and reuses a
   live session; `status` exits 0 only when live; `run` requires a live session
   and returns the child's exit status; `stop` is idempotent and terminates
   only verified owned/recorded and exact-marker processes. It starts headless

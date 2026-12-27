@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from PIL import Image
@@ -2844,6 +2845,22 @@ class StateNamespaceTests(unittest.TestCase):
             self.assertEqual(ui.state_path(session), virtual_path)
             self.assertEqual(ocr.session_state_path(session), virtual_path)
         self.assertNotEqual(virtual_path, real_path)
+
+    def test_ocr_resolve_find_image_uses_default_session_state(self):
+        digest = hashlib.sha256(b"default-session").hexdigest()[:16]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            image = work / "shot.jpg"
+            image.write_bytes(b"image")
+            state = work / ("last-ui-%s.json" % digest)
+            state.write_text(
+                json.dumps({"path": str(image)}), encoding="utf-8")
+            with mock.patch.object(ocr, "WORK_DIR", work), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                path, source = ocr.resolve_find_image(
+                    SimpleNamespace(image=None))
+        self.assertEqual(path, image)
+        self.assertEqual(source, "session last-ui state")
 
 
 class UiDaemonCommandTests(unittest.TestCase):

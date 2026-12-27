@@ -31,7 +31,7 @@ accept `--session ID` (default `OPENCODE_SESSION_ID`, then `default-session`);
 
 ```
 vsession.py start              # idempotent; reuses a live session (reused=1)
-vsession.py status             # exit 0 only when live, 1 when absent/stale
+vsession.py status             # exit 0 only when live, 1 when not live (absent/stale/failed/starting/corrupt)
 vsession.py list               # known sessions; only to find own leftovers
 vsession.py env                # live session only; shell export lines
 vsession.py env --json
@@ -43,13 +43,17 @@ vsession.py stop               # idempotent; stops owned processes, removes stat
 display=... pid=... state_dir=...` (plus `reused=1` when reusing a live
 session). `status` prints `vsession=<session> state=<status> state_dir=...
 pid=... wayland=... display=...` (exit 0 only when `state=running`, 1 when
-absent or stale); `list` prints one `session=... state=... size=...
-state_dir=...` line per known session. Session state lives under
+not running: `absent`, `stale`, `failed`, `starting` or `corrupt`); `list`
+prints one `session=... state=... size=... state_dir=...` line per known
+session. Session state lives under
 `/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/` (mode 0700) with
 `session.json`, `env.json` (mode 0600), private `run/`, `config/`, `cache/`,
-`state/`, `data/` and `logs/` (for example `logs/kwin.log`). Per-session locks
-live separately under `.locks/` so concurrent manager calls serialize without
-deleting an active lock.
+`state/`, `data/` and `logs/` (for example `logs/kwin.log`). The exported
+`XDG_RUNTIME_DIR` is a short `/tmp/opencode/v<digest8>` symlink to the
+session's `run/` directory so Wayland, KWin, AT-SPI and overlay socket paths
+stay within the Unix socket path limit. Per-session locks live separately under
+`.locks/` so concurrent manager calls serialize without deleting an active
+lock.
 
 Rules:
 
@@ -369,8 +373,9 @@ given.
   `DBUS_SESSION_BUS_ADDRESS`. Read them from `/proc/<plasmashell-pid>/environ`
   when launching a GUI app from shell.
 - Python entry points (`ui.py`, `shot.py`/`look.py`, `cursorctl.py`,
-  `vsession.py`, `doctor.py`, `ax.py`, `ukey.py`, `ocr.py`) resolve the target
-  through `session_env.py` at `main()` start. Precedence is an explicit
+  `doctor.py`, `ax.py`, `ukey.py`, `ocr.py`) resolve the target through
+  `session_env.py` at `main()` start; `vsession.py` manages session state
+  directly rather than through that resolver. Precedence is an explicit
   `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`), then the
   `COMPUTER_USE_VIRTUAL_SESSION=<id>` marker, then auto discovery of a live
   virtual session for the current session, then the existing real-desktop
@@ -625,8 +630,9 @@ crop, view size, scale and mapping) and writes a compact image.
 - `shot.py changed XID` - capture the window and diff against the last capture
   for that XID. Prints `changed=no` (do not read anything) or writes a padded
   crop of only the changed region (`changed=large` falls back to a scaled full
-  view). Baseline state is kept per window ID under
-  `/tmp/opencode/computer-use/state/`.
+  view). Baseline state is kept per window ID as
+  `/tmp/opencode/computer-use/state/win-<xid>.png` (a virtual session adds its
+  state namespace suffix so real and virtual baselines stay separate).
 - `shot.py changed desktop` - same diff flow for the full desktop with baseline
   `/tmp/opencode/computer-use/state/desktop.png` (a virtual session adds its
   state namespace suffix so real and virtual baselines stay separate); no
@@ -891,7 +897,7 @@ ocr.py find "Save" --image <printed-path>
 ocr.py image <printed-path>
 ocr.py find "Save" --image <printed-path> --index 0
 
-# environment self-check (auto-discovers session env; needs plasmashell or env)
+# environment self-check (resolves virtual session or real session env)
 doctor.py
 
 # silent X11/Xwayland controls and window metadata

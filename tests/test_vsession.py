@@ -67,10 +67,15 @@ class FakeOps:
         self.owned = set()
         self.markers = set()
         self.start_times = {}
+        self.cmdlines = {}
         self.signals = []
 
-    def register(self, pid, owned=True, marker=True, start_time=None):
+    def register(self, pid, owned=True, marker=True, start_time=None,
+                 cmdline=None):
         self.start_times[pid] = start_time or ("st%d" % pid)
+        if cmdline is None:
+            cmdline = ["app"]
+        self.cmdlines[pid] = [str(item) for item in cmdline]
         if owned:
             self.owned.add(pid)
         if marker:
@@ -95,7 +100,7 @@ class FakeOps:
         return sorted(pid for pid in self.markers if pid not in exclude)
 
     def proc_cmdline(self, pid, *args, **kwargs):
-        return []
+        return list(self.cmdlines.get(pid, []))
 
     def kill(self, pid, sig):
         self.signals.append((pid, int(sig)))
@@ -139,7 +144,7 @@ class FakeSpawner:
                 self.observed_states.append(None)
         pid = self.pid
         self.pid += 1
-        self.ops.register(pid, owned=True, marker=True)
+        self.ops.register(pid, owned=True, marker=True, cmdline=cmd)
         if cmd[0] == self.bins.values["dbus"]:
             for arg in cmd:
                 if arg.startswith("--address=unix:path="):
@@ -583,6 +588,117 @@ class RuntimeAliasTests(FakeProcTestCase):
 
 
 class StartSessionTests(FakeProcTestCase):
+    def test_start_does_not_reuse_running_record_with_incomplete_readiness(self):
+        root = self.base / "halfroot"
+        bins = FakeBins()
+        ops = FakeOps()
+        ops.register(
+            4004, owned=True, marker=True, start_time="st4004",
+            cmdline=["kwin_wayland"])
+        self._install_ops(ops)
+        state_dir = self.write_session(
+            "half-sess",
+            {
+                "version": 1,
+                "session": "half-sess",
+                "state": "running",
+                "created": 1.0,
+                "width": 1024,
+                "height": 768,
+                "paths": {},
+                "processes": [{
+                    "role": "kwin", "pid": 4004,
+                    "start_time": "st4004", "cmd": ["kwin_wayland"],
+                }],
+                "ready": {key: False for key in READY_KEYS},
+            },
+            dict(ENV_DEFAULTS, WAYLAND_DISPLAY="wayland-4", DISPLAY=":4"),
+            root=root,
+        )
+        spawner = FakeSpawner(bins, ops, session_dir=state_dir)
+        runner = FakeRunner()
+        probe_ok = {key: True for key in READY_KEYS}
+        with mock.patch.object(vsession, "STATE_ROOT", root), \
+                mock.patch.object(
+                    vsession, "_require_binaries",
+                    return_value=bins.values), \
+                mock.patch.object(
+                    vsession.subprocess, "Popen", side_effect=spawner), \
+                mock.patch.object(
+                    vsession.subprocess, "run", side_effect=runner), \
+                mock.patch.object(
+                    vsession, "probe_readiness", return_value=probe_ok), \
+                mock.patch.object(vsession.os, "kill", side_effect=ops.kill):
+            result = vsession.start_session("half-sess", root=root)
+        self.assertFalse(result["reused"])
+        self.assertEqual(result["state"], "running")
+        self.assertIn((4004, signal.SIGTERM), ops.signals)
+        final_record = json.loads(
+            (state_dir / "session.json").read_text(encoding="utf-8"))
+        self.assertEqual(final_record["state"], "running")
+        self.assertTrue(all(final_record["ready"].values()))
+        self.assertNotIn(
+            4004, [entry["pid"] for entry in final_record["processes"]])
+
+    def test_start_signal_interrupt_writes_failed_and_cleans_up(self):
+        bins = FakeBins()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                root = self.base / ("term-root-%d" % int(sig))
+                session = "term-sess-%d" % int(sig)
+                ops = FakeOps()
+                self._install_ops(ops)
+                state_dir = vsession_lib.session_dir(session, root)
+                spawner = FakeSpawner(bins, ops, session_dir=state_dir)
+                spawner.pid = 6201 + int(sig)
+                runner = FakeRunner()
+                original_handler = signal.getsignal(sig)
+
+                def terminating_probe(*args, **kwargs):
+                    handler = signal.getsignal(sig)
+                    self.assertNotEqual(handler, signal.SIG_DFL)
+                    handler(sig, None)
+                    raise AssertionError("signal handler did not interrupt")
+
+                with mock.patch.object(vsession, "STATE_ROOT", root), \
+                        mock.patch.object(
+                            vsession, "_require_binaries",
+                            return_value=bins.values), \
+                        mock.patch.object(
+                            vsession.subprocess, "Popen",
+                            side_effect=spawner), \
+                        mock.patch.object(
+                            vsession.subprocess, "run",
+                            side_effect=runner), \
+                        mock.patch.object(
+                            vsession, "probe_readiness",
+                            side_effect=terminating_probe), \
+                        mock.patch.object(
+                            vsession.os, "kill", side_effect=ops.kill):
+                    with self.assertRaises(SystemExit) as cm:
+                        vsession.start_session(session, root=root)
+                self.assertEqual(cm.exception.code, 128 + int(sig))
+                self.assertEqual(signal.getsignal(sig), original_handler)
+                record = json.loads(
+                    (state_dir / "session.json").read_text(encoding="utf-8"))
+                self.assertEqual(record["state"], "failed")
+                self.assertTrue(record["error"])
+                self.assertFalse(all(record["ready"].values()))
+                self.assertEqual(
+                    vsession_lib.session_status(session, root), "failed")
+                spawned = {entry["pid"] for entry in record["processes"]}
+                signaled = {pid for pid, _ in ops.signals}
+                self.assertEqual(signaled, spawned)
+                self.assertTrue(all(
+                    sig_value == signal.SIGTERM
+                    for _, sig_value in ops.signals))
+                self.assertTrue((state_dir / "logs" / "kwin.log").exists())
+                self.assertTrue((state_dir / "env.json").exists())
+                self.assertFalse(
+                    (state_dir / "run" / "bootstrap.sh").exists())
+                self.assertFalse(os.path.lexists(
+                    vsession.runtime_alias(session)))
+
     def _install_ops(self, ops):
         p1 = mock.patch.object(
             vsession_lib, "proc_start_time",
@@ -672,7 +788,8 @@ class StartSessionTests(FakeProcTestCase):
         (clean_dir / "logs" / "kwin.log").write_text(
             "old-log-content\n", encoding="utf-8")
         ops = FakeOps()
-        ops.register(4002, owned=True, marker=True, start_time="st4002")
+        ops.register(4002, owned=True, marker=True, start_time="st4002",
+                     cmdline=["kwin_wayland"])
         self._install_ops(ops)
         spawner = FakeSpawner(bins, ops, session_dir=clean_dir)
         runner = FakeRunner()
@@ -978,6 +1095,9 @@ class StatusListEnvRunTests(FakeProcTestCase):
                 "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/alpha/run/bus",
                 "AT_SPI_BUS_ADDRESS": "unix:path=/tmp/alpha/atspi",
                 "XDG_CONFIG_HOME": "/tmp/alpha/config",
+                "XDG_CACHE_HOME": "/tmp/alpha/cache",
+                "XDG_STATE_HOME": "/tmp/alpha/state",
+                "XDG_DATA_HOME": "/tmp/alpha/data",
             },
             root=root,
         )
@@ -1117,6 +1237,9 @@ class StatusListEnvRunTests(FakeProcTestCase):
                     "unix:path=/tmp/alpha/run/bus",
                 "AT_SPI_BUS_ADDRESS": "unix:path=/tmp/alpha/atspi",
                 "XDG_CONFIG_HOME": "/tmp/alpha/config",
+                "XDG_CACHE_HOME": "/tmp/alpha/cache",
+                "XDG_STATE_HOME": "/tmp/alpha/state",
+                "XDG_DATA_HOME": "/tmp/alpha/data",
                 vsession_lib.MARKER: "alpha",
             }
             code, out, err = run_cli(["env", "--session", "alpha"])
@@ -1474,6 +1597,72 @@ class StopSessionTests(FakeProcTestCase):
         self.assertFalse(state_dir.exists())
 
 
+    def test_stop_skips_recorded_process_with_mismatched_command_or_missing_marker(self):
+        root = self.base / "guardroot"
+        session = "guard-sess"
+        marker = ("%s=%s" % (vsession_lib.MARKER, session)).encode("utf-8")
+        self.add_proc(
+            611, comm="kwin_wayland", starttime="61100", ppid=1,
+            cmdline=["/usr/bin/kwin_wayland", "--virtual"],
+            environ=marker + b"\0")
+        self.add_proc(
+            612, comm="dbus-daemon", starttime="61200", ppid=1,
+            cmdline=["/usr/bin/dbus-daemon", "--session"],
+            environ=marker + b"\0")
+        self.add_proc(
+            613, comm="at-spi-bus-laun", starttime="61300", ppid=1,
+            cmdline=["/usr/libexec/at-spi-bus-launcher",
+                     "--launch-immediately"],
+            environ=b"OTHER=1\0")
+        state_dir = self.write_session(
+            session,
+            {
+                "version": 1,
+                "session": session,
+                "state": "running",
+                "created": 1.0,
+                "width": 800,
+                "height": 600,
+                "paths": {},
+                "processes": [
+                    {
+                        "role": "kwin", "pid": 611,
+                        "start_time": "61100",
+                        "cmd": ["/usr/bin/kwin_wayland", "--virtual"],
+                    },
+                    {
+                        "role": "dbus", "pid": 612,
+                        "start_time": "61200",
+                        "cmd": ["/usr/bin/other-dbus", "--session"],
+                    },
+                    {
+                        "role": "atspi", "pid": 613,
+                        "start_time": "61300",
+                        "cmd": ["/usr/libexec/at-spi-bus-launcher",
+                                "--launch-immediately"],
+                    },
+                ],
+                "ready": {key: True for key in READY_KEYS},
+            },
+            dict(ENV_DEFAULTS, WAYLAND_DISPLAY="wayland-8", DISPLAY=":8"),
+            root=root,
+        )
+        self.install_fake_proc()
+        signals = []
+
+        def fake_kill(pid, sig):
+            signals.append((pid, int(sig)))
+            if sig in (signal.SIGTERM, signal.SIGKILL):
+                shutil.rmtree(self.proc / str(pid), ignore_errors=True)
+
+        with mock.patch.object(vsession.os, "kill", side_effect=fake_kill):
+            result = vsession.stop_session(
+                session, root=root, grace=0.05)
+        self.assertEqual(result, "stopped")
+        self.assertEqual(signals, [(611, signal.SIGTERM)])
+        self.assertFalse(state_dir.exists())
+
+
 class ReadinessProbeTests(FakeProcTestCase):
     def test_probe_readiness_runs_all_checks_and_accepts_private_env(self):
         runtime = self.base / "probe-run"
@@ -1503,12 +1692,12 @@ class ReadinessProbeTests(FakeProcTestCase):
             if "ListNames" in joined:
                 return subprocess.CompletedProcess(
                     cmd, 0, "['org.kde.KWin']\n", "")
+            if "-c" in cmd and "cmd_apps" in joined:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "no accessible applications\n", "")
             if "-c" in cmd:
                 return subprocess.CompletedProcess(
                     cmd, 0, "size=800x600\n", "")
-            if "apps" in cmd:
-                return subprocess.CompletedProcess(
-                    cmd, 0, "no accessible applications\n", "")
             raise AssertionError("unexpected command: %r" % (cmd,))
 
         with mock.patch.object(
@@ -1520,11 +1709,19 @@ class ReadinessProbeTests(FakeProcTestCase):
                 env, timeout=1.0, kwin_proc=_process(1))
         self.assertEqual(result, {key: True for key in READY_KEYS})
         capture_calls = [
-            kwargs for cmd, kwargs in calls if "-c" in cmd
+            kwargs for cmd, kwargs in calls
+            if "-c" in cmd and "shot._capture_workspace_raw" in " ".join(cmd)
         ]
         self.assertEqual(len(capture_calls), 1)
         pythonpath = capture_calls[0]["env"]["PYTHONPATH"]
         self.assertTrue(pythonpath.startswith(
+            str(ROOT / "skill" / "scripts")))
+        atspi_calls = [
+            kwargs for cmd, kwargs in calls
+            if "-c" in cmd and "cmd_apps" in " ".join(cmd)
+        ]
+        self.assertEqual(len(atspi_calls), 1)
+        self.assertTrue(atspi_calls[0]["env"]["PYTHONPATH"].startswith(
             str(ROOT / "skill" / "scripts")))
         for cmd, kwargs in calls:
             self.assertEqual(

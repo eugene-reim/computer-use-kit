@@ -455,8 +455,10 @@ COMPUTER_USE_TARGET=real ./ui.py shot
   `_bootstrap`). State lives under
   `/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/` (mode 0700) with
   `session.json`, `env.json` (mode 0600), private `run/`, `config/`, `cache/`,
-  `state/`, `data/` and `logs/`; per-session locks live separately under
-  `.locks/`. Starts private `dbus-daemon` and headless
+  `state/`, `data/` and `logs/`; the exported `XDG_RUNTIME_DIR` is a short
+  `/tmp/opencode/v<digest8>` symlink to that session's `run/` directory so
+  socket paths stay within the Unix socket path limit; per-session locks live
+  separately under `.locks/`. Starts private `dbus-daemon` and headless
   `kwin_wayland --virtual --xwayland`, merges bootstrap display values into
   `env.json`, validates readiness, and stops only verified owned/recorded and
   exact `COMPUTER_USE_VIRTUAL_SESSION` marker processes. `start` is idempotent
@@ -576,8 +578,9 @@ COMPUTER_USE_TARGET=real ./ui.py shot
   tests, capture the user's original pointer and layout beforehand and restore
   them manually during cleanup.
 - **Session environment and target resolution.** Python entry points (`ui.py`,
-  `shot.py`, `look.py`, `cursorctl.py`, `vsession.py`, `doctor.py`, `ax.py`,
-  `ukey.py`, `ocr.py`) resolve the target at `main()` start with precedence:
+  `shot.py`, `look.py`, `cursorctl.py`, `doctor.py`, `ax.py`, `ukey.py`,
+  `ocr.py`) resolve the target at `main()` start; `vsession.py` manages
+  session state directly rather than through `session_env.py`. Precedence:
   explicit `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`), then the
   `COMPUTER_USE_VIRTUAL_SESSION` marker, then a live virtual session for the
   current session, then real-desktop fallback. `COMPUTER_USE_TARGET=real`

@@ -35,6 +35,15 @@ PRIVATE_XDG_KEYS = (
     "XDG_STATE_HOME",
     "XDG_DATA_HOME",
 )
+LIVE_ENV_KEYS = REQUIRED_ENV_KEYS + PRIVATE_XDG_KEYS
+READY_KEYS = (
+    "wayland_socket",
+    "wayland_protocols",
+    "x11",
+    "screenshot2",
+    "capture",
+    "atspi",
+)
 
 
 class VirtualSessionError(RuntimeError):
@@ -192,7 +201,7 @@ def _read_env_json(session, root):
 def _required_env_ok(data):
     if not isinstance(data, dict):
         return False
-    for key in REQUIRED_ENV_KEYS:
+    for key in LIVE_ENV_KEYS:
         value = data.get(key)
         if not isinstance(value, str) or not value:
             return False
@@ -268,8 +277,20 @@ def _kwin_entries(record):
     ]
 
 
+def session_ready(record):
+    if not isinstance(record, dict):
+        return False
+    ready = record.get("ready")
+    if not isinstance(ready, dict):
+        return False
+    for key in READY_KEYS:
+        if ready.get(key) is not True:
+            return False
+    return True
+
+
 def session_status(session, root=STATE_ROOT, proc_root=Path("/proc"),
-                   uid=None):
+                   uid=None, require_ready=True):
     state_path = session_dir(session, root)
     if not state_path.is_dir():
         return "absent"
@@ -281,6 +302,8 @@ def session_status(session, root=STATE_ROOT, proc_root=Path("/proc"),
         return state
     if state != "running":
         return "corrupt"
+    if require_ready and not session_ready(record):
+        return "stale"
     kwin_entries = _kwin_entries(record)
     if not kwin_entries or not any(
             _kwin_owned(entry, proc_root, uid) for entry in kwin_entries):
@@ -312,7 +335,7 @@ def load_virtual_env(session, root=STATE_ROOT, proc_root=Path("/proc"),
             "virtual session %s env.json is invalid: %s; %s"
             % (session, env_path, paths_text))
     missing = [
-        key for key in REQUIRED_ENV_KEYS
+        key for key in LIVE_ENV_KEYS
         if not isinstance(data.get(key), str) or not data.get(key)
     ]
     if missing:

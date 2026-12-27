@@ -18,6 +18,7 @@ from pathlib import Path
 import vsession_lib
 from vsession_lib import (
     MARKER,
+    READY_KEYS,
     STATE_ROOT,
     VIRTUAL_ENV_KEYS,
     VirtualSessionError,
@@ -39,14 +40,28 @@ DEFAULT_WIDTH = 1920
 DEFAULT_HEIGHT = 1080
 START_TIMEOUT = 15.0
 
-READY_KEYS = (
-    "wayland_socket",
-    "wayland_protocols",
-    "x11",
-    "screenshot2",
-    "capture",
-    "atspi",
-)
+
+@contextlib.contextmanager
+def _start_signal_handlers():
+    previous = {}
+
+    def interrupt(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, interrupt)
+        except (OSError, ValueError):
+            previous.pop(sig, None)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
 
 
 def _print_error(message):
@@ -600,7 +615,8 @@ def probe_readiness(env, timeout=15.0, kwin_proc=None, root=STATE_ROOT):
             poll = getattr(kwin_proc, "poll", None)
             if poll is not None and poll() is not None:
                 break
-        if session and vsession_lib.session_status(session, root) == "stale":
+        if session and vsession_lib.session_status(
+                session, root, require_ready=False) == "stale":
             break
         if not results["wayland_socket"] and runtime and wayland:
             try:
@@ -659,9 +675,14 @@ def probe_readiness(env, timeout=15.0, kwin_proc=None, root=STATE_ROOT):
                     res is not None and res.returncode == 0
                     and (res.stdout or "").strip().startswith("size="))
             if not results["atspi"]:
+                atspi_env = dict(env)
+                existing = atspi_env.get("PYTHONPATH")
+                atspi_env["PYTHONPATH"] = str(SCRIPT_DIR) + (
+                    (os.pathsep + existing) if existing else "")
+                code = "import ax; ax.cmd_apps(None)"
                 res = _run_quiet(
-                    [sys.executable, str(AX_SCRIPT), "apps"],
-                    env, probe_timeout)
+                    [sys.executable, "-c", code],
+                    atspi_env, probe_timeout)
                 if res is not None and res.returncode == 0:
                     stderr = res.stderr or ""
                     results["atspi"] = (
@@ -673,7 +694,8 @@ def probe_readiness(env, timeout=15.0, kwin_proc=None, root=STATE_ROOT):
             poll = getattr(kwin_proc, "poll", None)
             if poll is not None and poll() is not None:
                 break
-        if session and vsession_lib.session_status(session, root) == "stale":
+        if session and vsession_lib.session_status(
+                session, root, require_ready=False) == "stale":
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -702,8 +724,10 @@ def _candidate_owned(pid, info, session, excluded):
         return False
     if not vsession_lib.pid_owned(pid, start_time):
         return False
-    if not info.get("recorded"):
-        if not vsession_lib.proc_has_marker(pid, session):
+    if not vsession_lib.proc_has_marker(pid, session):
+        return False
+    if info.get("recorded"):
+        if not vsession_lib._command_matches(pid, info, Path("/proc")):
             return False
     return True
 
@@ -730,6 +754,7 @@ def _collect_candidates(session, record, excluded):
                 candidates[pid] = {
                     "start_time": start_time,
                     "recorded": True,
+                    "cmd": entry.get("cmd"),
                 }
     for pid in vsession_lib.owned_session_pids(
             session, exclude=sorted(excluded)):
@@ -827,6 +852,11 @@ def _record_kwin_pid(record):
 def _reused_result(session, root):
     base = vsession_lib.session_dir(session, root)
     record = vsession_lib.read_session_record(session, root) or {}
+    if not vsession_lib.session_ready(record):
+        paths_text = vsession_lib._state_paths_text(session, root, record)
+        raise VirtualSessionError(
+            "virtual session %s is not ready (incomplete readiness); %s"
+            % (session, paths_text))
     env = vsession_lib.load_virtual_env(session, root=root)
     width = record.get("width")
     height = record.get("height")
@@ -980,43 +1010,47 @@ def _fail_start(session, root, record, exc):
 def start_session(session, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
                   root=STATE_ROOT):
     _validate_dimensions(width, height)
-    with session_lock(session, root=root):
-        status = vsession_lib.session_status(session, root)
-        if status == "running":
-            return _reused_result(session, root)
-        bins = _require_binaries()
-        base = vsession_lib.session_dir(session, root)
-        if status != "absent" or base.exists():
-            _stop_owned_locked(
-                session, root, grace=1.0, remove_dir=True)
-        dirs = _create_session_dirs(session, root)
-        try:
-            dirs["runtime"] = _ensure_runtime_alias(
-                session, dirs["run"])
-        except Exception:
-            shutil.rmtree(dirs["dir"], ignore_errors=True)
-            raise
-        paths = _paths_dict(dirs)
-        record = {
-            "version": 1,
-            "session": session,
-            "state": "starting",
-            "created": time.time(),
-            "width": width,
-            "height": height,
-            "paths": paths,
-            "processes": [],
-            "ready": {key: False for key in READY_KEYS},
-        }
-        _save_record(session, root, record)
-        try:
-            return _launch_session(
-                session, root, dirs, paths, record, bins, width, height)
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                _record_failed_start(session, root, record, exc)
+    with _start_signal_handlers():
+        with session_lock(session, root=root):
+            status = vsession_lib.session_status(session, root)
+            if status == "running":
+                record = vsession_lib.read_session_record(session, root)
+                if vsession_lib.session_ready(record):
+                    return _reused_result(session, root)
+                status = "stale"
+            bins = _require_binaries()
+            base = vsession_lib.session_dir(session, root)
+            if status != "absent" or base.exists():
+                _stop_owned_locked(
+                    session, root, grace=1.0, remove_dir=True)
+            dirs = _create_session_dirs(session, root)
+            try:
+                dirs["runtime"] = _ensure_runtime_alias(
+                    session, dirs["run"])
+            except Exception:
+                shutil.rmtree(dirs["dir"], ignore_errors=True)
                 raise
-            _fail_start(session, root, record, exc)
+            paths = _paths_dict(dirs)
+            record = {
+                "version": 1,
+                "session": session,
+                "state": "starting",
+                "created": time.time(),
+                "width": width,
+                "height": height,
+                "paths": paths,
+                "processes": [],
+                "ready": {key: False for key in READY_KEYS},
+            }
+            _save_record(session, root, record)
+            try:
+                return _launch_session(
+                    session, root, dirs, paths, record, bins, width, height)
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    _record_failed_start(session, root, record, exc)
+                    raise
+                _fail_start(session, root, record, exc)
 
 
 def build_run_env(session, root=STATE_ROOT, base_env=None):

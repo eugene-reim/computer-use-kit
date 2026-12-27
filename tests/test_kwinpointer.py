@@ -632,6 +632,14 @@ class KwinpointerTests(unittest.TestCase):
             "keys harness failed: %s%s" % (run.stdout, run.stderr))
         self.assertIn("rc=0 events=" + events, run.stderr)
 
+    def _action_env(self, virtual):
+        env = os.environ.copy()
+        if virtual:
+            env["COMPUTER_USE_VIRTUAL_SESSION"] = "test-session"
+        else:
+            env.pop("COMPUTER_USE_VIRTUAL_SESSION", None)
+        return env
+
     def test_click_primes_pointer_before_button(self):
         expected_events = (
             "R;R;M0,0;F;R;U30000;"
@@ -639,7 +647,8 @@ class KwinpointerTests(unittest.TestCase):
         )
         run = subprocess.run(
             [str(self.action_harness), "click", "272"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=15,
+            env=self._action_env(True))
         self.assertEqual(
             run.returncode, 0,
             "click action harness failed: %s%s"
@@ -653,12 +662,56 @@ class KwinpointerTests(unittest.TestCase):
         )
         run = subprocess.run(
             [str(self.action_harness), "scroll", "3", "0"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=15,
+            env=self._action_env(True))
         self.assertEqual(
             run.returncode, 0,
             "scroll action harness failed: %s%s"
             % (run.stdout, run.stderr))
         self.assertIn("rc=0 events=" + expected_events, run.stderr)
+
+    def test_click_and_scroll_do_not_prime_pointer_in_real_mode(self):
+        cases = (
+            (("click", "272"),
+             "R;R;B272D;F;R;U60000;B272U;F;R;U90000;R;"),
+            (("scroll", "3", "0"), "R;R;A0=30.0;F;R;"),
+        )
+        for args, expected_events in cases:
+            with self.subTest(args=args):
+                run = subprocess.run(
+                    [str(self.action_harness)] + list(args),
+                    capture_output=True, text=True, timeout=15,
+                    env=self._action_env(False))
+                self.assertEqual(
+                    run.returncode, 0,
+                    "action harness failed: %s%s"
+                    % (run.stdout, run.stderr))
+                self.assertIn(
+                    "rc=0 events=" + expected_events, run.stderr)
+
+    def test_down_and_up_prime_only_in_virtual_mode(self):
+        cases = (
+            (True, ("down", "272"),
+             "R;R;M0,0;F;R;U30000;B272D;F;R;R;"),
+            (True, ("up", "272"),
+             "R;R;M0,0;F;R;U30000;B272U;F;R;R;"),
+            (False, ("down", "272"),
+             "R;R;B272D;F;R;R;"),
+            (False, ("up", "272"),
+             "R;R;B272U;F;R;R;"),
+        )
+        for virtual, args, expected_events in cases:
+            with self.subTest(virtual=virtual, args=args):
+                run = subprocess.run(
+                    [str(self.action_harness)] + list(args),
+                    capture_output=True, text=True, timeout=15,
+                    env=self._action_env(virtual))
+                self.assertEqual(
+                    run.returncode, 0,
+                    "action harness failed: %s%s"
+                    % (run.stdout, run.stderr))
+                self.assertIn(
+                    "rc=0 events=" + expected_events, run.stderr)
 
     def test_flush_treats_eagain_as_nonfatal(self):
         run = subprocess.run(

@@ -287,6 +287,9 @@ class VirtualSessionEnvTests(FakeProcTestCase):
                 "start_time": start_time,
                 "cmd": "kwin_wayland",
             }]
+            record["ready"] = {
+                key: True for key in vsession_lib.READY_KEYS
+            }
         (directory / "session.json").write_text(
             json.dumps(record), encoding="utf-8")
         if write_env:

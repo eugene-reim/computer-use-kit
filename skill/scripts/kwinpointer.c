@@ -94,6 +94,11 @@ static int move_abs(double x, double y) {
     return flush_display();
 }
 
+static int virtual_session_active(void) {
+    const char *marker = getenv("COMPUTER_USE_VIRTUAL_SESSION");
+    return marker != NULL && marker[0] != '\0';
+}
+
 /*
  * Establish pointer focus in the action connection before sending button or
  * axis events. In a headless virtual KWin session there may be no other
@@ -102,8 +107,10 @@ static int move_abs(double x, double y) {
  * Re-adding the capability and sending a zero-delta motion lets the focused
  * client bind a new wl_pointer; the short settle matches drag's pre-press
  * delay so button/axis events are not dropped before that bind arrives.
+ * Real-desktop actions keep their existing behavior and latency.
  */
 static int prime_pointer_before_action(void) {
+    if (!virtual_session_active()) return 0;
     org_kde_kwin_fake_input_pointer_motion(fake_input, 0, 0);
     if (flush_display() != 0) return 1;
     if (wl_display_roundtrip(wdisplay) < 0) return 1;
@@ -496,9 +503,11 @@ int main(int argc, char **argv) {
             usleep(90000);
         }
     } else if (strcmp(argv[1], "down") == 0) {
+        if (prime_pointer_before_action() != 0) return 1;
         press_button(argc >= 3 ? atoi(argv[2]) : 272, 1);
         wl_display_roundtrip(wdisplay);
     } else if (strcmp(argv[1], "up") == 0) {
+        if (prime_pointer_before_action() != 0) return 1;
         press_button(argc >= 3 ? atoi(argv[2]) : 272, 0);
         wl_display_roundtrip(wdisplay);
     } else {

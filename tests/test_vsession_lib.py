@@ -13,6 +13,15 @@ sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 import session_env
 import vsession_lib
 
+READY_KEYS = (
+    "wayland_socket",
+    "wayland_protocols",
+    "x11",
+    "screenshot2",
+    "capture",
+    "atspi",
+)
+
 
 def _stat_text(pid, comm, state, ppid, starttime):
     fields = [state, str(ppid)] + ["0"] * 17 + [str(starttime)]
@@ -125,11 +134,17 @@ class SessionStatusTests(FakeProcMixin, unittest.TestCase):
         "DISPLAY": ":91",
         "XDG_RUNTIME_DIR": "/tmp/run",
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/run/bus",
+        "XDG_CONFIG_HOME": "/tmp/run/config",
+        "XDG_CACHE_HOME": "/tmp/run/cache",
+        "XDG_STATE_HOME": "/tmp/run/state",
+        "XDG_DATA_HOME": "/tmp/run/data",
     }
 
     def running_record(self, session, kwin_pid=300, start_time="12345",
-                       cmd="kwin_wayland"):
+                       cmd="kwin_wayland", ready=None):
         directory = vsession_lib.session_dir(session, self.root)
+        if ready is None:
+            ready = {key: True for key in READY_KEYS}
         return {
             "version": 1,
             "session": session,
@@ -143,7 +158,7 @@ class SessionStatusTests(FakeProcMixin, unittest.TestCase):
                 {"role": "kwin", "pid": kwin_pid,
                  "start_time": start_time, "cmd": cmd},
             ],
-            "ready": {},
+            "ready": ready,
         }
 
     def test_session_status_classifies_absent_corrupt_failed_starting_stale_running(self):
@@ -215,6 +230,16 @@ class SessionStatusTests(FakeProcMixin, unittest.TestCase):
                 "mismatch-cmd", self.root, self.proc, self.uid),
             "stale")
         self.write_session(
+            "incomplete-ready",
+            self.running_record(
+                "incomplete-ready",
+                ready={"wayland_socket": True, "x11": True}),
+            dict(self.REQUIRED_ENV))
+        self.assertEqual(
+            vsession_lib.session_status(
+                "incomplete-ready", self.root, self.proc, self.uid),
+            "stale")
+        self.write_session(
             "missing-env", self.running_record("missing-env"))
         self.assertEqual(
             vsession_lib.session_status(
@@ -227,6 +252,14 @@ class SessionStatusTests(FakeProcMixin, unittest.TestCase):
         self.assertEqual(
             vsession_lib.session_status(
                 "partial-env", self.root, self.proc, self.uid),
+            "stale")
+        partial_xdg = dict(self.REQUIRED_ENV)
+        del partial_xdg["XDG_CACHE_HOME"]
+        self.write_session(
+            "partial-xdg", self.running_record("partial-xdg"), partial_xdg)
+        self.assertEqual(
+            vsession_lib.session_status(
+                "partial-xdg", self.root, self.proc, self.uid),
             "stale")
         self.write_session(
             "corrupt-env", self.running_record("corrupt-env"))
@@ -278,6 +311,21 @@ class SessionStatusTests(FakeProcMixin, unittest.TestCase):
             vsession_lib.load_virtual_env(
                 "env-missing", self.root, self.proc, self.uid)
         self.assertIn(str(log_path), str(cm.exception))
+
+        directory_xdg = self.write_session(
+            "env-missing-xdg", self.running_record("env-missing-xdg"))
+        partial_xdg = dict(self.REQUIRED_ENV)
+        del partial_xdg["XDG_DATA_HOME"]
+        (directory_xdg / "env.json").write_text(
+            json.dumps(partial_xdg), encoding="utf-8")
+        xdg_log_path = directory_xdg / "logs" / "kwin.log"
+        with self.assertRaises(vsession_lib.VirtualSessionError) as cm:
+            vsession_lib.load_virtual_env(
+                "env-missing-xdg", self.root, self.proc, self.uid)
+        message = str(cm.exception)
+        self.assertIn("not live", message)
+        self.assertIn("status=stale", message)
+        self.assertIn(str(xdg_log_path), message)
 
         failed_dir = self.write_session(
             "env-failed",
