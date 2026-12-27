@@ -14,6 +14,7 @@ Commands:
   ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]
   ui.py move-pixel PX PY [--ms N] [--no-shot] [--shot]
   ui.py move-at X Y [--ms N] [--no-shot] [--shot]
+  ui.py map [--app NAME] [--limit N] [--cv-max N] [--no-ocr] [--no-ax] [--no-cv] [--out PATH] [--json]
   ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains] [--shot]
   ui.py windows
   ui.py active
@@ -44,7 +45,10 @@ import sys
 import time
 from pathlib import Path
 
+from PIL import Image
+
 import cursorctl as cursorctl_lib
+import element_map
 from session_env import ensure_session_env
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -53,6 +57,7 @@ XWIN = SCRIPT_DIR / "xwin"
 CURSORCTL = SCRIPT_DIR / "cursorctl.py"
 KWINPOINTER = SCRIPT_DIR / "kwinpointer"
 AX = SCRIPT_DIR / "ax.py"
+OCR = SCRIPT_DIR / "ocr.py"
 WORK_DIR = Path("/tmp/opencode/computer-use")
 BUTTON_X = {"left": 1, "middle": 2, "right": 3}
 BUTTON_KWIN = {"left": 272, "right": 273, "middle": 274}
@@ -90,9 +95,19 @@ def run(args, timeout=30, check=True):
     return res
 
 
+def session_digest(session):
+    return hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
+
+
 def state_path(session):
-    digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
-    return WORK_DIR / ("last-ui-%s.json" % digest)
+    return WORK_DIR / ("last-ui-%s.json" % session_digest(session))
+
+
+def map_paths(session):
+    digest = session_digest(session)
+    base = WORK_DIR / "maps"
+    return (base / ("map-%s.png" % digest),
+            base / ("last-map-%s.json" % digest))
 
 
 def load_state(session):
@@ -930,6 +945,147 @@ def cmd_move_at(args, session):
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
+
+def map_ax_app(state, explicit_app):
+    if explicit_app:
+        return explicit_app
+    if state.get("source") != "window" or not state.get("xid"):
+        return None
+    xid = state.get("xid")
+    try:
+        xid_arg = str(int(str(xid), 0))
+    except ValueError:
+        xid_arg = str(xid)
+    try:
+        info = run([XWIN, "info", xid_arg], timeout=5, check=False)
+    except UIError:
+        return None
+    if info.returncode != 0 or not info.stdout.strip():
+        return None
+    m = re.search(r"wmclass=(.*)", info.stdout)
+    wmcls = m.group(1).strip() if m else ""
+    if not wmcls:
+        return None
+    try:
+        apps = run([AX, "apps"], timeout=15, check=False)
+    except UIError:
+        return None
+    if apps.returncode != 0:
+        return None
+    needle = wmcls.casefold()
+    for line in apps.stdout.splitlines():
+        if not line.startswith("app="):
+            continue
+        name = line[4:].strip()
+        if name and name.casefold() == needle:
+            return name
+    return None
+
+
+def cmd_map(args, session):
+    state = load_state(session)
+    if state is None:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    if args.limit < 1:
+        raise UIError("--limit must be >= 1")
+    if args.cv_max < 0:
+        raise UIError("--cv-max must be >= 0")
+    try:
+        with Image.open(state["path"]) as src:
+            image = src.copy()
+    except OSError:
+        raise UIError("screenshot not found: %s" % state["path"])
+
+    ax_status = "off"
+    ocr_status = "off"
+    cv_status = "off"
+    ax_els = []
+    ocr_els = []
+    cv_els = []
+    ax_skipped = 0
+    ax_unlocated = 0
+
+    if not args.no_ocr:
+        try:
+            res = run([OCR, "image", state["path"], "--json"],
+                      timeout=60, check=False)
+            if res.returncode != 0:
+                raise UIError(
+                    res.stderr.strip() or res.stdout.strip()
+                    or "exit %d" % res.returncode)
+            data = json.loads(res.stdout)
+            ocr_els = element_map.ocr_elements(data, state)
+            ocr_status = "on"
+        except (UIError, ValueError) as e:
+            print("ui.py: warning: ocr unavailable: %s" % e,
+                  file=sys.stderr)
+            ocr_status = "unavailable"
+
+    if not args.no_ax:
+        try:
+            app = map_ax_app(state, args.app)
+            cmd = [AX, "list", "--limit", "300"]
+            if app:
+                cmd += ["--app", app]
+            res = run(cmd, timeout=30, check=False)
+            if res.returncode != 0 or not res.stdout.strip():
+                raise UIError(
+                    res.stderr.strip() or res.stdout.strip()
+                    or "exit %d" % res.returncode)
+            ax_els, ax_skipped, ax_unlocated = element_map.ax_elements(
+                res.stdout, state)
+            ax_status = "on"
+        except UIError as e:
+            print("ui.py: warning: ax unavailable: %s" % e,
+                  file=sys.stderr)
+            ax_status = "unavailable"
+            ax_els = []
+            ax_skipped = 0
+            ax_unlocated = 0
+
+    if not args.no_cv:
+        try:
+            cv_els = element_map.cv_elements(image, state, args.cv_max)
+            cv_status = "on"
+        except Exception as e:
+            print("ui.py: warning: cv unavailable: %s" % e,
+                  file=sys.stderr)
+            cv_status = "unavailable"
+            cv_els = []
+
+    elements, truncated = element_map.combine_elements(
+        ax_els, ocr_els, cv_els, args.limit)
+    counters = {
+        "elements": len(elements),
+        "truncated": truncated,
+        "ax": ax_status,
+        "ax_skipped": ax_skipped,
+        "ax_unlocated": ax_unlocated,
+        "ocr": ocr_status,
+        "cv": cv_status,
+    }
+    default_overlay, map_path = map_paths(session)
+    overlay_path = Path(args.out) if args.out else default_overlay
+    try:
+        overlay_path.parent.mkdir(parents=True, exist_ok=True)
+        element_map.annotate_image(image, elements).save(
+            overlay_path, "PNG")
+    except OSError as e:
+        raise UIError("cannot write overlay: %s" % e)
+    doc = element_map.build_map_document(
+        state, session, int(time.time()), str(overlay_path), elements,
+        counters)
+    map_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = map_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True))
+    os.replace(tmp, map_path)
+    if args.json:
+        print(json.dumps(doc, indent=2))
+    else:
+        print(element_map.format_map_text(doc, str(map_path)))
+    return 0
+
+
 def cmd_find(args, session):
     cmd = [AX, "click", args.text]
     if args.app:
@@ -1110,6 +1266,18 @@ def main():
     p.add_argument("--ms", type=int, default=350)
     add_shot_opts(p)
     p.set_defaults(func=cmd_move_at)
+
+    p = sub.add_parser("map")
+    add_session(p)
+    p.add_argument("--app", default=None)
+    p.add_argument("--limit", type=int, default=60)
+    p.add_argument("--cv-max", type=int, default=20)
+    p.add_argument("--no-ocr", action="store_true")
+    p.add_argument("--no-ax", action="store_true")
+    p.add_argument("--no-cv", action="store_true")
+    p.add_argument("--out", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_map)
 
     p = sub.add_parser("find")
     add_session(p)
