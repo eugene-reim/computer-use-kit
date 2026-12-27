@@ -54,14 +54,21 @@ alone when the UI change must also be verified with a screenshot.
   daemon socket. Manual indicator movement or click is forbidden for agents,
   demos and verification; there is no public CLI command for it. The overlay
   daemon starts hidden and draws nothing at its fallback point; the first move
-  snaps to its target, a later move after an idle hide animates from the last
-  known position, clicks/scrolls auto-glide the pointer and indicator before
-  acting when the start position is known (snapping when unknown or tiny),
-  and drags synchronize the indicator before and during the background
-  kwinpointer process with smoothstep motion. Consecutive click/scroll/move
-  commands keep the same simple CLI and output; glide failure falls back to an
-  instant move plus the action with a warning. Use `ui.py` real-pointer
-  actions only for verification and demos. Move the pointer only deliberately
+  on an unpositioned daemon snaps unconditionally to its target (even after
+  explicit show) and sets `positioned=1`, a later move after an idle hide
+  animates from the last known position, clicks/scrolls
+  auto-glide the pointer and indicator before acting when daemon state is
+  positioned (snapping when unknown/fresh or tiny), and drags synchronize the
+  indicator before and during the background kwinpointer process with
+  smoothstep motion. Glide starts from the daemon's last known
+  indicator/pointer point and can jump if the real pointer moved outside
+  `ui.py` actions or after overlay-only `find`/`--x11-silent` actions;
+  `move-at`/`move-pixel --ms 0` snaps directly to the target. Consecutive
+  click/scroll/move commands keep the same simple CLI and output; glide
+  failure falls back to an instant move plus the action with a warning, and
+  post-ready `move-path` failure/timeout/interruption sends best-effort
+  internal `move-cancel` so the indicator stops at its current animated point.
+  Use `ui.py` real-pointer actions only for verification and demos. Move the pointer only deliberately
   for the task, never race the user's mouse, and use the optional
   `--x11-silent` path only when requested.
   `cursorctl.py` is lifecycle/identity only (`status`, `show`, `hide`,
@@ -89,13 +96,19 @@ alone when the UI change must also be verified with a screenshot.
   path, best-effort overlay updates through direct daemon-socket commands
   (auto-starting via `cursorctl status` only for the placement move). Clicks
   and scrolls auto-glide pointer and indicator to the target before acting
-  when raw daemon state gives a known start (adaptive 120 to 260 ms smoothstep,
-  snap for tiny distance or unknown start; glide failure warns and falls back
-  to instant move plus action), then play button-specific pulse or scroll
-  chevrons. `move-path --ready` plus a direct daemon-socket move for the full
-  duration keeps click/scroll/move glide and background-drag animation
-  synchronized using kwinpointer's readiness marker; stable post-shot diffs;
-  no automatic pointer restore and no manual indicator movement path.
+  when raw daemon state reports `positioned=1` and a known start (adaptive 120
+  to 260 ms smoothstep, snap for tiny distance or unknown/unpositioned fresh
+  state; glide failure warns and falls back to instant move plus action), then
+  play button-specific pulse or scroll chevrons. `move-path --ready` plus a
+  direct daemon-socket move for the full duration keeps click/scroll/move glide
+  and background-drag animation synchronized using kwinpointer's readiness
+  marker; `state` reports target position while animating and `move-cancel`
+  stops animation at the current point without jumping (best-effort cleanup
+  after post-ready move-path failure/timeout/interruption). Glide starts from
+  the daemon's last known indicator/pointer point and can jump after external
+  pointer moves or overlay-only `find`/`--x11-silent` actions; `--ms 0` snaps.
+  Stable post-shot diffs; no automatic pointer restore and no manual indicator
+  movement path.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -107,17 +120,21 @@ alone when the UI change must also be verified with a screenshot.
   helpers and delegating its CLI to `shot.main()`.
 - `skill/scripts/cursorctl.py`: per-session overlay indicator lifecycle and
   identity client. Public CLI commands are `status`, `show`, `hide`, `label`
-  and `quit` only. The daemon Unix protocol keeps internal `move`, `click`,
-  `scroll` and `drag-*` commands for `ui.py` real-pointer actions, but they are
-  not exposed on the CLI; there is no manual indicator cursor path.
+  and `quit` only. The daemon Unix protocol keeps internal `move`,
+  `move-cancel`, `click`, `scroll`, `drag-*` commands and the `state` query
+  for `ui.py` real-pointer actions, but they are not exposed on the CLI; there
+  is no manual indicator cursor path.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
   320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
   thin colored ring and compact label pill (no second arrow), movement trail,
   button-specific click rings, directional scroll chevrons, dashed drag state
-  with final pulse and GIO D-Bus `capture`, starts hidden (configure does not
-  draw at the default point, first move snaps to target; later move after idle
-  hide animates from last known position) with smoothstep move easing matching
-  kwinpointer drags and move-path, compiled to
+  with final pulse, `state` (`positioned=0|1`, target x/y while animating),
+  `move-cancel` (stop animation at current point without jump) and GIO D-Bus
+  `capture`, starts hidden (configure does not draw at the default point,
+  first move of an unpositioned daemon snaps unconditionally to target even
+  after explicit show and sets positioned; later move after idle hide animates
+  from last known position) with smoothstep move
+  easing matching kwinpointer drags and move-path, compiled to
   `skill/scripts/xwaylandvideobridge`. Keep the output basename
   `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter depend on
   it. Do not rename it. Existing protocol commands stay backward compatible.

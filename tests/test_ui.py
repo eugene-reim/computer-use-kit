@@ -320,13 +320,14 @@ class UiSharedPointerTests(unittest.TestCase):
 
         self.send_cmd.side_effect = handler
 
-    def _daemon_state_ok(self, x, y, hidden=0, idle=0):
+    def _daemon_state_ok(self, x, y, hidden=0, idle=0, positioned=1):
         def handler(sock, command, timeout=1.0):
             self.daemon_commands.append(command)
             if command == "state":
                 return (
-                    "state hidden=%d idle=%d x=%d y=%d idle_seconds=15.0"
-                    % (hidden, idle, x, y)
+                    "state hidden=%d idle=%d x=%d y=%d positioned=%d "
+                    "idle_seconds=15.0"
+                    % (hidden, idle, x, y, positioned)
                 )
             return "ok " + command.split()[0]
 
@@ -915,6 +916,55 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(ui.glide_duration(100, 100, 800, 100), 260)
         self.assertEqual(ui.glide_duration(100, 100, 1100, 100), 260)
 
+    def test_daemon_state_reports_unpositioned_as_unknown(self):
+        responses = [
+            "state hidden=1 idle=1 x=500 y=300 positioned=0 idle_seconds=15.0",
+            "state hidden=0 idle=0 x=500 y=300 idle_seconds=15.0",
+            "state hidden=0 idle=0 x=100 y=120 positioned=1 idle_seconds=15.0",
+        ]
+        with mock.patch.object(ui.cursorctl_lib, "send_cmd",
+                               side_effect=responses) as send_cmd:
+            self.assertIsNone(ui._daemon_state(self.session))
+            self.assertIsNone(ui._daemon_state(self.session))
+            self.assertEqual(ui._daemon_state(self.session), (100, 120))
+        self.assertEqual(send_cmd.call_count, 3)
+
+    def test_click_unpositioned_daemon_snaps_without_glide(self):
+        self._daemon_state_ok(500, 300, hidden=1, idle=1, positioned=0)
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen") as popen_mock:
+            ui.shared_pointer_click(self.session, 450, 100, "left", 1)
+        popen_mock.assert_not_called()
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "450", "100", "0"]),
+            ("kwinpointer", ["click", "272"]),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 450 100 0",
+            "click left",
+        ])
+        self.status.assert_not_called()
+
+    def test_scroll_unpositioned_daemon_snaps_without_glide(self):
+        self._daemon_state_ok(500, 300, hidden=1, idle=1, positioned=0)
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen") as popen_mock:
+            ui.shared_pointer_scroll(self.session, 450, 100, 2, -1)
+        popen_mock.assert_not_called()
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "450", "100", "0"]),
+            ("kwinpointer", ["scroll", "2", "-1"]),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 450 100 0",
+            "scroll 2 -1",
+        ])
+        self.status.assert_not_called()
+
     def test_click_tiny_distance_snaps_without_glide(self):
         self._daemon_state_ok(100, 100)
         commands, fake_run = self._fake_run()
@@ -948,7 +998,8 @@ class UiSharedPointerTests(unittest.TestCase):
         def daemon_send(sock, command, timeout=1.0):
             events.append(("daemon", command))
             if command == "state":
-                return "state hidden=0 idle=0 x=100 y=100 idle_seconds=15.0"
+                return ("state hidden=0 idle=0 x=100 y=100 positioned=1 "
+                        "idle_seconds=15.0")
             return "ok " + command.split()[0]
 
         self.send_cmd.side_effect = daemon_send
@@ -995,7 +1046,8 @@ class UiSharedPointerTests(unittest.TestCase):
         def daemon_send(sock, command, timeout=1.0):
             events.append(("daemon", command))
             if command == "state":
-                return "state hidden=0 idle=0 x=100 y=100 idle_seconds=15.0"
+                return ("state hidden=0 idle=0 x=100 y=100 positioned=1 "
+                        "idle_seconds=15.0")
             return "ok " + command.split()[0]
 
         self.send_cmd.side_effect = daemon_send
@@ -1047,6 +1099,56 @@ class UiSharedPointerTests(unittest.TestCase):
             "click left",
         ])
         self.status.assert_not_called()
+
+    def test_click_glide_post_ready_failure_cancels_and_falls_back(self):
+        self._daemon_state_ok(100, 100)
+        proc = FakeProcess(returncode=2, stderr="move-path failed")
+        commands, fake_run = self._fake_run()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen",
+                                  return_value=proc), \
+                contextlib.redirect_stderr(err):
+            ui.shared_pointer_click(self.session, 450, 100, "left", 1)
+        self.assertIn("pointer glide failed", err.getvalue())
+        self.assertIn("kwinpointer failed: move-path failed", err.getvalue())
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "450", "100", "0"]),
+            ("kwinpointer", ["click", "272"]),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 450 100 190",
+            "move-cancel",
+            "move 450 100 0",
+            "click left",
+        ])
+        self.status.assert_not_called()
+
+    def test_click_glide_post_ready_timeout_cancels_and_falls_back(self):
+        self._daemon_state_ok(100, 100)
+        proc = FakeProcess(timeout_once=True)
+        commands, fake_run = self._fake_run()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen",
+                                  return_value=proc), \
+                contextlib.redirect_stderr(err):
+            ui.shared_pointer_click(self.session, 450, 100, "left", 1)
+        self.assertIn("pointer glide failed", err.getvalue())
+        self.assertIn("timeout after", err.getvalue())
+        self.assertTrue(proc.killed)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "450", "100", "0"]),
+            ("kwinpointer", ["click", "272"]),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 450 100 190",
+            "move-cancel",
+            "move 450 100 0",
+            "click left",
+        ])
 
     def test_click_glide_ready_timeout_cleans_up_and_falls_back(self):
         self._daemon_state_ok(100, 100)
@@ -1173,6 +1275,23 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self.daemon_commands, ["state", "move 400 420 0"])
         self.status.assert_not_called()
 
+    def test_shared_pointer_move_unpositioned_daemon_snaps(self):
+        self._daemon_state_ok(500, 300, hidden=1, idle=1, positioned=0)
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen") as popen_mock:
+            result = ui.shared_pointer_move(self.session, 400, 420, 350)
+        self.assertEqual(result, (400, 420, 0))
+        popen_mock.assert_not_called()
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "400", "420", "0"]),
+        ])
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 400 420 0",
+        ])
+        self.status.assert_not_called()
+
     def test_shared_pointer_move_order_and_readiness_sync(self):
         events = []
         ready_stream = FakeStdout(
@@ -1192,7 +1311,8 @@ class UiSharedPointerTests(unittest.TestCase):
         def daemon_send(sock, command, timeout=1.0):
             events.append(("daemon", command))
             if command == "state":
-                return "state hidden=0 idle=0 x=100 y=120 idle_seconds=15.0"
+                return ("state hidden=0 idle=0 x=100 y=120 positioned=1 "
+                        "idle_seconds=15.0")
             return "ok " + command.split()[0]
 
         self.send_cmd.side_effect = daemon_send
@@ -1277,7 +1397,8 @@ class UiSharedPointerTests(unittest.TestCase):
         def daemon_send(sock, command, timeout=1.0):
             self.daemon_commands.append(command)
             if command == "state":
-                return "state hidden=0 idle=0 x=100 y=120 idle_seconds=15.0"
+                return ("state hidden=0 idle=0 x=100 y=120 positioned=1 "
+                        "idle_seconds=15.0")
             if command.startswith("move 400 420"):
                 return "err daemon down"
             return "ok " + command.split()[0]
@@ -1297,6 +1418,90 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertEqual(self.daemon_commands, [
             "state",
             "move 400 420 350",
+        ])
+
+    def test_shared_pointer_move_post_ready_failure_cancels_animation(self):
+        self._daemon_state_ok(100, 120)
+        proc = FakeProcess(returncode=2, stderr="move failed")
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen",
+                                  return_value=proc):
+            with self.assertRaises(ui.UIError) as cm:
+                ui.shared_pointer_move(self.session, 400, 420, 350)
+        self.assertIn("kwinpointer failed: move failed", str(cm.exception))
+        self.assertEqual(commands, [])
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 400 420 350",
+            "move-cancel",
+        ])
+
+    def test_shared_pointer_move_post_ready_timeout_cancels_animation(self):
+        self._daemon_state_ok(100, 120)
+        proc = FakeProcess(timeout_once=True)
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen",
+                                  return_value=proc):
+            with self.assertRaises(ui.UIError) as cm:
+                ui.shared_pointer_move(self.session, 400, 420, 350)
+        self.assertIn("timeout after", str(cm.exception))
+        self.assertTrue(proc.killed)
+        self.assertEqual(len(proc.communicate_calls), 2)
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 400 420 350",
+            "move-cancel",
+        ])
+
+    def test_shared_pointer_move_post_ready_interrupt_cancels_animation(self):
+        self._daemon_state_ok(100, 120)
+
+        def interrupt_wait(proc):
+            raise KeyboardInterrupt
+
+        proc = FakeProcess(returncode=None, on_communicate=interrupt_wait)
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen",
+                                  return_value=proc):
+            with self.assertRaises(KeyboardInterrupt):
+                ui.shared_pointer_move(self.session, 400, 420, 350)
+        self.assertTrue(proc.killed)
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 400 420 350",
+            "move-cancel",
+        ])
+
+    def test_shared_pointer_move_cancel_failure_preserves_error(self):
+        def daemon_send(sock, command, timeout=1.0):
+            self.daemon_commands.append(command)
+            if command == "state":
+                return ("state hidden=0 idle=0 x=100 y=120 positioned=1 "
+                        "idle_seconds=15.0")
+            if command == "move-cancel":
+                return "err cancel failed"
+            return "ok " + command.split()[0]
+
+        self.send_cmd.side_effect = daemon_send
+        proc = FakeProcess(returncode=2, stderr="move failed")
+        commands, fake_run = self._fake_run()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui.subprocess, "Popen",
+                                  return_value=proc), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(ui.UIError) as cm:
+                ui.shared_pointer_move(self.session, 400, 420, 350)
+        self.assertIn("kwinpointer failed: move failed", str(cm.exception))
+        self.assertIn("overlay update failed", err.getvalue())
+        self.assertIn("cancel failed", err.getvalue())
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 400 420 350",
+            "move-cancel",
         ])
 
     def test_move_pixel_maps_through_state(self):

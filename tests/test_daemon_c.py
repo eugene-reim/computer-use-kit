@@ -1249,6 +1249,85 @@ static void test_rendered_effects(void) {
     scroll_active = 0;
 }
 
+static void test_state_positioned_and_move_cancel(void) {
+    char resp[160];
+    anim_active = 0;
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "positioned=0") != NULL,
+          "fresh state reports positioned=0");
+    CHECK(strstr(resp, "x=500 y=300") != NULL,
+          "state keeps x/y compatibility");
+    anim_active = 1;
+    positioned = 1;
+    anim_from_x = 0.0;
+    anim_from_y = 0.0;
+    anim_to_x = 100.0;
+    anim_to_y = 200.0;
+    cur_x = 0.0;
+    cur_y = 0.0;
+    anim_start_ms = now_ms() - 500;
+    anim_duration_ms = 1000;
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "positioned=1") != NULL,
+          "positioned state reports positioned=1");
+    CHECK(strstr(resp, "x=100 y=200") != NULL,
+          "state reports animation target while animating");
+    CHECK(strstr(resp, "x=0 y=0") == NULL,
+          "state does not report intermediate animation cur");
+    command_reply("move-cancel", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move-cancel\n") == 0,
+          "move-cancel replies ok");
+    CHECK(anim_active == 0, "move-cancel stops animation");
+    CHECK(cur_x > 40.0 && cur_x < 60.0 &&
+          cur_y > 80.0 && cur_y < 120.0,
+          "move-cancel leaves cur at current animated point");
+    CHECK(fabs(cur_x - 100.0) > 1e-6 && fabs(cur_y - 200.0) > 1e-6,
+          "move-cancel does not jump to target");
+    double stop_x = cur_x;
+    double stop_y = cur_y;
+    tick_animation();
+    CHECK(cur_x == stop_x && cur_y == stop_y,
+          "move-cancel prevents further animation motion");
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "x=") != NULL && strstr(resp, "x=100 y=200") == NULL,
+          "state after move-cancel reports stopped point");
+    command_reply("move-cancel", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move-cancel\n") == 0,
+          "idle move-cancel replies ok");
+    CHECK(cur_x == stop_x && cur_y == stop_y,
+          "idle move-cancel leaves cur unchanged");
+    anim_active = 0;
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+    command_reply("show", resp, sizeof(resp));
+    CHECK(hidden == 0, "fresh explicit show reveals daemon");
+    command_reply("move 700 400 200", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move\n") == 0,
+          "unpositioned move after show replies ok");
+    CHECK(fabs(cur_x - 700.0) < 1e-9 && fabs(cur_y - 400.0) < 1e-9,
+          "unpositioned move after explicit show snaps to target");
+    CHECK(anim_active == 0,
+          "unpositioned move after explicit show does not animate");
+    CHECK(positioned == 1, "unpositioned move marks daemon positioned");
+    anim_active = 0;
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+}
+
 static void test_hidden_start_and_move_show(void) {
     CHECK(hidden == 1, "daemon starts hidden");
     CHECK(cur_x == 500.0 && cur_y == 300.0,
@@ -1260,6 +1339,9 @@ static void test_hidden_start_and_move_show(void) {
     cur_x = 500.0;
     cur_y = 300.0;
     trail_reset();
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "positioned=0") != NULL,
+          "fresh daemon state is unpositioned");
     command_reply("move 820 460 200", resp, sizeof(resp));
     CHECK(strcmp(resp, "ok move\n") == 0, "first move replies ok");
     CHECK(hidden == 0, "move reveals initially hidden daemon");
@@ -1267,6 +1349,9 @@ static void test_hidden_start_and_move_show(void) {
           "first move from hidden snaps directly to target");
     CHECK(anim_active == 0,
           "first move from hidden does not animate from default");
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "positioned=1") != NULL,
+          "first move marks daemon state positioned");
     command_reply("move 900 520 200", resp, sizeof(resp));
     CHECK(strcmp(resp, "ok move\n") == 0, "visible move replies ok");
     CHECK(anim_active == 1, "visible move animates");
@@ -1497,6 +1582,8 @@ int main(void) {
     g_cond_init(&blocked_cond);
     g_mutex_init(&fake_mutex);
     g_cond_init(&fake_cond);
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_state_positioned_and_move_cancel();
     g_atomic_int_set(&shutdown_flag, 0);
     test_hidden_start_and_move_show();
     g_atomic_int_set(&shutdown_flag, 0);
