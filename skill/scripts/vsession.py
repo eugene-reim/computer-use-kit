@@ -133,7 +133,12 @@ def session_lock(session, root=STATE_ROOT):
         os.close(fd)
 
 
-def build_kwin_command(width, height, bootstrap_argv):
+def build_kwin_command(width, height, bootstrap_app):
+    if isinstance(bootstrap_app, (list, tuple)):
+        if len(bootstrap_app) != 1:
+            raise VirtualSessionError(
+                "kwin_wayland requires a single bootstrap application")
+        bootstrap_app = bootstrap_app[0]
     return [
         "kwin_wayland",
         "--virtual",
@@ -142,7 +147,8 @@ def build_kwin_command(width, height, bootstrap_argv):
         "--socket", "wayland-0",
         "--width", str(int(width)),
         "--height", str(int(height)),
-    ] + [str(item) for item in bootstrap_argv]
+        str(bootstrap_app),
+    ]
 
 
 def build_private_env(session, dirs, dbus_address, base_env=None):
@@ -177,6 +183,24 @@ def bootstrap_env_file(env_path, env=None):
         if isinstance(value, str) and value:
             selected[key] = value
     _atomic_write_json(env_path, selected, mode=0o600)
+
+
+def _write_bootstrap_wrapper(run_dir, env_path):
+    wrapper = Path(run_dir) / "bootstrap.sh"
+    script = Path(__file__).resolve()
+    content = "#!/bin/sh\nexec %s %s _bootstrap %s\n" % (
+        shlex.quote(sys.executable),
+        shlex.quote(str(script)),
+        shlex.quote(str(env_path)),
+    )
+    fd = os.open(
+        str(wrapper), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(wrapper, 0o700)
+    return wrapper
 
 
 def _require_binaries():
@@ -705,11 +729,10 @@ def _launch_session(session, root, dirs, paths, record, bins, width, height):
     (dirs["config"] / "kxkbrc").write_text(
         "[Layout]\nUse=true\nLayoutList=us\n", encoding="utf-8")
     env_path = dirs["dir"] / "env.json"
-    bootstrap_argv = [
-        sys.executable, str(Path(__file__).resolve()),
-        "_bootstrap", str(env_path),
-    ]
-    kwin_cmd = build_kwin_command(width, height, bootstrap_argv)
+    bootstrap_wrapper = _write_bootstrap_wrapper(
+        dirs["runtime"], env_path)
+    kwin_cmd = build_kwin_command(
+        width, height, str(bootstrap_wrapper))
     kwin_cmd[0] = bins["kwin"]
     kwin_proc = _spawn(kwin_cmd, launcher_env, dirs["kwin_log"])
     _append_process(record, "kwin", kwin_proc, kwin_cmd)
@@ -784,6 +807,10 @@ def _record_failed_start(session, root, record, exc):
             session, root, grace=1.0, record=record, remove_dir=False)
     except Exception as cleanup_exc:
         cleanup_note = "; cleanup_error=%s" % cleanup_exc
+    try:
+        (base / "run" / "bootstrap.sh").unlink()
+    except OSError:
+        pass
     return base, log_path, cleanup_note
 
 

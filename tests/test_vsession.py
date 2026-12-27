@@ -142,7 +142,10 @@ class FakeSpawner:
                     bus_path = Path(arg.split("=", 1)[1][len("unix:path="):])
                     bus_path.write_text("", encoding="utf-8")
         elif cmd[0] == self.bins.values["kwin"]:
-            env_path = Path(cmd[-1])
+            if self.session_dir is not None:
+                env_path = self.session_dir / "env.json"
+            else:
+                env_path = Path(cmd[-1])
             env_path.write_text(json.dumps({
                 "WAYLAND_DISPLAY": "wayland-0",
                 "DISPLAY": ":7",
@@ -262,25 +265,26 @@ class BuildAndBootstrapTests(FakeProcTestCase):
             "data": Path("/tmp/sess/data"),
             "logs": Path("/tmp/sess/logs"),
         }
-        bootstrap = [
-            "/usr/bin/python3", "/x/vsession.py", "_bootstrap", "/tmp/env",
+        bootstrap_app = "/tmp/sess/run/bootstrap.sh"
+        expected = [
+            "kwin_wayland",
+            "--virtual",
+            "--xwayland",
+            "--no-lockscreen",
+            "--socket", "wayland-0",
+            "--width", "1280",
+            "--height", "800",
+            bootstrap_app,
         ]
         self.assertEqual(
-            vsession.build_kwin_command(1280, 800, bootstrap),
-            [
-                "kwin_wayland",
-                "--virtual",
-                "--xwayland",
-                "--no-lockscreen",
-                "--socket", "wayland-0",
-                "--width", "1280",
-                "--height", "800",
-                "/usr/bin/python3",
-                "/x/vsession.py",
-                "_bootstrap",
-                "/tmp/env",
-            ],
-        )
+            vsession.build_kwin_command(1280, 800, bootstrap_app), expected)
+        self.assertEqual(
+            vsession.build_kwin_command(1280, 800, [bootstrap_app]), expected)
+        with self.assertRaises(vsession.VirtualSessionError):
+            vsession.build_kwin_command(
+                1280, 800,
+                ["/usr/bin/python3", "/x/vsession.py",
+                 "_bootstrap", "/tmp/env"])
         base = {
             "HOME": "/home/tester",
             "PATH": "/usr/bin:/bin",
@@ -317,6 +321,39 @@ class BuildAndBootstrapTests(FakeProcTestCase):
             "AT_SPI_BUS_ADDRESS", "COMPUTER_USE_TARGET",
         ):
             self.assertNotIn(leaked, env)
+
+    def test_bootstrap_wrapper_runs_bootstrap_with_quoted_paths(self):
+        run_dir = self.base / "run dir"
+        run_dir.mkdir(mode=0o700)
+        env_path = self.base / "env with space.json"
+        wrapper = vsession._write_bootstrap_wrapper(run_dir, env_path)
+        self.assertEqual(wrapper, run_dir / "bootstrap.sh")
+        self.assertEqual(
+            stat.S_IMODE(os.stat(wrapper).st_mode), 0o700)
+        text = wrapper.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("#!/bin/sh\n"))
+        self.assertIn("_bootstrap", text)
+        self.assertIn(shlex.quote(sys.executable), text)
+        self.assertIn(shlex.quote(str(env_path)), text)
+        result = subprocess.run(
+            [str(wrapper)],
+            env={
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DISPLAY": ":9",
+                "UNRELATED": "ignored",
+            },
+            text=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(env_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            data, {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":9"})
+        self.assertEqual(
+            stat.S_IMODE(os.stat(env_path).st_mode), 0o600)
 
     def test_bootstrap_env_file_writes_selected_keys_mode_0600_atomically(self):
         env_path = self.base / "nested" / "env.json"
@@ -493,13 +530,21 @@ class StartSessionTests(FakeProcTestCase):
             "--nopidfile",
         ])
         kwin_cmd, kwin_kwargs = spawner.calls[1]
+        bootstrap_wrapper = clean_dir / "run" / "bootstrap.sh"
         self.assertEqual(kwin_cmd, [
             bins.values["kwin"], "--virtual", "--xwayland",
             "--no-lockscreen", "--socket", "wayland-0",
             "--width", "1280", "--height", "800",
-            sys.executable, str(Path(vsession.__file__).resolve()),
-            "_bootstrap", str(clean_dir / "env.json"),
+            str(bootstrap_wrapper),
         ])
+        self.assertTrue(bootstrap_wrapper.exists())
+        self.assertEqual(
+            stat.S_IMODE(os.stat(bootstrap_wrapper).st_mode), 0o700)
+        wrapper_text = bootstrap_wrapper.read_text(encoding="utf-8")
+        self.assertIn("_bootstrap", wrapper_text)
+        self.assertIn(shlex.quote(str(clean_dir / "env.json")),
+                      wrapper_text)
+        self.assertIn(shlex.quote(sys.executable), wrapper_text)
         for kwargs in (bus_kwargs, kwin_kwargs):
             self.assertTrue(kwargs.get("text"))
             self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
@@ -617,6 +662,8 @@ class StartSessionTests(FakeProcTestCase):
         self.assertFalse(all(record["ready"].values()))
         self.assertTrue((fail_dir / "logs" / "kwin.log").exists())
         self.assertTrue((fail_dir / "env.json").exists())
+        self.assertFalse(
+            (fail_dir / "run" / "bootstrap.sh").exists())
         self.assertEqual(seen["state"], "running")
         self.assertFalse(any(seen["ready"].values()))
         self.assertEqual(
@@ -667,6 +714,8 @@ class StartSessionTests(FakeProcTestCase):
         self.assertTrue(all(sig == signal.SIGTERM for _, sig in ops.signals))
         self.assertTrue((state_dir / "logs" / "kwin.log").exists())
         self.assertTrue((state_dir / "env.json").exists())
+        self.assertFalse(
+            (state_dir / "run" / "bootstrap.sh").exists())
 
 class StatusListEnvRunTests(FakeProcTestCase):
     def _setup_status_sessions(self):
@@ -1040,6 +1089,9 @@ class StopSessionTests(FakeProcTestCase):
         (state_dir / "logs").mkdir()
         (state_dir / "logs" / "kwin.log").write_text("log\n",
                                                       encoding="utf-8")
+        (state_dir / "run").mkdir()
+        (state_dir / "run" / "bootstrap.sh").write_text(
+            "#!/bin/sh\n", encoding="utf-8")
         self.install_fake_proc()
         real_stat = os.stat
         foreign_target = str(self.proc / "503")
@@ -1081,6 +1133,7 @@ class StopSessionTests(FakeProcTestCase):
         for untouched in (current_pid, ancestor_pid, 502, 503, 602):
             self.assertNotIn(untouched, signaled_pids)
         self.assertFalse(state_dir.exists())
+        self.assertFalse((state_dir / "run" / "bootstrap.sh").exists())
         lock_file = vsession_lib.lock_path(session, root)
         self.assertTrue(lock_file.exists())
         self.assertEqual(
