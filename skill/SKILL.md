@@ -176,21 +176,22 @@ given.
   binary is `scripts/xwaylandvideobridge`. That basename makes KWin report the
   overlay resourceClass as `xwaylandvideobridge`, which Snowhush's window
   filter (`invisible(window)`) excludes; do not rename the binary. It creates a
-  compact transparent ARGB8888 overlay layer surface (about 264x58, namespace
+  compact transparent ARGB8888 overlay layer surface (320x88, namespace
   `computer-use-cursor`) anchored top-left with an empty input region and no
   keyboard interactivity. The overlay is click-through, stays above native
   Wayland and Xwayland windows, and is separate from the shared system pointer.
-- The overlay is an ownership indicator, not a second cursor: it draws a thin
-  colored ring with a dark outline centered at surface-local `(30,28)` over
-  the real pointer position, plus a dark rounded label pill about 202x34 px
-  (radius 7, no colored dot): bold agent name about 9.5px absolute on the
-  first line and session title about 10px absolute on the second line
-  (Pango `ELLIPSIZE_END`, max text width 192px). It draws no second arrow.
-  The overlay is rendered at 2x buffer scale with Noto Sans and Cairo
-  grayscale antialiasing (`CAIRO_HINT_STYLE_SLIGHT`, hint metrics off) for
-  smooth text. The click pulse ring (max radius about 16px) expands around
-  the same center and fits inside the surface and is not clipped. The color
-  is a deterministic bright color from the session hash.
+- The overlay is an ownership indicator, not a second cursor: it draws a soft
+  radial halo (radius about 26px) and a thin colored ring (radius about 16.5px)
+  with a subtle dark contrast edge centered at surface-local `(44,44)` over
+  the real pointer position, plus a dark rounded label pill 218x42 px at
+  offset `(84,32)` (radius 10, no colored dot): bold agent name about 9.5px
+  absolute on the first line and session title about 10px absolute on the
+  second line (Pango `ELLIPSIZE_END`, max text width 202px). It draws no
+  second arrow. The overlay is rendered at 2x buffer scale with Noto Sans and
+  Cairo grayscale antialiasing (`CAIRO_HINT_STYLE_SLIGHT`, hint metrics off)
+  for smooth text. Click pulses expand thin ring(s) to about 27px radius
+  around the same center and fit inside the surface without clipping. The
+  color is a deterministic bright color from the session hash.
   Session identity comes from `OPENCODE_SESSION_ID` (or `--session`). The agent
   and session title are read read-only from `~/.local/share/opencode/opencode.db`
   table `session_v2` columns `agent` and `title` (fallbacks `agent` and the
@@ -201,8 +202,9 @@ given.
   separate labeled overlays at the same time. The socket directory is mode 0700.
 - The overlay auto-hides after 15 seconds of no cursor action by default.
   Configure it with `--idle SECONDS` or `CURSOR_IDLE_SECONDS`. `move`, `click`,
-  `clickat`, `show` and `label` reset the timer and re-show a hidden overlay;
-  `hide` hides it manually and `quit` stops the daemon and removes its socket.
+  `scroll`, `drag-start`, `drag-end`, `drag-cancel`, `clickat`, `show` and
+  `label` reset the timer and re-show a hidden overlay; `hide` hides it
+  manually and `quit` stops the daemon and removes its socket.
 - `scripts/kwinpointer` uses `org_kde_kwin_fake_input` v6 to move the shared
   real Wayland pointer with absolute coordinates, click, scroll and drag; it
   works across native Wayland, Xwayland and Wine windows. It needs
@@ -253,15 +255,16 @@ given.
      expanding thin ring effect at the indicator center only (no argument
      still means left); it does not send an application click. Left uses the
      session color with a center dot, right is warm amber with staggered
-     rings, and middle is cyan with a brighter center dot. It resets idle and
-     re-shows the overlay if needed.
+     rings, and middle is cyan with a larger center dot at the same alpha. It
+     resets idle and re-shows the overlay if needed.
    - `cursorctl.py scroll DY [DX]` plays two to three thin directional
      chevrons moving and fading along the scroll direction near the pointer
      for about 420 ms; positive `dy` is down, positive `dx` is right, and a
      missing `dx` defaults to 0. Both axes and diagonal scrolls work.
-   - `cursorctl.py drag-start` and `cursorctl.py drag-end` switch the ring to
-     a dashed/bracketed drag style with a stronger trail and end with a final
-     session-color pulse.
+   - `cursorctl.py drag-start`, `drag-end` and `drag-cancel` switch the ring
+     to a dashed/bracketed drag style with a stronger trail; `drag-end` plays
+     a final session-color pulse and `drag-cancel` clears drag state and trail
+     without a pulse (used on failed or interrupted drags).
    - `cursorctl.py clickat XID LX LY [ms]` reads the X window root origin,
      moves the overlay so the indicator center is at root origin plus local
      coordinates, waits for the animation, plays the click pulse, and runs
@@ -639,11 +642,12 @@ clicking a text field or clearing it can clear the list selection.
 - `shot.py`/`look.py` metadata mapping uses image pixels in the saved view,
   not native window pixels when `scale != 1`; convert before calling
   `cursorctl.py move`, `cursorctl.py clickat` or `xwin`.
-- The compact overlay surface is about 264x58, indicator ring center
-  `(30,28)`. The overlay draws a thin colored ownership ring with a dark
-  outline and no second arrow. The click pulse ring expands to about 16px
-  radius around the center and stays inside the surface without clipping.
-  Long session titles are ellipsized at the pill edge.
+- The overlay surface is 320x88, indicator ring center `(44,44)`. The overlay
+  draws a soft radial halo and a thin colored ownership ring with a subtle
+  dark contrast edge and no second arrow. The label pill is 218x42 px.
+  Click pulses expand to about 27px radius around the center and stay inside
+  the surface without clipping. Long session titles are ellipsized at the
+  pill edge.
 - The overlay daemon binary must stay named `scripts/xwaylandvideobridge`:
   KWin derives resourceClass from the executable basename, and Snowhush's
   `invisible(window)` filter ignores that class so the cursor does not appear

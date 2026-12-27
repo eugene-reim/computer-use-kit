@@ -85,6 +85,12 @@ class CursorCtlCommandTests(unittest.TestCase):
         send.assert_called_once_with(
             Path("/tmp/opencode/test.sock"), "drag-end")
         self.assertIn("drag-end", text)
+        _, send, text = self._invoke(
+            cursorctl.cmd_drag_cancel, argparse.Namespace(),
+            "ok drag-cancel")
+        send.assert_called_once_with(
+            Path("/tmp/opencode/test.sock"), "drag-cancel")
+        self.assertIn("drag-cancel", text)
 
 
 class CursorCtlParserTests(unittest.TestCase):
@@ -102,6 +108,7 @@ class CursorCtlParserTests(unittest.TestCase):
             "cmd_scroll": make_handler("scroll"),
             "cmd_drag_start": make_handler("drag-start"),
             "cmd_drag_end": make_handler("drag-end"),
+            "cmd_drag_cancel": make_handler("drag-cancel"),
         }
         patches = [
             mock.patch.object(cursorctl, "ensure_session_env"),
@@ -145,6 +152,9 @@ class CursorCtlParserTests(unittest.TestCase):
         rc, captured = self._main_capture(["drag-end"])
         self.assertEqual(rc, 0)
         self.assertIn("drag-end", captured)
+        rc, captured = self._main_capture(["drag-cancel"])
+        self.assertEqual(rc, 0)
+        self.assertIn("drag-cancel", captured)
 
 
 if __name__ == "__main__":
