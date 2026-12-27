@@ -18,6 +18,13 @@ existing bundled Tesseract via `ocr.py`, AT-SPI via `ax.py`.
 
 **Spec:** `docs/superpowers/specs/2026-12-27-element-map-design.md`
 
+Historical note: the shipped CV implementation differs from the historical
+Task 2 values below. The final implementation uses full-resolution edge
+detection (`CV_DOWNSCALE = 1`), `Image.BOX` downscaling for non-1 factors, and
+overlapping-candidate dedupe via `_dedupe_boxes`. See the spec's CV pass
+section and `skill/scripts/element_map.py` for the shipped behavior and
+builder-owned constants.
+
 ## Global Constraints
 
 - Pillow and standard library only; no numpy, OpenCV, onnxruntime, models or
