@@ -25,21 +25,25 @@ Commands:
   ui.py active
 All commands accept --session ID before or after the command.
 
-Highlight commands are visual-only: they draw an animated selection rectangle
-over a screen area found by the model or requested by the user ("find and
-highlight"). They never move the pointer, never call kwinpointer, and never
-send clicks, drags, scrolls or key input. highlight-pixel maps a pixel box
-through the last explicit ui.py shot state. By default the box is padded 6
-pixels on all sides and extended 4 extra pixels to the right and bottom so it
-looks like a selection dragged slightly past the element; --padding N sets the
-base padding (0..1024) while the 4-pixel right/bottom extension stays. Root
-x/y are clamped to non-negative and must be at most 1000000; the padded width
-and height must be at most 8192 each. The default animation grows from the
-top-left for 500 ms, holds and pulses for 1200 ms, then fades for 300 ms.
-Explicit highlight commands may auto-start the session daemon without moving
-or showing the main ownership indicator. A new highlight replaces the active
-one, and hide/quit cancel it; idle auto-hide leaves it running. Screenshots
-exclude the highlight by default.
+Highlight commands are cursor-driven visual selections: they draw an animated
+selection rectangle over a screen area found by the model or requested by the
+user ("find and highlight") while the real pointer moves like a mouse
+selection. The pointer glides to the padded top-left corner (or snaps when the
+start is unknown or tiny), then a motion-only kwinpointer move-path carries the
+pointer smoothly to the bottom-right over the grow duration while the
+highlight and main indicator grow in sync; no button, click, drag, scroll or
+key events are sent. highlight-pixel maps a pixel box through the last
+explicit ui.py shot state. By default the box is padded 6 pixels on all sides
+and extended 4 extra pixels to the right and bottom so it looks like a
+selection dragged slightly past the element; --padding N sets the base padding
+(0..1024) while the 4-pixel right/bottom extension stays. Root x/y are clamped
+to non-negative and must be at most 1000000; the padded width and height must
+be at most 8192 each. The default animation grows from the top-left for 500
+ms, holds and pulses for 1200 ms, then fades for 300 ms; the pointer remains
+at the bottom-right. Explicit highlight commands may auto-start the session
+daemon for the start placement. A new highlight replaces the active one, and
+hide/quit cancel it; idle auto-hide leaves it running. Screenshots exclude the
+highlight by default.
 
 Overlay indicator effects are user-facing feedback only and are sent directly
 to the session daemon Unix socket by real pointer actions: clicks play
@@ -1299,7 +1303,52 @@ def _daemon_highlight(session, x, y, w, h, grow_ms, hold_ms, fade_ms):
     command = "highlight %d %d %d %d %d %d %d" % (
         int(x), int(y), int(w), int(h),
         int(grow_ms), int(hold_ms), int(fade_ms))
-    return _daemon_cmd(session, command, timeout=2.0)
+    return _daemon_cmd_raw(session, command, timeout=2.0)
+
+
+def _run_highlight_move_path(session, sx, sy, tx, ty, w, h, grow_ms,
+                             hold_ms, fade_ms):
+    cmd = [
+        str(KWINPOINTER), "move-path", str(int(sx)), str(int(sy)),
+        str(int(tx)), str(int(ty)), str(int(grow_ms)), "--ready",
+    ]
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+        except OSError as e:
+            raise UIError("cannot run kwinpointer: %s" % e)
+        started = time.monotonic()
+        total_timeout = max(10.0, grow_ms / 1000.0 + 10.0)
+        early = proc.poll()
+        if early is not None and early != 0:
+            remaining = total_timeout - (time.monotonic() - started)
+            _wait_drag_process(proc, max(0.1, remaining))
+        if not _read_drag_ready(proc, MOVE_READY_TIMEOUT):
+            remaining = total_timeout - (time.monotonic() - started)
+            _wait_drag_process(proc, max(0.1, remaining))
+            raise UIError("kwinpointer exited before ready")
+        _daemon_highlight(session, sx, sy, w, h, grow_ms, hold_ms, fade_ms)
+        _daemon_move(session, tx, ty, grow_ms)
+        remaining = total_timeout - (time.monotonic() - started)
+        _wait_drag_process(proc, max(0.1, remaining))
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except BaseException:
+                pass
+        _overlay_best_effort(
+            lambda: _daemon_cmd_raw(session, "highlight-cancel"))
+        _overlay_best_effort(
+            lambda: _daemon_cmd_raw(session, "move-cancel"))
+        raise
 
 
 def _emit_highlight(session, raw_box, padding=None, grow_ms=None,
@@ -1308,7 +1357,11 @@ def _emit_highlight(session, raw_box, padding=None, grow_ms=None,
         padding, grow_ms, hold_ms, fade_ms)
     x, y, w, h = check_highlight_box(*raw_box)
     rx, ry, rw, rh = pad_highlight_box(x, y, w, h, pad)
-    _daemon_highlight(session, rx, ry, rw, rh, grow, hold, fade)
+    if not _glide_before_action(session, rx, ry):
+        _instant_pointer_move(rx, ry)
+        _daemon_move(session, rx, ry, 0, auto_start=True)
+    _run_highlight_move_path(
+        session, rx, ry, rx + rw, ry + rh, rw, rh, grow, hold, fade)
     print("highlight root=%d,%d,%d,%d grow_ms=%d hold_ms=%d fade_ms=%d"
           % (rx, ry, rw, rh, grow, hold, fade))
     return 0

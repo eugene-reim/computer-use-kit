@@ -172,25 +172,32 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   screen extents), it skips overlay placement but still invokes the action.
 - `ui.py highlight-at X Y W H [--padding N] [--grow-ms N] [--hold-ms N]
   [--fade-ms N]` and `ui.py highlight-pixel PX PY PW PH [same options]` draw a
-  separate visual-only animated selection rectangle over a root rectangle or a
-  pixel box mapped through the last explicit `ui.py shot` state. Use them for
-  a "find and highlight" request after locating a target with vision, OCR,
+  cursor-driven visual selection rectangle over a root rectangle or a pixel
+  box mapped through the last explicit `ui.py shot` state. Use them for a
+  "find and highlight" request after locating a target with vision, OCR,
   AT-SPI or `ui.py find`: highlight-pixel uses the image pixel box, while
-  highlight-at uses root coordinates. They never move the real pointer, never
-  call `kwinpointer`, emit no click, drag, scroll or key input, and do not
-  move, show or label the main ownership indicator. The target app receives no
-  input events from a highlight. Default padding is 6 px on all sides plus 4
-  extra px on the right and bottom so it resembles a selection dragged
-  slightly past the element; `--padding N` sets the base padding (0..1024) and
-  the 4 px right/bottom extension stays. Root x/y are clamped to non-negative
-  values and must be at most 1000000; the padded width and height must be at
-  most 8192 each. The animation defaults to 500 ms grow from the top-left,
-  1200 ms hold with a subtle glow pulse, then 300 ms fade and surface destroy;
-  grow/hold/fade are non-negative integers up to 600000 ms. Explicit
-  highlight may auto-start the daemon through `cursorctl.py status` without
-  showing the main indicator. A new highlight replaces the active one, and
-  `hide`/`quit` cancel it; idle auto-hide only hides the main indicator and
-  leaves an active highlight running. Output is
+  highlight-at uses root coordinates. Like a mouse selection, the real
+  pointer first glides to the padded top-left corner (adaptive 120 to 260 ms
+  move, snapping when the daemon start is unknown or tiny; the daemon may
+  auto-start through `cursorctl.py status` for that placement). A motion-only
+  `kwinpointer move-path` then sweeps the pointer from top-left to bottom-right
+  over the grow duration; at its `ready` line the daemon receives raw
+  `highlight` and raw `move` so the growing rectangle, real pointer and
+  indicator are synchronized with the same smoothstep curve. The pointer
+  remains at the bottom-right; no button, click, drag, scroll or key events
+  are emitted, so the target receives only hover/motion events. On move-path
+  failure, timeout or interruption, best-effort raw `highlight-cancel` and
+  `move-cancel` cleanup runs and the error propagates. Default padding is 6
+  px on all sides plus 4 extra px on the right and bottom so it resembles a
+  selection dragged slightly past the element; `--padding N` sets the base
+  padding (0..1024) and the 4 px right/bottom extension stays. Root x/y are
+  clamped to non-negative values and must be at most 1000000; the padded
+  width and height must be at most 8192 each. The animation defaults to 500
+  ms grow from the top-left, 1200 ms hold with a subtle glow pulse, then 300
+  ms fade and surface destroy; grow/hold/fade are non-negative integers up to
+  600000 ms. A new highlight replaces the active one, and `hide`/`quit`
+  cancel it; idle auto-hide only hides the main indicator and leaves an
+  active highlight running. Output is
   `highlight root=x,y,w,h grow_ms=... hold_ms=... fade_ms=...`; failure to
   show the highlight prints an error and exits 1. Screenshots exclude the
   highlight by default, like the main overlay.
@@ -228,8 +235,10 @@ given.
   cursor. The overlay is indicator-only: only `ui.py` real-pointer actions may
   move or trigger it, and manual indicator movement/click is forbidden for
   agents, demos and verification. The visual highlight is a separate
-  click-through layer surface with an empty input region: it is feedback only,
-  never moves the pointer or emits system input, and `hide`/`quit` cancel it.
+  click-through layer surface with an empty input region synchronized with
+  motion-only pointer travel from its top-left to bottom-right; it emits no
+  button, click, drag, scroll or key events, leaves the pointer at the
+  bottom-right, and `hide`/`quit` cancel it.
   Move the pointer only for the task, never
   race the user's own mouse, and do not click destructive controls without
   approval. No automatic pointer
@@ -746,11 +755,11 @@ manage identity and visibility, and `quit` stops it. `hide` and `quit` also
 cancel and destroy any active visual highlight. It has no public manual
 indicator movement or click commands; only `ui.py` real-pointer actions send
 internal indicator protocol commands directly to the daemon socket, and
-`ui.py highlight-at`/`highlight-pixel` send the internal `highlight` command
-only. A new highlight replaces the active one, `hide`/`quit` cancel it, and
-`highlight-cancel` remains internal/test only (not sent by `ui.py`); idle
-auto-hide only hides the main indicator and leaves an active highlight
-running. The label
+`ui.py highlight-at`/`highlight-pixel` send the internal `highlight` and
+motion-only `move`/`move-cancel` commands, plus best-effort
+`highlight-cancel` cleanup on failure. A new highlight replaces the active
+one, `hide`/`quit` cancel it, and idle auto-hide only hides the main
+indicator and leaves an active highlight running. The label
 shows the agent name and the OpenCode session title (Cyrillic/UTF-8 is
 supported); if the title is missing or empty it falls back to the session id.
 `--label TEXT`, `COMPUTER_USE_LABEL` and `cursorctl.py label TEXT` override the
@@ -769,11 +778,16 @@ filter excludes the overlay; do not rename it.
 uses the real shared pointer through `kwinpointer` for click, scroll, drag and
 move by default. It leaves the pointer at the action endpoint and moves the
 overlay ownership indicator there without hiding it or restoring the pointer.
-`highlight-at`/`highlight-pixel` are visual-only: they send the internal
-`highlight X Y W H grow_ms hold_ms fade_ms` command directly to the daemon
-socket, may auto-start the daemon via `cursorctl.py status` without
-moving/showing the main indicator, and never call `kwinpointer` or emit
-system input. The daemon draws the highlight on a separate click-through
+`highlight-at`/`highlight-pixel` are cursor-driven visual selections: they
+glide the real pointer to the padded top-left (snapping when the start is
+unknown or tiny; the daemon may auto-start via `cursorctl.py status`), then
+run motion-only `kwinpointer move-path` to the bottom-right for `grow_ms` and
+send the internal `highlight X Y W H grow_ms hold_ms fade_ms` plus `move X2
+Y2 grow_ms` commands directly to the daemon socket after `ready`, keeping
+pointer, indicator and growing rectangle in smoothstep sync without any
+button, click, drag, scroll or key events. Failure, timeout or interruption
+sends best-effort `highlight-cancel` and `move-cancel`; the pointer stays at
+the bottom-right. The daemon draws the highlight on a separate click-through
 layer surface using the session color and destroys it after the fade; a new
 highlight replaces the active one, and explicit `hide`/`quit` plus the
 direct-capture fallback cancel it too (idle auto-hide leaves it running).

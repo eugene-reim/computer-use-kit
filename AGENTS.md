@@ -70,16 +70,21 @@ alone when the UI change must also be verified with a screenshot.
   internal `move-cancel` so the indicator stops at its current animated point.
   `ui.py highlight-at X Y W H [--padding N] [--grow-ms N] [--hold-ms N]
   [--fade-ms N]` and `ui.py highlight-pixel PX PY PW PH [same]` draw a
-  visual-only animated selection highlight over a root or mapped pixel box
+  cursor-driven animated selection highlight over a root or mapped pixel box
   (default 6 px base padding plus 4 extra px right/bottom, grow/hold/fade
   defaults 500/1200/300 ms). `--padding` is 0..1024, padded width/height must
-  be at most 8192, and root x/y must be at most 1000000. They send the raw
-  internal `highlight` command directly to the daemon socket, may auto-start
-  the daemon via `cursorctl.py status`, never move the pointer, never call
-  `kwinpointer` and emit no input; a new highlight replaces the active one,
-  the highlight is excluded from screenshots by default, and `hide`/`quit`
-  cancel it (`highlight-cancel` is internal/test only and is not sent by
-  `ui.py`).
+  be at most 8192, and root x/y must be at most 1000000. After validation they
+  glide the real pointer to the padded top-left with the adaptive quick glide
+  (snapping when the start is unknown or tiny), then launch motion-only
+  `kwinpointer move-path` from top-left to bottom-right for the grow duration,
+  wait for its ready line, and send raw daemon `highlight` plus raw daemon
+  `move` so the growing rectangle, pointer and indicator move in smoothstep
+  sync. They never send button, click, drag, scroll or key events, and the
+  pointer stays at the bottom-right. Best-effort raw `highlight-cancel` and
+  `move-cancel` cleanup runs on move-path failure, timeout or interruption;
+  the daemon may auto-start via `cursorctl.py status` for the start placement.
+  A new highlight replaces the active one, the highlight is excluded from
+  screenshots by default, and `hide`/`quit` cancel it.
   Use `ui.py` real-pointer actions only for verification and demos. Move the pointer only deliberately
   for the task, never race the user's mouse, and use the optional
   `--x11-silent` path only when requested.
@@ -119,6 +124,11 @@ alone when the UI change must also be verified with a screenshot.
   after post-ready move-path failure/timeout/interruption). Glide starts from
   the daemon's last known indicator/pointer point and can jump after external
   pointer moves or overlay-only `find`/`--x11-silent` actions; `--ms 0` snaps.
+  Highlight commands reuse that glide to the padded top-left, then run a
+  motion-only `kwinpointer move-path` top-left to bottom-right for `grow_ms`,
+  and at ready send raw `highlight` and raw `move` for synchronized highlight
+  growth, pointer and indicator motion; post-ready failure, timeout or
+  interruption sends best-effort raw `highlight-cancel` and `move-cancel`.
   Stable post-shot diffs; no automatic pointer restore and no manual indicator
   movement path. `map` builds an element map from the last shot state without
   taking a screenshot or modifying state (writes `maps/map-<hash>.png` and
@@ -145,10 +155,10 @@ alone when the UI change must also be verified with a screenshot.
   `move-cancel`, `click`, `scroll`, `drag-*`, `highlight`/`highlight-cancel`
   commands and the `state` query (`positioned=0|1`, `highlight=0|1`) for
   `ui.py` actions, but they are not exposed on the CLI; there is no manual
-  indicator cursor path. `ui.py` sends `highlight`, not `highlight-cancel`;
-  a new highlight replaces the active one, and explicit `hide` or `quit`
-  cancels it. Idle auto-hide only hides the main indicator and leaves an
-  active highlight running.
+  indicator cursor path. `ui.py` sends `highlight` and best-effort
+  `highlight-cancel` cleanup on highlight failure; a new highlight replaces
+  the active one, and explicit `hide` or `quit` cancels it. Idle auto-hide
+  only hides the main indicator and leaves an active highlight running.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
   320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
   thin colored ring and compact label pill (no second arrow), movement trail,
@@ -156,8 +166,9 @@ alone when the UI change must also be verified with a screenshot.
   with final pulse, a separate click-through `computer-use-highlight`
   layer-surface (empty input region, buffer scale 1) drawing the session-color
   rounded border/glow/fill/corner-accent highlight with grow/hold/fade
-  animation (replaced by a new highlight, destroyed on finish/`hide`/`quit`;
-  idle auto-hide leaves it running),
+  animation synchronized to cursor-driven selection motion (replaced by a new
+  highlight, destroyed on finish/`hide`/`quit`; idle auto-hide leaves it
+  running),
   `state` (`positioned=0|1`, `highlight=0|1`, target x/y while animating),
   `move-cancel` (stop animation at current point without jump) and GIO D-Bus
   `capture`, starts hidden (configure does not draw at the default point,
