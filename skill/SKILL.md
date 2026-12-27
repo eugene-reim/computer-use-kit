@@ -24,9 +24,10 @@ screen, an already-running real window or another real-session action. Add
 `COMPUTER_USE_TARGET=real ui.py shot`). Never move the real pointer or type
 into real windows by default.
 
-`vsession.py` lives in `scripts/`. All commands accept `--session ID`
-(default `OPENCODE_SESSION_ID`, then `default-session`); `start` also accepts
-`--width`/`--height` (default 1920x1080, range 320..7680 by 240..4320):
+`vsession.py` lives in `scripts/`. `start`, `status`, `env`, `run` and `stop`
+accept `--session ID` (default `OPENCODE_SESSION_ID`, then `default-session`);
+`list` takes no options. `start` also accepts `--width`/`--height` (default
+1920x1080, range 320..7680 by 240..4320):
 
 ```
 vsession.py start              # idempotent; reuses a live session (reused=1)
@@ -40,8 +41,9 @@ vsession.py stop               # idempotent; stops owned processes, removes stat
 
 `start` prints `vsession=started|running session=... size=... wayland=...
 display=... pid=... state_dir=...` (plus `reused=1` when reusing a live
-session). `status` prints `vsession=<status> state=... state_dir=... pid=...
-wayland=... display=...`; `list` prints one `session=... state=... size=...
+session). `status` prints `vsession=<session> state=<status> state_dir=...
+pid=... wayland=... display=...` (exit 0 only when `state=running`, 1 when
+absent or stale); `list` prints one `session=... state=... size=...
 state_dir=...` line per known session. Session state lives under
 `/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/` (mode 0700) with
 `session.json`, `env.json` (mode 0600), private `run/`, `config/`, `cache/`,
