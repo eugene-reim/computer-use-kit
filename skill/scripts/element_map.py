@@ -1,7 +1,6 @@
 """Parse AT-SPI and OCR elements and normalize boxes to a screenshot view."""
 
 import re
-from array import array
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
