@@ -3,7 +3,8 @@
 
 Usage:
     python3 ukey.py COMBO
-    python3 ukey.py type [--no-layout-switch] [--delay SECONDS] TEXT
+    python3 ukey.py type [--no-layout-switch] [--restore-layout]
+                         [--delay SECONDS] TEXT
 
 COMBO is one or more key names joined by '-' (for example 'enter',
 'leftshift-tab', 'leftalt-o', 'leftmeta-leftalt-k'). Keys are pressed in the
@@ -11,9 +12,10 @@ given order and released in reverse order.
 
 'type' sends literal US-ASCII text in one virtual keyboard session,
 using Shift for uppercase letters and shifted punctuation. On KDE Plasma it
-detects the active keyboard layout through org.kde.keyboard, temporarily
-switches to the configured English (US) layout, and restores the previous
-layout afterwards. Use --no-layout-switch to refuse non-US layouts instead.
+detects the active keyboard layout through org.kde.keyboard and switches to
+the configured English (US) layout when needed. By default it leaves the US
+layout active; pass --restore-layout to restore the previous layout in a
+finally block. Use --no-layout-switch to refuse non-US layouts instead.
 Non-ASCII characters are rejected. Requires write access to /dev/uinput.
 
 The script creates the virtual keyboard, sends the keys, then destroys it.
@@ -259,7 +261,7 @@ def find_us_layout(layouts):
 
 
 @contextlib.contextmanager
-def ensure_us_layout(switch_layout=True):
+def ensure_us_layout(switch_layout=True, restore_layout=False):
     info = {'short': 'unknown', 'switched': False, 'previous': None,
             'restored': False}
     layout_info = get_layout_info()
@@ -301,28 +303,31 @@ def ensure_us_layout(switch_layout=True):
     try:
         yield info
     finally:
-        try:
-            current = get_layout_info()
-            if current is None or current[0] == us_index:
-                set_layout(active)
-                info['restored'] = True
-        except UKeyError as e:
-            print('ukey.py: warning: could not restore keyboard layout: %s'
-                  % e, file=sys.stderr)
+        if restore_layout:
+            try:
+                current = get_layout_info()
+                if current is None or current[0] == us_index:
+                    set_layout(active)
+                    info['restored'] = True
+            except UKeyError as e:
+                print('ukey.py: warning: could not restore keyboard layout: %s'
+                      % e, file=sys.stderr)
 
 
-def type_text(text, delay=0.03, switch_layout=True):
+def type_text(text, delay=0.03, switch_layout=True, restore_layout=False):
     combos = text_to_combos(text)
     if not combos:
         print('typed 0 chars')
         return
-    with ensure_us_layout(switch_layout=switch_layout) as info:
+    with ensure_us_layout(switch_layout=switch_layout,
+                          restore_layout=restore_layout) as info:
         send_combos(combos, delay=delay)
     if info['switched']:
         print('typed %d chars layout=us switched-from=%s restored=%s'
               % (len(text), info['previous'], info['restored']))
     else:
-        print('typed %d chars layout=%s' % (len(text), info['short']))
+        print('typed %d chars layout=%s restored=%s'
+              % (len(text), info['short'], info['restored']))
 
 
 def send_combo(combo):
@@ -338,12 +343,14 @@ def main(argv=None):
     if argv and argv[0] == 'type':
         ap = argparse.ArgumentParser(prog='ukey.py type')
         ap.add_argument('--no-layout-switch', action='store_true')
+        ap.add_argument('--restore-layout', action='store_true')
         ap.add_argument('--delay', type=float, default=0.03)
         ap.add_argument('text')
         ns = ap.parse_args(argv[1:])
         try:
             type_text(ns.text, delay=max(0.0, ns.delay),
-                      switch_layout=not ns.no_layout_switch)
+                      switch_layout=not ns.no_layout_switch,
+                      restore_layout=ns.restore_layout)
         except UKeyError as e:
             print('ukey.py: %s' % e, file=sys.stderr)
             return 1

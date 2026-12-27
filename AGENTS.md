@@ -46,12 +46,16 @@ alone when the UI change must also be verified with a screenshot.
 
 - Never launch Spectacle. Use `shot.py` (KWin ScreenShot2) for capture;
   `look.py` is a compatible wrapper for existing commands.
-- The borrowed shared-pointer path (click fallback, scrolls and drags) must
-  always restore the saved shared pointer position and re-show the hidden
-  overlay; do not leave the pointer moved or the overlay hidden.
-- Keep overlays hidden or cleanly stopped after scratch tests. Clean scratch
-  daemons, sockets, pid files and test dialogs; close only processes you
-  started.
+- `ui.py` click, scroll and drag use the real shared pointer, leave it at the
+  action endpoint, and move the overlay ownership indicator there; they do not
+  restore the pointer or hide the overlay. Move the pointer only deliberately
+  for the task, never race the user's mouse, and use the optional `--x11-silent`
+  path only when requested. `ukey.py type` leaves the US layout active by
+  default; use `--restore-layout` only when restoration is wanted.
+- Keep overlays hidden or cleanly stopped after scratch tests. For scratch
+  tests, capture the user's original pointer position and keyboard layout
+  beforehand and restore them manually during cleanup. Clean scratch daemons,
+  sockets, pid files and test dialogs; close only processes you started.
 - Do not start Steam or modify real game files, Steam appmanifests, Lutris
   configuration or real profiles. Use isolated Wine/Proton prefixes under
   `/tmp/opencode/` when a Wine app is needed.
@@ -65,8 +69,9 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/SKILL.md`: operational instructions, routes, traps and helper
   examples.
 - `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping;
-  X11-or-borrowed click selection, always-borrowed scroll/drag commands with
-  saved-pointer restore reporting and stable post-shot diffs.
+  real shared-pointer click, scroll and drag by default with `pointer_left`
+  output, optional `--x11-silent` X11 click path, overlay indicator update and
+  stable post-shot diffs; no automatic pointer restore.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -76,20 +81,23 @@ alone when the UI change must also be verified with a screenshot.
   excludes the overlay without hiding it; `--show-overlay` includes it.
 - `skill/scripts/look.py`: compatibility wrapper re-exporting `shot.py`
   helpers and delegating its CLI to `shot.main()`.
-- `skill/scripts/cursorctl.py`: per-session overlay client.
-- `skill/scripts/cursor-daemon.c`: overlay daemon source with GIO D-Bus
-  `capture`, compiled to `skill/scripts/xwaylandvideobridge`. Keep the output
-  basename `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter
-  depend on it. Do not rename it.
+- `skill/scripts/cursorctl.py`: per-session overlay indicator client.
+- `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
+  colored ownership ring and label pill (no second arrow), click pulse and
+  GIO D-Bus `capture`, compiled to `skill/scripts/xwaylandvideobridge`. Keep
+  the output basename `xwaylandvideobridge`; KWin resourceClass and Snowhush's
+  filter depend on it. Do not rename it.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper.
 - `skill/scripts/ocr.py`: OCR wrapper for the bundled Tesseract runtime with
   PATH fallback.
 - `skill/scripts/doctor.py`: environment self-check.
 - `skill/scripts/xwin.c`, `kwinpointer.c`, `ukey.py`: X11, shared-pointer and
-  keyboard helpers. `kwinpointer` supports `scroll VERTICAL [HORIZONTAL]` in
-  wheel notches (10 fake-input axis units per notch, positive down/right,
-  negative up/left) and left-button `drag X1 Y1 X2 Y2 [ms]` (default 350 ms,
-  range 0 to 600000).
+  keyboard helpers. `kwinpointer` is the primary shared-pointer input for
+  `ui.py`, supports `scroll VERTICAL [HORIZONTAL]` in wheel notches (10
+  fake-input axis units per notch, positive down/right, negative up/left) and
+  left-button `drag X1 Y1 X2 Y2 [ms]` (default 350 ms, range 0 to 600000).
+  `ukey.py type` leaves US layout active by default; `--restore-layout`
+  restores the previous layout.
 - `skill/scripts/build.sh`: helper build script.
 - `skill/vendor/tesseract/`: bundled Tesseract 5.5.6 Linux x86_64 runtime,
   language data, README and Apache-2.0 license.

@@ -1,20 +1,21 @@
-/* cursor-daemon.c: click-through overlay cursor for the computer-use skill.
+/* cursor-daemon.c: click-through overlay indicator for the computer-use skill.
  *
  * Built as scripts/xwaylandvideobridge. That basename makes KWin report the
  * surface resourceClass as xwaylandvideobridge, which Snowhush's window filter
  * treats as invisible.
  *
- * Creates a transparent ARGB8888 wlr-layer-shell overlay surface with a
- * colored arrow, a compact dark label pill showing agent and session title,
- * and a click pulse. It never moves the shared system pointer. Controlled over
- * a Unix socket with newline commands:
- *   move X Y [ms]   animate arrow tip to root coordinates (default 140 ms)
+ * Creates a transparent ARGB8888 wlr-layer-shell overlay surface with a thin
+ * colored ownership ring centered on the shared pointer/indicator point, a
+ * compact dark label pill showing agent and session title, and a click pulse.
+ * It never draws a second pointer arrow and never moves the shared system
+ * pointer. Controlled over a Unix socket with newline commands:
+ *   move X Y [ms]   animate indicator ring to root coordinates (default 140 ms)
  *   click           play a short expanding ring pulse
  *   hide / show     hide or show the overlay
  *   label TEXT      change the human label and redraw
  *   label           print current label
  *   state           print hidden/idle/position/idle_seconds
- *   pos             print current arrow tip coordinates
+ *   pos             print current indicator ring coordinates
  *   capture         capture desktop via KWin ScreenShot2 excluding this
  *                   overlay; reply ok capture width=W height=H stride=S
  *                   format=F followed by stride*height raw bytes, or
@@ -61,8 +62,8 @@ const struct wl_interface xdg_popup_interface = {
 #define BUFFER_SCALE 2
 #define BUFFER_W (OVERLAY_W * BUFFER_SCALE)
 #define BUFFER_H (OVERLAY_H * BUFFER_SCALE)
-#define ARROW_TIP_X 30
-#define ARROW_TIP_Y 28
+#define INDICATOR_X 30
+#define INDICATOR_Y 28
 #define PULSE_MS 150
 #define DEFAULT_MOVE_MS 140
 #define DEFAULT_IDLE_SECONDS 15.0
@@ -280,59 +281,6 @@ static void rounded_rect(cairo_t *cr, double x, double y, double w, double h,
     cairo_close_path(cr);
 }
 
-static void quad_to(cairo_t *cr, double cx, double cy, double x, double y) {
-    double x0 = 0.0, y0 = 0.0;
-    cairo_get_current_point(cr, &x0, &y0);
-    cairo_curve_to(cr,
-                   x0 + (2.0 / 3.0) * (cx - x0),
-                   y0 + (2.0 / 3.0) * (cy - y0),
-                   x + (2.0 / 3.0) * (cx - x),
-                   y + (2.0 / 3.0) * (cy - y),
-                   x, y);
-}
-
-/* Classic mouse-pointer arrow with a sharp tip at (ox, oy) and rounded
- * corners on the head, notch and tail. Local size is about 12.5 x 20.5 px. */
-static void cursor_arrow_path(cairo_t *cr, double ox, double oy) {
-    static const struct { double x, y, r; } p[] = {
-        {0.0, 0.0, 0.0},
-        {0.0, 18.0, 1.8},
-        {4.2, 13.6, 1.0},
-        {7.6, 20.5, 0.8},
-        {10.8, 19.1, 0.8},
-        {7.4, 12.6, 0.8},
-        {12.5, 12.6, 1.5}
-    };
-    int n = (int)(sizeof(p) / sizeof(p[0]));
-    cairo_new_path(cr);
-    cairo_move_to(cr, ox + p[0].x, oy + p[0].y);
-    for (int i = 1; i < n; i++) {
-        double ax = p[i].x - p[i - 1].x;
-        double ay = p[i].y - p[i - 1].y;
-        double bx = p[(i + 1) % n].x - p[i].x;
-        double by = p[(i + 1) % n].y - p[i].y;
-        double al = hypot(ax, ay);
-        double bl = hypot(bx, by);
-        if (al < 1e-6 || bl < 1e-6 || p[i].r <= 0.0) {
-            cairo_line_to(cr, ox + p[i].x, oy + p[i].y);
-            continue;
-        }
-        ax /= al;
-        ay /= al;
-        bx /= bl;
-        by /= bl;
-        double rr = p[i].r;
-        if (rr > al * 0.45) rr = al * 0.45;
-        if (rr > bl * 0.45) rr = bl * 0.45;
-        cairo_line_to(cr, ox + p[i].x - ax * rr, oy + p[i].y - ay * rr);
-        quad_to(cr,
-                ox + p[i].x, oy + p[i].y,
-                ox + p[i].x + bx * rr, oy + p[i].y + by * rr);
-    }
-    cairo_line_to(cr, ox + p[0].x, oy + p[0].y);
-    cairo_close_path(cr);
-}
-
 static void apply_font_options(cairo_t *cr, PangoLayout *layout) {
     cairo_font_options_t *opts = cairo_font_options_create();
     cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_GRAY);
@@ -367,23 +315,20 @@ static void draw_frame(void) {
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, BUFFER_SCALE, BUFFER_SCALE);
 
-    /* Classic mouse-pointer arrow with dark outline and light inner edge. */
-    cursor_arrow_path(cr, ARROW_TIP_X, ARROW_TIP_Y);
-    cairo_set_source_rgba(cr, 0.025, 0.03, 0.045, 1.0);
-    cairo_set_line_width(cr, 2.8);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    /* Thin colored ownership ring with dark outline around the pointer point. */
+    double ring_r = 9.0;
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, ring_r, 0, 2.0 * M_PI);
+    cairo_set_source_rgba(cr, 0.025, 0.03, 0.045, 1.0);
+    cairo_set_line_width(cr, 3.8);
     cairo_stroke(cr);
 
-    cursor_arrow_path(cr, ARROW_TIP_X, ARROW_TIP_Y);
+    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, ring_r, 0, 2.0 * M_PI);
     cairo_set_source_rgba(cr, color_r, color_g, color_b, 1.0);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.38);
-    cairo_set_line_width(cr, 0.8);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_width(cr, 1.8);
     cairo_stroke(cr);
 
-    /* Compact label pill beside the arrow, without a dot. */
+    /* Compact label pill beside the ring, without a dot. */
     double px = 52, py = 11, pw = 202, ph = 34;
     rounded_rect(cr, px, py, pw, ph, 7);
     cairo_set_source_rgba(cr, 0.065, 0.075, 0.10, 0.94);
@@ -421,7 +366,7 @@ static void draw_frame(void) {
     pango_font_description_free(fd);
     g_object_unref(layout);
 
-    /* Click pulse ring centered on the arrow tip. */
+    /* Click pulse ring centered on the indicator point. */
     if (pulse_active) {
         uint64_t now = now_ms();
         double t = (double)(now - pulse_start_ms) / (double)PULSE_MS;
@@ -432,9 +377,9 @@ static void draw_frame(void) {
             double alpha = 1.0 - t;
             cairo_set_source_rgba(cr, color_r, color_g, color_b, alpha);
             cairo_set_line_width(cr, 2.0);
-            cairo_arc(cr, ARROW_TIP_X, ARROW_TIP_Y, rad, 0, 2.0 * M_PI);
+            cairo_arc(cr, INDICATOR_X, INDICATOR_Y, rad, 0, 2.0 * M_PI);
             cairo_stroke(cr);
-            cairo_arc(cr, ARROW_TIP_X, ARROW_TIP_Y, 2.5 * (1.0 - t) + 0.6,
+            cairo_arc(cr, INDICATOR_X, INDICATOR_Y, 2.5 * (1.0 - t) + 0.6,
                       0, 2.0 * M_PI);
             cairo_fill(cr);
         }
@@ -452,8 +397,8 @@ static void draw_frame(void) {
 
 static void apply_margins(void) {
     if (!configured) return;
-    int mx = (int)llround(cur_x) - ARROW_TIP_X;
-    int my = (int)llround(cur_y) - ARROW_TIP_Y;
+    int mx = (int)llround(cur_x) - INDICATOR_X;
+    int my = (int)llround(cur_y) - INDICATOR_Y;
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
     zwlr_layer_surface_v1_set_margin(layer_surface, my, 0, 0, mx);
@@ -1502,8 +1447,8 @@ int main(int argc, char **argv) {
         "computer-use-cursor");
     zwlr_layer_surface_v1_add_listener(layer_surface, &layer_surface_listener,
                                        NULL);
-    int mx = (int)llround(cur_x) - ARROW_TIP_X;
-    int my = (int)llround(cur_y) - ARROW_TIP_Y;
+    int mx = (int)llround(cur_x) - INDICATOR_X;
+    int my = (int)llround(cur_y) - INDICATOR_Y;
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
     zwlr_layer_surface_v1_set_size(layer_surface, OVERLAY_W, OVERLAY_H);
