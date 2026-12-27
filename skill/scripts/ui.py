@@ -1086,6 +1086,40 @@ def cmd_map(args, session):
     return 0
 
 
+def cmd_click_map(args, session):
+    state = load_state(session)
+    if state is None:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    _overlay, map_path = map_paths(session)
+    try:
+        doc = json.loads(map_path.read_text())
+    except (OSError, ValueError):
+        raise UIError(
+            "no element map for this session; run ui.py map first")
+    if not isinstance(doc, dict):
+        raise UIError(
+            "no element map for this session; run ui.py map first")
+    if not element_map.state_matches(doc.get("state"), state):
+        raise UIError("element map is stale; run ui.py map first")
+    elements = doc.get("elements") or []
+    index = args.index
+    if index < 1 or index > len(elements):
+        raise UIError(
+            "element %d out of range (1..%d)" % (index, len(elements)))
+    el = elements[index - 1]
+    center = el.get("center") or {}
+    px = float(center["px"])
+    py = float(center["py"])
+    print('map-element index=%d src=%s kind=%s label="%s" px=%d,%d'
+          % (index, el.get("source", ""), el.get("kind", ""),
+             element_map.text_label(el.get("label", "")),
+             int(round(px)), int(round(py))))
+    click_args = argparse.Namespace(
+        px=px, py=py, button=args.button, double=args.double,
+        x11_silent=False, no_shot=args.no_shot, shot=args.shot)
+    return cmd_click_pixel(click_args, session)
+
+
 def cmd_find(args, session):
     cmd = [AX, "click", args.text]
     if args.app:
@@ -1278,6 +1312,15 @@ def main():
     p.add_argument("--out", default=None)
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_map)
+
+    p = sub.add_parser("click-map")
+    add_session(p)
+    p.add_argument("index", type=int)
+    p.add_argument("--button", choices=("left", "right", "middle"),
+                   default="left")
+    p.add_argument("--double", action="store_true")
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_click_map)
 
     p = sub.add_parser("find")
     add_session(p)

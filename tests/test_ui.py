@@ -2642,6 +2642,104 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertFalse(args.no_cv)
         self.assertFalse(args.json)
 
+    def _write_map(self, state, elements):
+        doc = {
+            "version": 1, "session": self.session, "created": 1,
+            "overlay": "/tmp/map.png",
+            "state": element_map.state_snapshot(state),
+            "counters": {"elements": len(elements), "truncated": 0,
+                         "ax": "on", "ax_skipped": 0, "ax_unlocated": 0,
+                         "ocr": "on", "cv": "on"},
+            "elements": elements,
+        }
+        _overlay, map_path = ui.map_paths(self.session)
+        map_path.parent.mkdir(parents=True, exist_ok=True)
+        map_path.write_text(json.dumps(doc))
+
+    def _click_map_element(self):
+        return {
+            "index": 1, "source": "ocr", "kind": "text", "label": "Save",
+            "actions": "", "box": {"x": 90, "y": 90, "w": 20, "h": 20},
+            "center": {"px": 100, "py": 100},
+            "root": {"x": 150, "y": 150},
+        }
+
+    def _click_map_args(self, **overrides):
+        values = dict(index=1, button="left", double=False, no_shot=True,
+                      shot=False)
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def test_click_map_clicks_element_center(self):
+        state = self._make_state()
+        self._write_map(state, [self._click_map_element()])
+        args = self._click_map_args()
+        commands, fake_run = self._fake_run()
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = ui.cmd_click_map(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "150", "150", "0"]),
+            ("kwinpointer", ["click", "272"]),
+        ])
+        self._assert_no_cursorctl_cli(commands)
+        self.assertEqual(self.daemon_commands, [
+            "state",
+            "move 150 150 0",
+            "click left",
+        ])
+        self.assertIn(
+            'map-element index=1 src=ocr kind=text label="Save" '
+            'px=100,100', out.getvalue())
+
+    def test_click_map_missing_map_errors(self):
+        self._make_state()
+        args = self._click_map_args()
+        with self.assertRaises(ui.UIError):
+            ui.cmd_click_map(args, self.session)
+
+    def test_click_map_stale_map_errors(self):
+        state = self._make_state()
+        self._write_map(state, [self._click_map_element()])
+        state["updated"] = int(state.get("updated", 0)) + 1
+        ui.save_state(self.session, state)
+        args = self._click_map_args()
+        with self.assertRaises(ui.UIError) as ctx:
+            ui.cmd_click_map(args, self.session)
+        self.assertIn("stale", str(ctx.exception))
+
+    def test_click_map_out_of_range_errors(self):
+        state = self._make_state()
+        self._write_map(state, [self._click_map_element()])
+        for index in (0, 2):
+            args = self._click_map_args(index=index)
+            with self.assertRaises(ui.UIError):
+                ui.cmd_click_map(args, self.session)
+
+    def test_click_map_parser_defaults(self):
+        captured = {}
+
+        def fake_cmd(args, session):
+            captured["args"] = args
+            return 0
+
+        with mock.patch.object(ui, "ensure_session_env"), \
+                mock.patch.object(ui, "cmd_click_map",
+                                  side_effect=fake_cmd), \
+                mock.patch.object(sys, "argv",
+                                  ["ui.py", "click-map", "3"]):
+            self.assertEqual(ui.main(), 0)
+        args = captured["args"]
+        self.assertEqual(args.index, 3)
+        self.assertEqual(args.button, "left")
+        self.assertFalse(args.double)
+        self.assertFalse(args.no_shot)
+        self.assertFalse(args.shot)
+        self.assertFalse(hasattr(args, "x11_silent"))
+
 
 class UiDaemonCommandTests(unittest.TestCase):
     sock = Path("/tmp/opencode/test.sock")
