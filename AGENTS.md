@@ -82,10 +82,11 @@ alone when the UI change must also be verified with a screenshot.
   real shared-pointer click, scroll and drag by default with `pointer_left`
   output, optional `--x11-silent` X11 click path, best-effort overlay updates
   through direct daemon-socket commands (auto-starting via `cursorctl status`
-  when needed; instant click/scroll placement plus button-specific pulse and
-  chevrons, synchronized background-drag animation with direct daemon-socket
-  endpoint move and press-delay accounting) and stable post-shot diffs; no
-  automatic pointer restore and no manual indicator movement path.
+  only for the placement move; instant click/scroll placement plus
+  button-specific pulse and chevrons, synchronized background-drag animation
+  using kwinpointer's readiness marker and a direct daemon-socket endpoint move
+  for the full duration) and stable post-shot diffs; no automatic pointer
+  restore and no manual indicator movement path.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -118,7 +119,9 @@ alone when the UI change must also be verified with a screenshot.
   keyboard helpers. `kwinpointer` is the primary shared-pointer input for
   `ui.py`, supports `scroll VERTICAL [HORIZONTAL]` in wheel notches (10
   fake-input axis units per notch, positive down/right, negative up/left) and
-  left-button `drag X1 Y1 X2 Y2 [ms]` (default 350 ms, range 0 to 600000).
+  left-button `drag X1 Y1 X2 Y2 [ms] [--ready]` (default 350 ms, range 0 to
+  600000); `--ready` prints and flushes `ready` after the press roundtrip just
+  before motion.
   `ukey.py type` leaves US layout active by default; `--restore-layout`
   restores the previous layout.
 - `skill/scripts/build.sh`: helper build script.
