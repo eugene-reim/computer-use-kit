@@ -192,10 +192,20 @@ target (the click goes to the box center).
 Deterministic heuristic; exact thresholds are builder-owned and tuned against
 test screenshots, with these properties:
 
-- Work on a grayscale downscale (about 1/4) of the view image; compute an
-  edge mask with a Pillow filter and fixed threshold.
-- 8-connected components on the edge mask, boxes scaled back to view pixels,
-  nearby components merged with a small gap.
+- Work on grayscale at full view resolution by default (`CV_DOWNSCALE = 1`,
+  with an optional non-ringing `Image.BOX` downscale for any other factor);
+  compute an edge mask with a Pillow filter and fixed threshold. Full
+  resolution avoids resampling halos that bridge narrow gaps between adjacent
+  controls or add inner edge rings.
+- 8-connected components on the edge mask, boxes mapped back to view pixels.
+  Nearby fragment components merge with a small gap, except that two boxes
+  already valid as standalone candidates never merge, so adjacent controls do
+  not chain into one box.
+- Dedupe overlapping or concentric candidates, keeping the tighter box: a
+  candidate is dropped when its overlap is at least 0.80 of the smaller box
+  and the smaller area is at least 0.25 of the larger (comparable duplicates
+  such as an outer ring or halo around a control); boxes that differ greatly
+  in size (a container and a small child) are both kept.
 - Drop candidates smaller than a minimum size, candidates larger than a
   sensible maximum fraction of the view, and candidates overlapping AX/OCR
   boxes beyond a threshold.

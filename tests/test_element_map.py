@@ -204,6 +204,20 @@ class ElementCvTests(unittest.TestCase):
         self.assertEqual(len(boxes), 1)
         self.assertLessEqual(boxes[0]["w"], 80)
 
+    def test_cv_large_inner_block_dedupes_enclosing_container(self):
+        im = Image.new("RGB", (1280, 720), (240, 240, 240))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([200, 150, 320, 210], outline=(40, 40, 40), width=3)
+        draw.rectangle([230, 160, 290, 200], fill=(40, 40, 40))
+        boxes = element_map.cv_candidates(im)
+        self.assertEqual(len(boxes), 1)
+        box = boxes[0]
+        self.assertLessEqual(box["w"], 70)
+        self.assertLessEqual(box["h"], 50)
+        self.assertTrue(box["x"] > 200 and box["y"] > 150)
+        self.assertTrue(box["x"] + box["w"] < 320)
+        self.assertTrue(box["y"] + box["h"] < 210)
+
     def test_cv_dedupe_keeps_distinct_boxes(self):
         boxes = [
             {"x": 100, "y": 100, "w": 300, "h": 200, "edges": 200},
