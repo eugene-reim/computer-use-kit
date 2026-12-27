@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -9,9 +10,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 
+import element_map  # noqa: E402,F401
 import ui  # noqa: E402
 
 
@@ -262,6 +266,16 @@ class UiStateTests(unittest.TestCase):
         self.assertEqual(result["xid"], 0x222)
         self.assertEqual(saved["xid"], 0x222)
         self.assertEqual(saved["path"], "/tmp/new.jpg")
+
+
+OCR_JSON = {
+    "lines": [{"index": 1, "text": "Save", "x": 10, "y": 20, "w": 40,
+               "h": 14, "cx": 30, "cy": 27, "conf": 90.0}]
+}
+AX_TEXT = (
+    "app=demo role=button name=Open extents=100,200,300,40 actions=click\n"
+    "elements=1\n"
+)
 
 
 class UiSharedPointerTests(unittest.TestCase):
@@ -2420,6 +2434,213 @@ class UiSharedPointerTests(unittest.TestCase):
                                    "--x11-silent"]):
             self.assertEqual(ui.main(), 0)
         self.assertTrue(captured["click-at"].x11_silent)
+
+    def _map_args(self, **overrides):
+        values = dict(app=None, limit=60, cv_max=20, no_ocr=False,
+                      no_ax=False, no_cv=False, out=None, json=False)
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def _make_map_state(self, **kwargs):
+        state = self._make_state(**kwargs)
+        img_path = ui.WORK_DIR / "map-shot.png"
+        Image.new("RGB", (state["view_w"], state["view_h"]),
+                  (255, 255, 255)).save(img_path, "PNG")
+        state["path"] = str(img_path)
+        ui.save_state(self.session, state)
+        return state
+
+    def _map_handler(self, ocr=None, ax_list=None, extra=None):
+        def handler(cmd_s):
+            name = Path(cmd_s[0]).name
+            if name == "ocr.py" and len(cmd_s) > 1 and cmd_s[1] == "image":
+                if ocr is not None:
+                    return ocr(cmd_s)
+                return FakeResult(stdout=json.dumps(OCR_JSON))
+            if name == "ax.py" and len(cmd_s) > 1 and cmd_s[1] == "list":
+                if ax_list is not None:
+                    return ax_list(cmd_s)
+                return FakeResult(stdout=AX_TEXT)
+            if extra is not None:
+                return extra(cmd_s)
+            return None
+
+        return handler
+
+    def test_map_builds_overlay_table_and_json(self):
+        state = self._make_map_state()
+        before = ui.state_path(self.session).read_bytes()
+        args = self._map_args()
+        commands, fake_run = self._fake_run(self._map_handler())
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_map(args, self.session)
+        self.assertEqual(rc, 0)
+        overlay, map_path = ui.map_paths(self.session)
+        self.assertTrue(overlay.exists())
+        self.assertTrue(map_path.exists())
+        self.assertEqual(ui.state_path(self.session).read_bytes(), before)
+        text = out.getvalue()
+        first = text.splitlines()[0]
+        self.assertIn(
+            "elements=2 truncated=0 ax=on ax_skipped=0 ax_unlocated=0 "
+            "ocr=on cv=on", first)
+        self.assertIn("mapping=root_x+crop_x+px/scale", text)
+        for cmd_s in commands:
+            self.assertNotIn("kwinpointer", " ".join(cmd_s))
+            self.assertFalse(cmd_s[0].endswith("look.py"))
+        doc = json.loads(map_path.read_text())
+        for key in ("version", "session", "created", "overlay", "state",
+                    "counters", "elements"):
+            self.assertIn(key, doc)
+        self.assertEqual(len(doc["elements"]), 2)
+        self.assertEqual(doc["counters"]["elements"], 2)
+        self.assertEqual(self._seq(commands), [
+            ("ocr.py", ["image", state["path"], "--json"]),
+            ("ax.py", ["list", "--limit", "300"]),
+        ])
+
+    def test_map_json_mode_prints_one_json_object(self):
+        self._make_map_state()
+        args = self._map_args(json=True)
+        commands, fake_run = self._fake_run(self._map_handler())
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_map(args, self.session)
+        self.assertEqual(rc, 0)
+        doc = json.loads(out.getvalue())
+        self.assertIn("elements", doc)
+        self.assertIn("counters", doc)
+        self.assertEqual(len(doc["elements"]), 2)
+        self.assertEqual(doc["counters"]["ocr"], "on")
+        self.assertEqual(doc["counters"]["ax"], "on")
+        self.assertEqual(doc["counters"]["cv"], "on")
+
+    def test_map_degrades_when_ocr_or_ax_unavailable(self):
+        self._make_map_state()
+
+        def ocr(cmd_s):
+            return FakeResult(returncode=2, stderr="no tesseract")
+
+        def ax_list(cmd_s):
+            raise ui.UIError("timeout after 30s")
+
+        args = self._map_args()
+        commands, fake_run = self._fake_run(
+            self._map_handler(ocr=ocr, ax_list=ax_list))
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_map(args, self.session)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("ax=unavailable", text)
+        self.assertIn("ocr=unavailable", text)
+        self.assertIn("cv=on", text)
+        self.assertIn("elements=0", text)
+        self.assertIn("ocr", err.getvalue())
+        self.assertIn("ax", err.getvalue())
+
+    def test_map_ax_app_lookup_for_window_source(self):
+        self._make_map_state(source="window", xid=0x123, root_x=10,
+                             root_y=20, full_w=800, full_h=600,
+                             crop=(0, 0, 800, 600), view=(1280, 720),
+                             scale=0.666667)
+
+        def extra(cmd_s):
+            name = Path(cmd_s[0]).name
+            if name == "xwin" and cmd_s[1] == "info" and \
+                    cmd_s[2] in ("291", "0x123"):
+                return FakeResult(stdout=(
+                    "0x123 geom=800x600 root=10,20 name=Demo "
+                    "wmclass=demo\n"))
+            if name == "ax.py" and cmd_s[1] == "apps":
+                return FakeResult(stdout="app=Demo\n")
+            return None
+
+        args = self._map_args()
+        commands, fake_run = self._fake_run(
+            self._map_handler(extra=extra))
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_map(args, self.session)
+        self.assertEqual(rc, 0)
+        ax_lists = [c for c in commands
+                    if Path(c[0]).name == "ax.py" and c[1] == "list"]
+        self.assertTrue(ax_lists)
+        self.assertTrue(any("--app" in c and "Demo" in c
+                            for c in ax_lists))
+
+    def test_map_missing_image_file_errors(self):
+        state = self._make_map_state()
+        state["path"] = str(ui.WORK_DIR / "gone.png")
+        ui.save_state(self.session, state)
+        args = self._map_args()
+        commands, fake_run = self._fake_run(self._map_handler())
+        with mock.patch.object(ui, "run", side_effect=fake_run):
+            with self.assertRaises(ui.UIError):
+                ui.cmd_map(args, self.session)
+        self.assertEqual(commands, [])
+
+    def test_map_rejects_limit_below_one(self):
+        self._make_map_state()
+        args = self._map_args(limit=0)
+        commands, fake_run = self._fake_run(self._map_handler())
+        with mock.patch.object(ui, "run", side_effect=fake_run):
+            with self.assertRaises(ui.UIError):
+                ui.cmd_map(args, self.session)
+        self.assertEqual(commands, [])
+
+    def test_map_out_overrides_only_overlay(self):
+        self._make_map_state()
+        custom = ui.WORK_DIR / "sub" / "custom.png"
+        args = self._map_args(out=str(custom))
+        commands, fake_run = self._fake_run(self._map_handler())
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_map(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertTrue(custom.exists())
+        default_overlay, map_path = ui.map_paths(self.session)
+        self.assertFalse(default_overlay.exists())
+        self.assertTrue(map_path.exists())
+        doc = json.loads(map_path.read_text())
+        self.assertEqual(doc["overlay"], str(custom))
+
+    def test_map_parser_defaults(self):
+        captured = {}
+
+        def fake_cmd(args, session):
+            captured["args"] = args
+            return 0
+
+        with mock.patch.object(ui, "ensure_session_env"), \
+                mock.patch.object(ui, "cmd_map", side_effect=fake_cmd), \
+                mock.patch.object(sys, "argv", ["ui.py", "map"]):
+            self.assertEqual(ui.main(), 0)
+        args = captured["args"]
+        self.assertEqual(args.limit, 60)
+        self.assertEqual(args.cv_max, 20)
+        self.assertIsNone(args.app)
+        self.assertIsNone(args.out)
+        self.assertFalse(args.no_ocr)
+        self.assertFalse(args.no_ax)
+        self.assertFalse(args.no_cv)
+        self.assertFalse(args.json)
 
 
 class UiDaemonCommandTests(unittest.TestCase):
