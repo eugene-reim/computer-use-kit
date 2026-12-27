@@ -2,7 +2,7 @@
 
 import re
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 _AX_RE = re.compile(
     r"app=(.*) role=(.*) name=(.*) "
@@ -311,3 +311,226 @@ def cv_elements(image, state, cv_max=20):
             continue
         elements.append(_element("cv", "region", "", "", clamped, state))
     return elements
+
+
+# --- Merge, annotate, document and text formatting --------------------------
+
+SOURCE_COLORS = {
+    "ax": (0, 170, 0),
+    "ocr": (30, 110, 240),
+    "cv": (230, 150, 0),
+}
+
+STATE_KEYS = (
+    "path", "root_x", "root_y", "full_w", "full_h",
+    "crop_x", "crop_y", "crop_w", "crop_h",
+    "view_w", "view_h", "scale", "source", "xid", "updated",
+)
+
+
+def _box_area(box):
+    return max(0, box["w"]) * max(0, box["h"])
+
+
+def _overlap_area(a, b):
+    x0 = max(a["x"], b["x"])
+    y0 = max(a["y"], b["y"])
+    x1 = min(a["x"] + a["w"], b["x"] + b["w"])
+    y1 = min(a["y"] + a["h"], b["y"] + b["h"])
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    return (x1 - x0) * (y1 - y0)
+
+
+def _overlap_ratio(a, b):
+    smaller = min(_box_area(a), _box_area(b))
+    if smaller <= 0:
+        return 0.0
+    return _overlap_area(a, b) / smaller
+
+
+def _center_inside(center, box):
+    px = center["px"]
+    py = center["py"]
+    return (box["x"] <= px < box["x"] + box["w"]
+            and box["y"] <= py < box["y"] + box["h"])
+
+
+def combine_elements(ax_elems, ocr_elems, cv_elems, limit=60):
+    """Merge AX, OCR and CV elements, drop duplicates, sort and index."""
+    kept_ax = [dict(el) for el in ax_elems]
+    for ax_el in kept_ax:
+        ax_el.setdefault("source", "ax")
+
+    kept_ocr = []
+    for ocr_el in ocr_elems:
+        ocr_el = dict(ocr_el)
+        ocr_el.setdefault("source", "ocr")
+        matched_ax = None
+        for ax_el in kept_ax:
+            if (ax_el.get("source") == "ax"
+                    and (_center_inside(ocr_el["center"], ax_el["box"])
+                         or _overlap_ratio(ocr_el["box"], ax_el["box"]) > 0.5)):
+                matched_ax = ax_el
+                break
+        if matched_ax is not None:
+            if not str(matched_ax.get("label") or "").strip():
+                matched_ax["label"] = ocr_el["label"]
+            continue
+        kept_ocr.append(ocr_el)
+
+    blockers = kept_ax + kept_ocr
+
+    kept_cv = []
+    for cv_el in cv_elems:
+        cv_el = dict(cv_el)
+        cv_el.setdefault("source", "cv")
+        if any(_overlap_ratio(cv_el["box"], other["box"]) > 0.4
+               for other in blockers):
+            continue
+        kept_cv.append(cv_el)
+
+    ordered = kept_ax + kept_ocr + kept_cv
+    if limit is None:
+        limit = max(0, len(ordered))
+    limit = max(0, int(limit))
+    kept = ordered[:limit]
+    truncated = len(ordered) - len(kept)
+    kept.sort(key=lambda el: (
+        el["center"]["py"] // 16, el["center"]["px"]))
+    result = []
+    for index, el in enumerate(kept, 1):
+        item = dict(el)
+        item["index"] = index
+        result.append(item)
+    return result, truncated
+
+
+def annotate_image(image, elements):
+    """Return an RGB copy of ``image`` with boxes and index badges drawn."""
+    out = image.convert("RGB").copy()
+    draw = ImageDraw.Draw(out)
+    font = ImageFont.load_default()
+    width, height = out.size
+    for position, el in enumerate(elements, 1):
+        index = int(el.get("index", position))
+        source = el.get("source", "")
+        color = SOURCE_COLORS.get(source, (255, 0, 0))
+        box = el["box"]
+        x0 = int(box["x"])
+        y0 = int(box["y"])
+        x1 = x0 + int(box["w"]) - 1
+        y1 = y0 + int(box["h"]) - 1
+        if x1 >= x0 and y1 >= y0:
+            draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
+        text = str(index)
+        tb = draw.textbbox((0, 0), text, font=font)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        bx0 = max(0, min(x0, width - 1))
+        by0 = max(0, min(y0, height - 1))
+        bx1 = min(width - 1, bx0 + tw + 4)
+        by1 = min(height - 1, by0 + th + 4)
+        draw.rectangle([bx0, by0, bx1, by1], fill=color)
+        draw.text((bx0 + 2 - tb[0], by0 + 2 - tb[1]), text,
+                  fill=(255, 255, 255), font=font)
+    return out
+
+
+def state_snapshot(state):
+    """Return the stable 15-key view of a screenshot state dict."""
+    state = state or {}
+    return {
+        "path": state.get("path", ""),
+        "root_x": int(state.get("root_x", 0) or 0),
+        "root_y": int(state.get("root_y", 0) or 0),
+        "full_w": int(state.get("full_w", 0) or 0),
+        "full_h": int(state.get("full_h", 0) or 0),
+        "crop_x": int(state.get("crop_x", 0) or 0),
+        "crop_y": int(state.get("crop_y", 0) or 0),
+        "crop_w": int(state.get("crop_w", 0) or 0),
+        "crop_h": int(state.get("crop_h", 0) or 0),
+        "view_w": int(state.get("view_w", 0) or 0),
+        "view_h": int(state.get("view_h", 0) or 0),
+        "scale": float(state.get("scale", 1.0)),
+        "source": state.get("source", ""),
+        "xid": state.get("xid"),
+        "updated": int(state.get("updated", 0) or 0),
+    }
+
+
+def build_map_document(state, session, created, overlay_path,
+                       elements, counters):
+    """Assemble the persisted map JSON document."""
+    return {
+        "version": 1,
+        "session": session,
+        "created": created,
+        "overlay": overlay_path,
+        "state": state_snapshot(state),
+        "counters": counters,
+        "elements": elements,
+    }
+
+
+def state_matches(snapshot, state):
+    """Return True when every snapshot key equals the live state value."""
+    snapshot = snapshot or {}
+    live = state_snapshot(state)
+    for key, value in snapshot.items():
+        if key not in live or live[key] != value:
+            return False
+    return True
+
+
+def text_label(label):
+    """Escape a label for single-line text output."""
+    text = str(label or "")
+    text = text.replace("\\", "\\\\").replace('"', '\\"')
+    return text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+
+
+def format_map_text(doc, map_path):
+    """Render the human-readable map output."""
+    counters = doc.get("counters", {})
+    lines = [
+        "overlay=%s map=%s elements=%d truncated=%d ax=%s "
+        "ax_skipped=%d ax_unlocated=%d ocr=%s cv=%s" % (
+            doc.get("overlay", ""),
+            map_path,
+            int(counters.get("elements", 0)),
+            int(counters.get("truncated", 0)),
+            counters.get("ax", "off"),
+            int(counters.get("ax_skipped", 0)),
+            int(counters.get("ax_unlocated", 0)),
+            counters.get("ocr", "off"),
+            counters.get("cv", "off"),
+        ),
+    ]
+    for position, el in enumerate(doc.get("elements", []), 1):
+        index = int(el.get("index", position))
+        center = el.get("center", {})
+        box = el.get("box", {})
+        px = int(center.get("px", 0))
+        py = int(center.get("py", 0))
+        rx, ry = view_to_root(doc.get("state") or {}, px, py)
+        lines.append(
+            '[%d] src=%s kind=%s label="%s" px=%d,%d root=%d,%d '
+            'box=%d,%d,%d,%d' % (
+                index,
+                el.get("source", ""),
+                el.get("kind", ""),
+                text_label(el.get("label", "")),
+                px,
+                py,
+                rx,
+                ry,
+                int(box.get("x", 0)),
+                int(box.get("y", 0)),
+                int(box.get("w", 0)),
+                int(box.get("h", 0)),
+            ),
+        )
+    lines.append(
+        "mapping=root_x+crop_x+px/scale,root_y+crop_y+py/scale")
+    return "\n".join(lines)

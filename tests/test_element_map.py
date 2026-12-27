@@ -145,3 +145,85 @@ class ElementCvTests(unittest.TestCase):
         self.assertEqual(
             element_map.cv_elements(self._buttons_image(), _state(), cv_max=0),
             [])
+
+
+class ElementCombineTests(unittest.TestCase):
+    def _el(self, source, x, y, w=20, h=12, label="", kind="text"):
+        return {
+            "source": source, "kind": kind, "label": label, "actions": "",
+            "box": {"x": x, "y": y, "w": w, "h": h},
+            "center": {"px": x + w // 2, "py": y + h // 2},
+            "root": {"x": 0, "y": 0},
+        }
+
+    def test_ocr_inside_ax_box_is_dropped_and_can_fill_empty_ax_label(self):
+        ax = [self._el("ax", 10, 10, 100, 30, label="", kind="button")]
+        ocr = [self._el("ocr", 20, 15, 40, 14, label="Go")]
+        elems, truncated = element_map.combine_elements(ax, ocr, [], limit=60)
+        self.assertEqual(truncated, 0)
+        self.assertEqual(len(elems), 1)
+        self.assertEqual(elems[0]["source"], "ax")
+        self.assertEqual(elems[0]["label"], "Go")
+
+    def test_cv_overlapping_ax_or_ocr_is_dropped(self):
+        ax = [self._el("ax", 10, 10, 100, 30, label="OK", kind="button")]
+        cv = [self._el("cv", 15, 12, 40, 30), self._el("cv", 200, 200, 20, 20)]
+        elems, _ = element_map.combine_elements(ax, [], cv, limit=60)
+        self.assertEqual([e["source"] for e in elems], ["ax", "cv"])
+
+    def test_reading_order_and_limit_priority(self):
+        ax = [self._el("ax", 400, 200, label="B", kind="button")]
+        ocr = [self._el("ocr", 20, 10, label="A"),
+               self._el("ocr", 300, 10, label="C")]
+        cv = [self._el("cv", 500, 400)]
+        elems, truncated = element_map.combine_elements(ax, ocr, cv, limit=2)
+        self.assertEqual(truncated, 2)
+        self.assertEqual([e["source"] for e in elems], ["ocr", "ax"])
+        self.assertEqual([e["label"] for e in elems], ["A", "B"])
+        self.assertEqual([e["index"] for e in elems], [1, 2])
+
+    def test_annotate_image_same_size_and_modified(self):
+        im = Image.new("RGB", (200, 120), (255, 255, 255))
+        elems, _ = element_map.combine_elements(
+            [self._el("ax", 20, 10, 60, 24, label="OK", kind="button")], [], [])
+        out = element_map.annotate_image(im, elems)
+        self.assertEqual(out.size, im.size)
+        self.assertNotEqual(out.tobytes(), im.tobytes())
+
+    def test_map_document_keys_and_state_snapshot(self):
+        st = _state()
+        doc = element_map.build_map_document(
+            st, "s1", 1700000001, "/tmp/overlay.png", [], {
+                "elements": 0, "truncated": 0, "ax": "on", "ax_skipped": 0,
+                "ax_unlocated": 0, "ocr": "on", "cv": "on"})
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual(set(doc["state"]), set(element_map.state_snapshot(st)))
+        self.assertEqual(doc["overlay"], "/tmp/overlay.png")
+        self.assertTrue(element_map.state_matches(doc["state"], st))
+        changed = dict(st, updated=st["updated"] + 1)
+        self.assertFalse(element_map.state_matches(doc["state"], changed))
+        self.assertEqual(element_map.text_label('a "b"\nc\\d'),
+                         'a \\"b\\" c\\\\d')
+
+    def test_format_map_text_lines(self):
+        st = _state()
+        elems, _ = element_map.combine_elements(
+            [self._el("ax", 50, 100, 150, 20, label='Save "A"', kind="button")],
+            [self._el("ocr", 10, 10, label="line1\nline2")], [], limit=60)
+        doc = element_map.build_map_document(
+            st, "s1", 1700000001, "/tmp/overlay.png", elems, {
+                "elements": 2, "truncated": 0, "ax": "on", "ax_skipped": 0,
+                "ax_unlocated": 0, "ocr": "on", "cv": "on"})
+        text = element_map.format_map_text(doc, "/tmp/last-map.json")
+        lines = text.splitlines()
+        self.assertEqual(lines[0],
+            "overlay=/tmp/overlay.png map=/tmp/last-map.json elements=2 "
+            "truncated=0 ax=on ax_skipped=0 ax_unlocated=0 ocr=on cv=on")
+        self.assertEqual(lines[1],
+            '[1] src=ocr kind=text label="line1 line2" '
+            'px=20,16 root=40,32 box=10,10,20,12')
+        self.assertEqual(lines[2],
+            '[2] src=ax kind=button label="Save \\"A\\"" '
+            'px=125,110 root=250,220 box=50,100,150,20')
+        self.assertEqual(lines[3],
+            "mapping=root_x+crop_x+px/scale,root_y+crop_y+py/scale")
