@@ -36,7 +36,28 @@ static int test_pool_creates;
 static struct wl_surface *test_last_attached_surface;
 static struct wl_buffer *test_last_attached_buffer;
 
+struct test_buffer_binding {
+    struct wl_buffer *buffer;
+    const struct wl_buffer_listener *listener;
+    void *data;
+};
+static struct test_buffer_binding test_buffer_bindings[64];
+static int test_buffer_binding_count;
+
+static int test_release_buffer(struct wl_buffer *buffer) {
+    for (int i = 0; i < test_buffer_binding_count; i++) {
+        struct test_buffer_binding *binding = &test_buffer_bindings[i];
+        if (binding->buffer == buffer && binding->listener != NULL &&
+            binding->listener->release != NULL) {
+            binding->listener->release(binding->data, buffer);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void test_reset_wayland_stubs(void) {
+    test_buffer_binding_count = 0;
     test_surface_destroy_calls = 0;
     test_layer_destroy_calls = 0;
     test_buffer_destroy_calls = 0;
@@ -149,14 +170,25 @@ static void test_wl_shm_pool_destroy(struct wl_shm_pool *pool) {
 static int test_wl_buffer_add_listener(
         struct wl_buffer *buffer, const struct wl_buffer_listener *listener,
         void *data) {
-    (void)buffer;
-    (void)listener;
-    (void)data;
+    if (test_buffer_binding_count <
+        (int)(sizeof(test_buffer_bindings) /
+              sizeof(test_buffer_bindings[0]))) {
+        struct test_buffer_binding *binding =
+            &test_buffer_bindings[test_buffer_binding_count++];
+        binding->buffer = buffer;
+        binding->listener = listener;
+        binding->data = data;
+    }
     return 0;
 }
 
 static void test_wl_buffer_destroy(struct wl_buffer *buffer) {
-    (void)buffer;
+    for (int i = 0; i < test_buffer_binding_count; i++) {
+        if (test_buffer_bindings[i].buffer == buffer) {
+            test_buffer_bindings[i].listener = NULL;
+            test_buffer_bindings[i].data = NULL;
+        }
+    }
     test_buffer_destroy_calls++;
 }
 
@@ -2237,6 +2269,11 @@ static void test_highlight_wayland_green_lifecycle(void) {
           test_surface_attach_calls == 2,
           "highlight draw uses second double buffer");
 
+    struct wl_buffer *old_buf0 = hl_bufs[0].buffer;
+    struct wl_buffer *old_buf1 = hl_bufs[1].buffer;
+    int destroy_before_replace = test_buffer_destroy_calls;
+    CHECK(old_buf0 != NULL && old_buf1 != NULL,
+          "replacement test has busy buffers to retire");
     CHECK(highlight_start(30, 40, 120, 60, 10, 20, 30) == 0,
           "new highlight start replaces active highlight");
     CHECK(hl_active == 1 && hl_configured == 0 &&
@@ -2246,11 +2283,23 @@ static void test_highlight_wayland_green_lifecycle(void) {
     CHECK(test_surface_destroy_calls >= 1 &&
           test_layer_destroy_calls >= 1,
           "replacement destroys previous highlight surface");
+    CHECK(hl_bufs[0].buffer == old_buf0 && hl_bufs[1].buffer == old_buf1 &&
+          hl_bufs[0].busy == 1 && hl_bufs[1].busy == 1 &&
+          hl_bufs[0].destroy_pending == 1 &&
+          hl_bufs[1].destroy_pending == 1,
+          "replacement retains busy highlight buffers pending release");
+    CHECK(test_buffer_destroy_calls == destroy_before_replace,
+          "replacement does not destroy busy buffers immediately");
+    CHECK(test_release_buffer(old_buf0) && test_release_buffer(old_buf1),
+          "replacement buffers have release handlers");
     CHECK(hl_bufs[0].buffer == NULL && hl_bufs[1].buffer == NULL &&
-          hl_bufs[0].data == NULL && hl_bufs[1].data == NULL,
-          "replacement destroys previous highlight buffers");
-    CHECK(test_buffer_destroy_calls >= 2,
-          "replacement destroys Wayland buffers");
+          hl_bufs[0].data == NULL && hl_bufs[1].data == NULL &&
+          hl_bufs[0].busy == 0 && hl_bufs[1].busy == 0 &&
+          hl_bufs[0].destroy_pending == 0 &&
+          hl_bufs[1].destroy_pending == 0,
+          "replacement release destroys previous highlight buffers");
+    CHECK(test_buffer_destroy_calls == destroy_before_replace + 2,
+          "replacement release destroys Wayland buffers once each");
 
     hl_layer_surface_configure(NULL, hl_layer_surface, 43, 0, 0);
     CHECK(hl_configured == 1 &&
@@ -2282,6 +2331,121 @@ static void test_highlight_wayland_green_lifecycle(void) {
     highlight_cancel();
     CHECK(hl_active == 0, "highlight command result cancels cleanly");
 
+    compositor = NULL;
+    shm = NULL;
+    layer_shell = NULL;
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+}
+
+static void test_highlight_deferred_buffer_destruction(void) {
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_reset_wayland_stubs();
+    compositor = (struct wl_compositor *)(uintptr_t)0x100;
+    shm = (struct wl_shm *)(uintptr_t)0x200;
+    layer_shell = (struct zwlr_layer_shell_v1 *)(uintptr_t)0x300;
+    hidden = 1;
+    idle_hidden = 0;
+    positioned = 0;
+    hl_active = 0;
+    hl_configured = 0;
+    highlight_cancel();
+
+    CHECK(highlight_start(10, 20, 200, 100, 500, 1200, 300) == 0,
+          "deferred buffer test highlight start");
+    hl_layer_surface_configure(NULL, hl_layer_surface, 7, 60, 80);
+    uint64_t start = hl_start_ms;
+    CHECK(draw_highlight_frame(start + 100) == 0,
+          "deferred buffer test draws first frame");
+    struct wl_buffer *old_buf = hl_bufs[0].buffer;
+    void *old_data = hl_bufs[0].data;
+    CHECK(old_buf != NULL && old_data != NULL && hl_bufs[0].busy == 1,
+          "deferred buffer test first frame buffer busy");
+    int destroy_before = test_buffer_destroy_calls;
+    int attach_before = test_surface_attach_calls;
+
+    hl_layer_surface_configure(NULL, hl_layer_surface, 8, 40, 50);
+    CHECK(hl_conf_w == 40 && hl_conf_h == 50,
+          "configure resize updates highlight surface size");
+    CHECK(hl_bufs[0].buffer == old_buf && hl_bufs[0].data == old_data &&
+          hl_bufs[0].busy == 1 && hl_bufs[0].destroy_pending == 1,
+          "configure resize retains busy buffer pending release");
+    CHECK(hl_bufs[0].width == 60 && hl_bufs[0].height == 80,
+          "retained busy buffer keeps old dimensions");
+    CHECK(test_buffer_destroy_calls == destroy_before,
+          "configure resize does not destroy busy wl_buffer immediately");
+
+    CHECK(draw_highlight_frame(start + 120) == 0,
+          "resized highlight draws into free slot");
+    CHECK(hl_bufs[1].buffer != NULL && hl_bufs[1].busy == 1 &&
+          hl_bufs[1].width == 40 && hl_bufs[1].height == 50,
+          "resized highlight allocates new buffer at new size");
+    CHECK(test_surface_attach_calls == attach_before + 1 &&
+          test_last_attached_buffer == hl_bufs[1].buffer,
+          "resized highlight attaches new buffer");
+    CHECK(test_last_damage_w == 40 && test_last_damage_h == 50,
+          "resized highlight damages new surface size");
+
+    CHECK(test_release_buffer(old_buf),
+          "retained busy buffer release handler registered");
+    CHECK(hl_bufs[0].buffer == NULL && hl_bufs[0].data == NULL &&
+          hl_bufs[0].size == 0 && hl_bufs[0].width == 0 &&
+          hl_bufs[0].height == 0 && hl_bufs[0].busy == 0 &&
+          hl_bufs[0].destroy_pending == 0,
+          "release destroys and frees pending old buffer");
+    CHECK(test_buffer_destroy_calls == destroy_before + 1,
+          "release destroys old wl_buffer exactly once");
+    CHECK(hl_bufs[1].buffer != NULL && hl_bufs[1].busy == 1 &&
+          !hl_bufs[1].destroy_pending,
+          "release leaves active new buffer alone");
+
+    struct wl_buffer *live_buf = hl_bufs[1].buffer;
+    destroy_before = test_buffer_destroy_calls;
+    highlight_cancel();
+    CHECK(hl_active == 0 && hl_surface == NULL && hl_layer_surface == NULL &&
+          !hl_configured,
+          "cancel during active buffer destroys highlight surface");
+    CHECK(hl_bufs[1].buffer == live_buf && hl_bufs[1].busy == 1 &&
+          hl_bufs[1].destroy_pending == 1,
+          "cancel retains busy buffer pending release");
+    CHECK(test_buffer_destroy_calls == destroy_before,
+          "cancel does not destroy busy wl_buffer immediately");
+    CHECK(test_release_buffer(live_buf),
+          "canceled busy buffer release handler registered");
+    CHECK(hl_bufs[1].buffer == NULL && hl_bufs[1].data == NULL &&
+          hl_bufs[1].busy == 0 && hl_bufs[1].destroy_pending == 0,
+          "release after cancel frees retained buffer");
+    CHECK(test_buffer_destroy_calls == destroy_before + 1,
+          "release after cancel destroys buffer once");
+
+    CHECK(highlight_start(5, 6, 80, 60, 500, 1200, 300) == 0,
+          "cleanup test highlight start");
+    hl_layer_surface_configure(NULL, hl_layer_surface, 9, 80, 60);
+    start = hl_start_ms;
+    CHECK(draw_highlight_frame(start + 100) == 0 &&
+          hl_bufs[0].busy == 1 && hl_bufs[0].buffer != NULL,
+          "cleanup test allocates busy buffer");
+    destroy_before = test_buffer_destroy_calls;
+    for (int i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
+    compositor = NULL;
+    shm = NULL;
+    layer_shell = NULL;
+    cleanup();
+    CHECK(hl_active == 0 && hl_surface == NULL && hl_layer_surface == NULL &&
+          !hl_configured,
+          "cleanup cancels highlight surface");
+    CHECK(hl_bufs[0].buffer == NULL && hl_bufs[0].data == NULL &&
+          hl_bufs[1].buffer == NULL && hl_bufs[1].data == NULL &&
+          hl_bufs[0].size == 0 && hl_bufs[1].size == 0,
+          "cleanup frees busy highlight buffers without release");
+    CHECK(test_buffer_destroy_calls == destroy_before + 1,
+          "cleanup destroys retained busy wl_buffer once");
+
+    g_atomic_int_set(&shutdown_flag, 0);
     compositor = NULL;
     shm = NULL;
     layer_shell = NULL;
@@ -2350,6 +2514,8 @@ int main(void) {
     test_highlight_configure_clip_and_fade();
     g_atomic_int_set(&shutdown_flag, 0);
     test_highlight_wayland_green_lifecycle();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_highlight_deferred_buffer_destruction();
     g_atomic_int_set(&shutdown_flag, 0);
     g_cond_clear(&fake_cond);
     g_mutex_clear(&fake_mutex);

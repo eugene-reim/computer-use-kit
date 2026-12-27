@@ -179,6 +179,7 @@ struct shm_buffer {
     int width;
     int height;
     int busy;
+    int destroy_pending;
 };
 static struct shm_buffer bufs[2];
 static struct shm_buffer hide_buf;
@@ -305,10 +306,13 @@ static void parse_color(const char *s) {
     }
 }
 
+static void destroy_shm_buffer_now(struct shm_buffer *b);
+
 static void buffer_release(void *data, struct wl_buffer *buffer) {
     (void)buffer;
     struct shm_buffer *b = data;
     b->busy = 0;
+    if (b->destroy_pending) destroy_shm_buffer_now(b);
 }
 
 static const struct wl_buffer_listener buffer_listener = {
@@ -749,7 +753,7 @@ static void set_empty_input_region(void) {
     set_empty_input_region_for(surface);
 }
 
-static void destroy_shm_buffer(struct shm_buffer *b) {
+static void destroy_shm_buffer_now(struct shm_buffer *b) {
     if (b->buffer) {
         wl_buffer_destroy(b->buffer);
         b->buffer = NULL;
@@ -762,10 +766,23 @@ static void destroy_shm_buffer(struct shm_buffer *b) {
     b->width = 0;
     b->height = 0;
     b->busy = 0;
+    b->destroy_pending = 0;
+}
+
+static void destroy_shm_buffer(struct shm_buffer *b) {
+    if (b->buffer && b->busy) {
+        b->destroy_pending = 1;
+        return;
+    }
+    destroy_shm_buffer_now(b);
 }
 
 static void destroy_highlight_buffers(void) {
     for (int i = 0; i < 2; i++) destroy_shm_buffer(&hl_bufs[i]);
+}
+
+static void destroy_highlight_buffers_now(void) {
+    for (int i = 0; i < 2; i++) destroy_shm_buffer_now(&hl_bufs[i]);
 }
 
 static void destroy_highlight_surface(void) {
@@ -2113,6 +2130,7 @@ static void cleanup(void) {
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i].fd);
     cleanup_capture_jobs();
     highlight_cancel();
+    destroy_highlight_buffers_now();
     for (int i = 0; i < 2; i++) {
         if (bufs[i].buffer) {
             wl_buffer_destroy(bufs[i].buffer);

@@ -275,12 +275,15 @@ given.
   a compatible wrapper with the same CLI and helper re-exports. Default full
   desktop capture goes through the current session cursor daemon Unix socket:
   the daemon calls KWin `org.kde.KWin.ScreenShot2.CaptureWorkspace` from its
-  own process with `hide-caller-windows=true`, so its overlay is excluded from
-  the frame without hiding, showing or flickering it. Direct KWin Gio D-Bus
-  capture takes about 0.35 s, ~61 MB peak RSS and no external process; it is
-  used for `--show-overlay` with `hide-caller-windows=false` and as fallback
-  when the daemon socket is missing, old or returns an error (the fallback
-  hides a visible overlay over its socket and restores it afterward).
+  own process with `hide-caller-windows=true`, so its overlay and any active
+  highlight are excluded from the frame without hiding, showing or flickering
+  them. Direct KWin Gio D-Bus capture takes about 0.35 s, ~61 MB peak RSS and
+  no external process; it is used for `--show-overlay` with
+  `hide-caller-windows=false` (including the overlay and active highlight
+  explicitly) and as fallback when the daemon socket is missing, old or
+  returns an error (the fallback hides a visible overlay or active highlight
+  over its socket and restores a visible main overlay afterward; `hide`/`quit`
+  cancel an active highlight).
 - NEVER use or launch `spectacle` for screenshots on this machine: background
   full-screen capture was observed consuming 23 GB anonymous RSS, triggering
   the kernel OOM killer and killing the whole OpenCode process group. Always
@@ -922,14 +925,17 @@ clicking a text field or clearing it can clear the list selection.
   baseline at `/tmp/opencode/computer-use/state/desktop.png`; the `look.py`
   wrapper shares it.
 - Default desktop captures use the session cursor daemon's `capture` command,
-  which calls KWin with `hide-caller-windows=true`; the overlay stays visible
-  (no hide/show flicker) and is excluded from the frame. `--show-overlay` uses
-  a direct KWin call with `hide-caller-windows=false` and never changes
-  overlay visibility. If the daemon socket is missing, old or returns an
-  error, `shot.py` falls back to direct capture that hides a visible overlay
-  over its Unix socket and restores it afterward; an already hidden or
-  idle-hidden overlay stays hidden and socket errors never fail a capture.
-  Use `--show-overlay` only when deliberately testing the overlay itself.
+  which calls KWin with `hide-caller-windows=true`; the overlay and any active
+  highlight stay visible (no hide/show flicker) and are excluded from the
+  frame. `--show-overlay` uses a direct KWin call with
+  `hide-caller-windows=false`, includes the overlay and active highlight
+  explicitly, and never changes overlay visibility. If the daemon socket is
+  missing, old or returns an error, `shot.py` falls back to direct capture
+  that hides a visible overlay or active highlight over its Unix socket and
+  restores a visible main overlay afterward; an already hidden or idle-hidden
+  overlay stays hidden and socket errors never fail a capture. `hide`/`quit`
+  cancel an active highlight. Use `--show-overlay` only when deliberately
+  testing the overlay or highlight itself.
 - `--regions N` on `shot.py changed` requires N >= 2, implies `--json` and
   emits a `regions` list whose entries use flattened keys (`path`, `bbox`,
   `root_x`, `root_y`, `full_w`, `full_h`, `crop_x`, `crop_y`, `crop_w`,

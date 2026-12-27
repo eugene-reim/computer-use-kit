@@ -107,10 +107,10 @@ verify the result with minimal vision round trips.
 - Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
   external compositor screenshot tool. Default desktop capture uses the
-  session daemon's `capture` command, excluding the overlay without hide/show
-  flicker; `--show-overlay` includes it explicitly. Supports `--json`,
-  `--settle`, `--wait-change` and `--regions`; `look.py` remains a compatible
-  wrapper.
+  session daemon's `capture` command, excluding the overlay and any active
+  highlight without hide/show flicker; `--show-overlay` includes them
+  explicitly. Supports `--json`, `--settle`, `--wait-change` and `--regions`;
+  `look.py` remains a compatible wrapper.
 - OCR through `ocr.py`: bundled Tesseract with `image`, `find` and
   `--version`, default `eng+rus` and `--psm 11`.
 - AT-SPI semantic clicks through `ax.py` and `ui.py find`.
@@ -320,11 +320,6 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `maps/` subdirectory keeps `ocr.py`'s newest-image fallback from picking the
   annotated overlay. `click-map N` clicks element N center through the
   click-pixel pipeline and refuses missing or stale maps.
-- `skill/scripts/element_map.py`: pure element-map module using only the
-  standard library and Pillow. Parses AT-SPI and OCR elements, runs the simple
-  edge-based CV candidate pass, merges, deduplicates and orders elements,
-  draws the numbered overlay, formats map text/JSON and snapshots/matches shot
-  state.
   `highlight-at` and `highlight-pixel` are cursor-driven visual selections:
   they pad the box (default 6 px base plus 4 extra px right/bottom, `--padding
   N` overrides the base in 0..1024), clamp root x/y to non-negative up to
@@ -343,6 +338,11 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `highlight root=...,grow_ms=...,hold_ms=...,fade_ms=...`, and exit 1 if the
   highlight cannot be shown. A new highlight replaces the active one; cancel
   it with `hide`/`quit` (or by replacing it).
+- `skill/scripts/element_map.py`: pure element-map module using only the
+  standard library and Pillow. Parses AT-SPI and OCR elements, runs the simple
+  edge-based CV candidate pass, merges, deduplicates and orders elements,
+  draws the numbered overlay, formats map text/JSON and snapshots/matches shot
+  state.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -350,9 +350,12 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `changed=no`, first and resize modes return `regions: []` when it is
   requested.
   Default desktop capture goes through the session daemon's `capture`
-  command so the overlay stays visible and excluded; direct KWin capture or
-  hide/show fallback is used when the daemon is unavailable or errors.
-  Prints the existing metadata line by default.
+  command so the overlay and any active highlight stay visible and are
+  excluded without hide/show flicker; direct KWin capture is used for
+  `--show-overlay`, and a fallback that hides a visible overlay or active
+  highlight over its socket and restores a visible main overlay is used when
+  the daemon is unavailable or errors. `hide`/`quit` cancel an active
+  highlight. Prints the existing metadata line by default.
 - `skill/scripts/look.py`: compatibility wrapper that re-exports the public
   helpers from `shot.py` and delegates its CLI to `shot.main()` for existing
   `ui.py`, `doctor.py` and documented commands.
