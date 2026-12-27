@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Control the separate click-through agent cursor overlay.
+"""Control the separate click-through agent overlay indicator.
 
-The overlay is a compact colored arrow plus a dark label pill showing the
-agent name and the OpenCode session title (or an explicit label override). It
+The overlay is a compact colored ownership ring centered on the pointer or
+indicator point plus a dark label pill showing the agent name and the OpenCode
+session title (or an explicit label override). It draws no second arrow and
 never moves the shared system pointer.
 
 Usage:
@@ -381,7 +382,7 @@ def add_common(p):
 def main():
     ensure_session_env()
     ap = argparse.ArgumentParser(
-        description="Control the separate click-through agent cursor overlay."
+        description="Control the separate click-through agent overlay indicator."
     )
     ap.add_argument("--session", default=None)
     ap.add_argument("--agent", default=None)

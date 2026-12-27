@@ -183,7 +183,7 @@ class UiStateTests(unittest.TestCase):
         self.assertEqual(saved["path"], "/tmp/new.jpg")
 
 
-class UiScrollDragTests(unittest.TestCase):
+class UiSharedPointerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_work_dir = ui.WORK_DIR
@@ -218,9 +218,6 @@ class UiScrollDragTests(unittest.TestCase):
                 response = handler(cmd_s)
                 if response is not None:
                     return response
-            if Path(cmd_s[0]).name == "kwinpointer" and \
-                    cmd_s[1:] == ["pos"]:
-                return FakeResult("40 50\n")
             return FakeResult()
 
         return commands, fake_run
@@ -228,6 +225,9 @@ class UiScrollDragTests(unittest.TestCase):
     @staticmethod
     def _seq(commands):
         return [(Path(c[0]).name, c[1:]) for c in commands]
+
+    def _cursor(self, *args):
+        return ("cursorctl.py", ["--session", self.session] + list(args))
 
     def test_scroll_rejects_zero_deltas(self):
         args = argparse.Namespace(x=100.0, y=200.0, dy=0.0, dx=0.0,
@@ -259,35 +259,34 @@ class UiScrollDragTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         active_mock.assert_not_called()
         post_mock.assert_not_called()
-        seq = self._seq(commands)
-        self.assertIn(("kwinpointer", ["move", "100", "200", "0"]), seq)
-        self.assertIn(("kwinpointer", ["scroll", "-2", "-1"]), seq)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "100", "200", "0"]),
+            ("kwinpointer", ["scroll", "-2", "-1"]),
+            self._cursor("move", "100", "200", "120"),
+            self._cursor("click"),
+        ])
         text = out.getvalue()
-        self.assertIn("scroll method=borrowed-pointer", text)
+        self.assertIn("scroll method=shared-pointer", text)
         self.assertIn("root=100,200", text)
         self.assertIn("dy=-2", text)
         self.assertIn("dx=-1", text)
-        self.assertIn("pointer_restored=40,50", text)
+        self.assertIn("pointer_left=100,200", text)
+        self.assertNotIn("borrowed-pointer", text)
+        self.assertNotIn("pointer_restored", text)
+        self.assertNotIn("pointer_restore=", text)
 
-    def test_borrowed_pointer_scroll_order_and_restore(self):
+    def test_shared_pointer_scroll_order_and_overlay(self):
         commands, fake_run = self._fake_run()
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            saved, restored = ui.borrowed_pointer_scroll(
-                self.session, 900, 500, 3, -1)
-        self.assertEqual(saved, (40, 50))
-        self.assertTrue(restored)
+            ui.shared_pointer_scroll(self.session, 900, 500, 3, -1)
         self.assertEqual(self._seq(commands), [
-            ("kwinpointer", ["pos"]),
-            ("cursorctl.py", ["--session", self.session, "hide"]),
             ("kwinpointer", ["move", "900", "500", "0"]),
             ("kwinpointer", ["scroll", "3", "-1"]),
-            ("kwinpointer", ["move", "40", "50", "0"]),
-            ("cursorctl.py", ["--session", self.session, "move",
-                              "900", "500", "0"]),
-            ("cursorctl.py", ["--session", self.session, "click"]),
+            self._cursor("move", "900", "500", "120"),
+            self._cursor("click"),
         ])
 
-    def test_borrowed_pointer_scroll_failure_restores_pointer_and_overlay(self):
+    def test_shared_pointer_scroll_failure_updates_overlay_without_restore(self):
         def handler(cmd_s):
             if Path(cmd_s[0]).name == "kwinpointer" and \
                     cmd_s[1] == "scroll":
@@ -297,81 +296,26 @@ class UiScrollDragTests(unittest.TestCase):
         commands, fake_run = self._fake_run(handler)
         with mock.patch.object(ui, "run", side_effect=fake_run):
             with self.assertRaises(ui.UIError):
-                ui.borrowed_pointer_scroll(self.session, 900, 500, 2, 0)
-        seq = self._seq(commands)
-        self.assertEqual(seq[-3:], [
-            ("kwinpointer", ["move", "40", "50", "0"]),
-            ("cursorctl.py", ["--session", self.session, "move",
-                              "900", "500", "0"]),
-            ("cursorctl.py", ["--session", self.session, "click"]),
-        ])
-        self.assertIn(
-            ("cursorctl.py", ["--session", self.session, "hide"]), seq)
-
-    def test_restore_failure_still_reshows_overlay(self):
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "kwinpointer" and \
-                    cmd_s[1:] == ["move", "40", "50", "0"]:
-                raise ui.UIError("restore failed")
-            return None
-
-        commands, fake_run = self._fake_run(handler)
-        err = io.StringIO()
-        with mock.patch.object(ui, "run", side_effect=fake_run), \
-                contextlib.redirect_stderr(err):
-            saved, restored = ui.borrowed_pointer_scroll(
-                self.session, 900, 500, 2, 0)
-        self.assertEqual(saved, (40, 50))
-        self.assertFalse(restored)
-        self.assertIn("pointer restore failed", err.getvalue())
-        seq = self._seq(commands)
-        self.assertEqual(seq[-2:], [
-            ("cursorctl.py", ["--session", self.session, "move",
-                              "900", "500", "0"]),
-            ("cursorctl.py", ["--session", self.session, "click"]),
+                ui.shared_pointer_scroll(self.session, 900, 500, 2, 0)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "900", "500", "0"]),
+            ("kwinpointer", ["scroll", "2", "0"]),
+            self._cursor("move", "900", "500", "120"),
+            self._cursor("click"),
         ])
 
-    def test_scroll_restore_failure_reports_failed_marker(self):
-        def handler(cmd_s):
-            if Path(cmd_s[0]).name == "kwinpointer" and \
-                    cmd_s[1:] == ["move", "40", "50", "0"]:
-                return FakeResult(stderr="restore failed\n", returncode=1)
-            return None
-
-        args = argparse.Namespace(x=100.0, y=200.0, dy=2.0, dx=0.0,
-                                  no_shot=True, shot=False)
-        commands, fake_run = self._fake_run(handler)
-        out = io.StringIO()
-        err = io.StringIO()
-        with mock.patch.object(ui, "run", side_effect=fake_run), \
-                contextlib.redirect_stdout(out), \
-                contextlib.redirect_stderr(err):
-            rc = ui.cmd_scroll_at(args, self.session)
-        self.assertEqual(rc, 0)
-        text = out.getvalue()
-        self.assertIn("scroll method=borrowed-pointer", text)
-        self.assertIn("pointer_restore=failed target=40,50", text)
-        self.assertNotIn("pointer_restored=", text)
-        self.assertIn("pointer restore failed", err.getvalue())
-
-    def test_borrowed_pointer_drag_order_and_endpoint(self):
+    def test_shared_pointer_drag_order_and_overlay(self):
         commands, fake_run = self._fake_run()
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            saved, restored = ui.borrowed_pointer_drag(
+            ui.shared_pointer_drag(
                 self.session, 100, 120, 400, 420, 350)
-        self.assertEqual(saved, (40, 50))
-        self.assertTrue(restored)
         self.assertEqual(self._seq(commands), [
-            ("kwinpointer", ["pos"]),
-            ("cursorctl.py", ["--session", self.session, "hide"]),
             ("kwinpointer", ["drag", "100", "120", "400", "420", "350"]),
-            ("kwinpointer", ["move", "40", "50", "0"]),
-            ("cursorctl.py", ["--session", self.session, "move",
-                              "400", "420", "0"]),
-            ("cursorctl.py", ["--session", self.session, "click"]),
+            self._cursor("move", "400", "420", "120"),
+            self._cursor("click"),
         ])
 
-    def test_borrowed_pointer_drag_failure_restores_at_end(self):
+    def test_shared_pointer_drag_failure_updates_overlay_at_end(self):
         def handler(cmd_s):
             if Path(cmd_s[0]).name == "kwinpointer" and \
                     cmd_s[1] == "drag":
@@ -381,14 +325,53 @@ class UiScrollDragTests(unittest.TestCase):
         commands, fake_run = self._fake_run(handler)
         with mock.patch.object(ui, "run", side_effect=fake_run):
             with self.assertRaises(ui.UIError):
-                ui.borrowed_pointer_drag(
+                ui.shared_pointer_drag(
                     self.session, 100, 120, 400, 420, 350)
-        seq = self._seq(commands)
-        self.assertEqual(seq[-3:], [
-            ("kwinpointer", ["move", "40", "50", "0"]),
-            ("cursorctl.py", ["--session", self.session, "move",
-                              "400", "420", "0"]),
-            ("cursorctl.py", ["--session", self.session, "click"]),
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["drag", "100", "120", "400", "420", "350"]),
+            self._cursor("move", "400", "420", "120"),
+            self._cursor("click"),
+        ])
+
+    def test_shared_pointer_click_order_and_overlay(self):
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run):
+            ui.shared_pointer_click(self.session, 300, 200, "left", 1)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "300", "200", "0"]),
+            ("kwinpointer", ["click", "272"]),
+            self._cursor("move", "300", "200", "120"),
+            self._cursor("click"),
+        ])
+
+    def test_shared_pointer_double_right_click_sequence(self):
+        commands, fake_run = self._fake_run()
+        with mock.patch.object(ui, "run", side_effect=fake_run):
+            ui.shared_pointer_click(self.session, 310, 210, "right", 2)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "310", "210", "0"]),
+            ("kwinpointer", ["click", "273"]),
+            ("kwinpointer", ["click", "273"]),
+            self._cursor("move", "310", "210", "120"),
+            self._cursor("click"),
+        ])
+
+    def test_shared_pointer_click_failure_updates_overlay_without_restore(self):
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "kwinpointer" and \
+                    cmd_s[1] == "click":
+                raise ui.UIError("click failed")
+            return None
+
+        commands, fake_run = self._fake_run(handler)
+        with mock.patch.object(ui, "run", side_effect=fake_run):
+            with self.assertRaises(ui.UIError):
+                ui.shared_pointer_click(self.session, 300, 200, "left", 1)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "300", "200", "0"]),
+            ("kwinpointer", ["click", "272"]),
+            self._cursor("move", "300", "200", "120"),
+            self._cursor("click"),
         ])
 
     def test_scroll_pixel_maps_through_state(self):
@@ -403,11 +386,17 @@ class UiScrollDragTests(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             rc = ui.cmd_scroll_pixel(args, self.session)
         self.assertEqual(rc, 0)
-        seq = self._seq(commands)
-        self.assertIn(("kwinpointer", ["move", "130", "260", "0"]), seq)
-        self.assertIn(("kwinpointer", ["scroll", "2", "0"]), seq)
-        self.assertIn("root=130,260", out.getvalue())
-        self.assertIn("pointer_restored=40,50", out.getvalue())
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "130", "260", "0"]),
+            ("kwinpointer", ["scroll", "2", "0"]),
+            self._cursor("move", "130", "260", "120"),
+            self._cursor("click"),
+        ])
+        text = out.getvalue()
+        self.assertIn("scroll method=shared-pointer", text)
+        self.assertIn("root=130,260", text)
+        self.assertIn("pointer_left=130,260", text)
+        self.assertNotIn("pointer_restored", text)
 
     def test_drag_pixel_maps_start_and_end(self):
         self._make_state(root_x=100, root_y=200, full_w=1000, full_h=800,
@@ -421,17 +410,176 @@ class UiScrollDragTests(unittest.TestCase):
                 contextlib.redirect_stdout(out):
             rc = ui.cmd_drag_pixel(args, self.session)
         self.assertEqual(rc, 0)
-        seq = self._seq(commands)
-        self.assertIn(
+        self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["drag", "130", "260", "210", "380", "420"]),
-            seq)
+            self._cursor("move", "210", "380", "120"),
+            self._cursor("click"),
+        ])
         self.assertFalse(any("changed" in c for c in commands))
         text = out.getvalue()
-        self.assertIn("drag method=borrowed-pointer", text)
+        self.assertIn("drag method=shared-pointer", text)
         self.assertIn("start=130,260", text)
         self.assertIn("end=210,380", text)
         self.assertIn("ms=420", text)
-        self.assertIn("pointer_restored=40,50", text)
+        self.assertIn("pointer_left=210,380", text)
+        self.assertNotIn("pointer_restored", text)
+
+    def test_click_pixel_default_uses_shared_pointer_for_window(self):
+        self._make_state(source="window", xid=0x123, full_w=1000,
+                         full_h=700, crop=(0, 0, 1000, 700),
+                         view=(1000, 700), scale=1.0)
+        args = argparse.Namespace(
+            px=100.0, py=120.0, button="left", double=False,
+            no_shot=True, shot=False, x11_silent=False)
+        commands, fake_run = self._fake_run()
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = ui.cmd_click_pixel(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "100", "120", "0"]),
+            ("kwinpointer", ["click", "272"]),
+            self._cursor("move", "100", "120", "120"),
+            self._cursor("click"),
+        ])
+        text = out.getvalue()
+        self.assertIn("click method=shared-pointer", text)
+        self.assertIn("root=100,120", text)
+        self.assertIn("button=left", text)
+        self.assertIn("count=1", text)
+        self.assertIn("pointer_left=100,120", text)
+        self.assertFalse(any("xwin" in c[0] for c in commands))
+
+    def test_click_at_default_uses_shared_pointer_double(self):
+        args = argparse.Namespace(
+            x=900.0, y=500.0, button="right", double=True,
+            no_shot=True, shot=False, x11_silent=False)
+        commands, fake_run = self._fake_run()
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = ui.cmd_click_at(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._seq(commands), [
+            ("kwinpointer", ["move", "900", "500", "0"]),
+            ("kwinpointer", ["click", "273"]),
+            ("kwinpointer", ["click", "273"]),
+            self._cursor("move", "900", "500", "120"),
+            self._cursor("click"),
+        ])
+        text = out.getvalue()
+        self.assertIn("click method=shared-pointer", text)
+        self.assertIn("root=900,500", text)
+        self.assertIn("button=right", text)
+        self.assertIn("count=2", text)
+        self.assertIn("pointer_left=900,500", text)
+
+    def test_click_pixel_default_post_shot_uses_state(self):
+        state = self._make_state()
+        args = argparse.Namespace(
+            px=10.0, py=20.0, button="left", double=False,
+            no_shot=False, shot=False, x11_silent=False)
+        commands, fake_run = self._fake_run()
+        post = mock.Mock(return_value=state)
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                mock.patch.object(ui, "post_shot", post), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = ui.cmd_click_pixel(args, self.session)
+        self.assertEqual(rc, 0)
+        post.assert_called_once_with(
+            self.session, state, "desktop", None, None)
+
+    def test_click_at_x11_silent_hits_x11_window(self):
+        hit_line = (
+            "0x2e0000c root=100,200 local=10,20 geom=200x150 "
+            "name=Test wmclass=Test\n")
+
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "xwin" and cmd_s[1] == "hittest":
+                return FakeResult(hit_line)
+            return None
+
+        args = argparse.Namespace(
+            x=100.0, y=200.0, button="left", double=False,
+            no_shot=True, shot=False, x11_silent=True)
+        commands, fake_run = self._fake_run(handler)
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = ui.cmd_click_at(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._seq(commands), [
+            ("xwin", ["hittest", "100", "200"]),
+            self._cursor("move", "100", "200", "120"),
+            self._cursor("click"),
+            ("xwin", ["click", "48234508", "10", "20",
+                      "button=1", "count=1"]),
+        ])
+        text = out.getvalue()
+        self.assertIn("click method=x11", text)
+        self.assertIn("xid=0x2e0000c", text)
+        self.assertIn("local=10,20", text)
+        self.assertIn("root=100,200", text)
+        self.assertNotIn("method=shared-pointer", text)
+        self.assertFalse(any("kwinpointer" in c[0] for c in commands))
+
+    def test_click_at_x11_silent_falls_back_without_hit(self):
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "xwin" and cmd_s[1] == "hittest":
+                return FakeResult("none\n")
+            return None
+
+        args = argparse.Namespace(
+            x=900.0, y=500.0, button="left", double=False,
+            no_shot=True, shot=False, x11_silent=True)
+        commands, fake_run = self._fake_run(handler)
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = ui.cmd_click_at(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._seq(commands), [
+            ("xwin", ["hittest", "900", "500"]),
+            ("kwinpointer", ["move", "900", "500", "0"]),
+            ("kwinpointer", ["click", "272"]),
+            self._cursor("move", "900", "500", "120"),
+            self._cursor("click"),
+        ])
+        text = out.getvalue()
+        self.assertIn("click method=shared-pointer", text)
+        self.assertIn("pointer_left=900,500", text)
+
+    def test_click_pixel_x11_silent_window_source_uses_xwin(self):
+        self._make_state(source="window", xid=0x123, full_w=1000,
+                         full_h=700, crop=(0, 0, 1000, 700),
+                         view=(1000, 700), scale=1.0)
+        args = argparse.Namespace(
+            px=100.0, py=120.0, button="left", double=False,
+            no_shot=True, shot=False, x11_silent=True)
+        commands, fake_run = self._fake_run()
+        out = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = ui.cmd_click_pixel(args, self.session)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._seq(commands), [
+            self._cursor("move", "100", "120", "120"),
+            self._cursor("click"),
+            ("xwin", ["click", "291", "100", "120",
+                      "button=1", "count=1"]),
+        ])
+        text = out.getvalue()
+        self.assertIn("click method=x11", text)
+        self.assertIn("xid=0x123", text)
+        self.assertNotIn("method=shared-pointer", text)
+        self.assertFalse(any("kwinpointer" in c[0] for c in commands))
 
     def test_scroll_at_default_post_shot_unchanged(self):
         state = self._make_state()
@@ -455,7 +603,7 @@ class UiScrollDragTests(unittest.TestCase):
             Path(c[0]).name == "look.py" and "changed" in c
             for c in commands))
         text = out.getvalue()
-        self.assertIn("scroll method=borrowed-pointer", text)
+        self.assertIn("scroll method=shared-pointer", text)
         self.assertIn("click-state=unchanged", text)
         self.assertEqual(ui.load_state(self.session), state)
 
@@ -496,7 +644,7 @@ class UiScrollDragTests(unittest.TestCase):
                 run_mock.assert_not_called()
                 with mock.patch.object(ui, "run") as run_mock:
                     with self.assertRaises(ui.UIError):
-                        ui.borrowed_pointer_drag(
+                        ui.shared_pointer_drag(
                             self.session, 10, 20, 30, 40, ms)
                 run_mock.assert_not_called()
 
@@ -547,6 +695,29 @@ class UiScrollDragTests(unittest.TestCase):
         drag_args = captured["drag-at"]
         self.assertEqual(drag_args.ms, 350)
         self.assertTrue(drag_args.no_shot)
+
+    def test_parser_click_x11_silent_flag(self):
+        captured = {}
+
+        def fake_cmd(args, session):
+            captured[args.cmd] = args
+            return 0
+
+        with mock.patch.object(ui, "ensure_session_env"), \
+                mock.patch.object(ui, "cmd_click_at",
+                                  side_effect=fake_cmd), \
+                mock.patch.object(sys, "argv",
+                                  ["ui.py", "click-at", "10", "20"]):
+            self.assertEqual(ui.main(), 0)
+        self.assertFalse(captured["click-at"].x11_silent)
+        with mock.patch.object(ui, "ensure_session_env"), \
+                mock.patch.object(ui, "cmd_click_at",
+                                  side_effect=fake_cmd), \
+                mock.patch.object(sys, "argv",
+                                  ["ui.py", "click-at", "10", "20",
+                                   "--x11-silent"]):
+            self.assertEqual(ui.main(), 0)
+        self.assertTrue(captured["click-at"].x11_silent)
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@ State is kept per session in /tmp/opencode/computer-use/last-ui-<hash>.json.
 
 Commands:
   ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]
-  ui.py click-pixel PX PY [--button left|right|middle] [--double] [--no-shot] [--shot]
-  ui.py click-at X Y [--button left|right|middle] [--double] [--no-shot] [--shot]
+  ui.py click-pixel PX PY [--button left|right|middle] [--double] [--x11-silent] [--no-shot] [--shot]
+  ui.py click-at X Y [--button left|right|middle] [--double] [--x11-silent] [--no-shot] [--shot]
   ui.py scroll-pixel PX PY --dy N [--dx N] [--no-shot] [--shot]
   ui.py scroll-at X Y --dy N [--dx N] [--no-shot] [--shot]
   ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]
@@ -211,61 +211,17 @@ def overlay_move_pulse(session, x, y):
     cursorctl(session, "click")
 
 
-def kwin_pos():
-    res = run([KWINPOINTER, "pos"], timeout=5)
-    parts = res.stdout.strip().split()
-    if len(parts) < 2:
-        raise UIError("kwinpointer pos returned %r" % res.stdout.strip())
+def _shared_pointer_action(session, endpoint_x, endpoint_y, action):
     try:
-        return int(round(float(parts[0]))), int(round(float(parts[1])))
-    except ValueError:
-        raise UIError("kwinpointer pos returned %r" % res.stdout.strip())
-
-
-def _best_effort(args, timeout=10):
-    try:
-        return run(args, timeout=timeout, check=False)
-    except UIError:
-        return None
-
-
-def _best_effort_ok(args, timeout=10):
-    res = _best_effort(args, timeout=timeout)
-    return res is not None and res.returncode == 0
-
-
-def _borrowed_pointer_action(session, endpoint_x, endpoint_y, action):
-    saved = kwin_pos()
-    restored = False
-    try:
-        run([CURSORCTL, "--session", session, "hide"], timeout=15,
-            check=False)
         action()
-    finally:
+    except Exception:
         try:
-            restored = _best_effort_ok(
-                [KWINPOINTER, "move", str(saved[0]), str(saved[1]), "0"],
-                timeout=10)
-            if not restored:
-                print("ui.py: warning: pointer restore failed; "
-                      "saved target=%d,%d"
-                      % (int(saved[0]), int(saved[1])), file=sys.stderr)
-        finally:
-            time.sleep(0.05)
-            _best_effort(
-                [CURSORCTL, "--session", session, "move",
-                 str(int(endpoint_x)), str(int(endpoint_y)), "0"],
-                timeout=15)
-            _best_effort(
-                [CURSORCTL, "--session", session, "click"], timeout=15)
-    return saved, restored
-
-
-def pointer_restore_status(saved, restored):
-    if restored:
-        return "pointer_restored=%d,%d" % (int(saved[0]), int(saved[1]))
-    return "pointer_restore=failed target=%d,%d" % (
-        int(saved[0]), int(saved[1]))
+            overlay_move_pulse(session, endpoint_x, endpoint_y)
+        except UIError as overlay_error:
+            print("ui.py: warning: overlay update failed: %s" % overlay_error,
+                  file=sys.stderr)
+        raise
+    overlay_move_pulse(session, endpoint_x, endpoint_y)
 
 
 def number_text(value):
@@ -292,7 +248,7 @@ def check_drag_ms(ms):
     return ms
 
 
-def borrowed_pointer_click(session, x, y, button, count):
+def shared_pointer_click(session, x, y, button, count):
     def action():
         run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"],
             timeout=10)
@@ -305,10 +261,10 @@ def borrowed_pointer_click(session, x, y, button, count):
         else:
             run([KWINPOINTER, "click", str(code)], timeout=10)
 
-    return _borrowed_pointer_action(session, x, y, action)
+    _shared_pointer_action(session, x, y, action)
 
 
-def borrowed_pointer_scroll(session, x, y, dy, dx):
+def shared_pointer_scroll(session, x, y, dy, dx):
     dy, dx = check_scroll_deltas(dy, dx)
 
     def action():
@@ -318,10 +274,10 @@ def borrowed_pointer_scroll(session, x, y, dy, dx):
         run([KWINPOINTER, "scroll", number_text(dy), number_text(dx)],
             timeout=10)
 
-    return _borrowed_pointer_action(session, x, y, action)
+    _shared_pointer_action(session, x, y, action)
 
 
-def borrowed_pointer_drag(session, x1, y1, x2, y2, ms):
+def shared_pointer_drag(session, x1, y1, x2, y2, ms):
     ms = check_drag_ms(ms)
 
     def action():
@@ -329,7 +285,7 @@ def borrowed_pointer_drag(session, x1, y1, x2, y2, ms):
              str(int(x2)), str(int(y2)), str(ms)],
             timeout=max(10, int(ms / 1000.0) + 10))
 
-    return _borrowed_pointer_action(session, x2, y2, action)
+    _shared_pointer_action(session, x2, y2, action)
 
 
 def hittest(x, y):
@@ -439,6 +395,35 @@ def do_shot_after(args):
     return not getattr(args, "no_shot", False)
 
 
+def _x11_window_click(session, xid, lx, ly, sx, sy, button, count):
+    overlay_move_pulse(session, sx, sy)
+    run([XWIN, "click", str(xid), str(lx), str(ly),
+         "button=%d" % BUTTON_X[button], "count=%d" % count], timeout=10)
+    print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
+          % (int(xid), lx, ly, sx, sy, button, count))
+
+
+def _x11_hit_click(session, sx, sy, button, count):
+    hit = hittest(sx, sy)
+    if not hit:
+        return False
+    overlay_move_pulse(session, sx, sy)
+    run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
+         str(hit["local_y"]), "button=%d" % BUTTON_X[button],
+         "count=%d" % count], timeout=10)
+    print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
+          % (hit["xid"], hit["local_x"], hit["local_y"], sx, sy,
+             button, count))
+    return True
+
+
+def _shared_click(session, sx, sy, button, count):
+    shared_pointer_click(session, sx, sy, button, count)
+    print("click method=shared-pointer root=%d,%d button=%s count=%d "
+          "pointer_left=%d,%d"
+          % (sx, sy, button, count, sx, sy))
+
+
 def cmd_click_pixel(args, session):
     state = load_state(session)
     if not state:
@@ -446,32 +431,21 @@ def cmd_click_pixel(args, session):
     lx, ly, sx, sy = compute_pixel(state, args.px, args.py)
     button = args.button
     count = 2 if args.double else 1
-    pre_active = active_xid()
+    x11_silent = getattr(args, "x11_silent", False)
+    pre_active = active_xid() if do_shot_after(args) else None
     if state.get("source") == "window" and state.get("xid"):
         xid = int(state["xid"])
-        overlay_move_pulse(session, sx, sy)
-        run([XWIN, "click", str(xid), str(lx), str(ly),
-             "button=%d" % BUTTON_X[button], "count=%d" % count], timeout=10)
-        print("click method=x11 xid=%s local=%d,%d root=%d,%d button=%s count=%d"
-              % (xid_text(xid), lx, ly, sx, sy, button, count))
+        if x11_silent:
+            _x11_window_click(session, xid, lx, ly, sx, sy, button, count)
+        else:
+            _shared_click(session, sx, sy, button, count)
         if do_shot_after(args):
             post_shot(session, state, "window", xid, pre_active)
         return 0
-    hit = hittest(sx, sy)
-    if hit:
-        overlay_move_pulse(session, sx, sy)
-        run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
-             str(hit["local_y"]), "button=%d" % BUTTON_X[button],
-             "count=%d" % count], timeout=10)
-        print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
-              % (hit["xid"], hit["local_x"], hit["local_y"], sx, sy,
-                 button, count))
+    if x11_silent and _x11_hit_click(session, sx, sy, button, count):
+        pass
     else:
-        saved, restored = borrowed_pointer_click(
-            session, sx, sy, button, count)
-        print("click method=borrowed-pointer root=%d,%d button=%s count=%d %s"
-              % (sx, sy, button, count,
-                 pointer_restore_status(saved, restored)))
+        _shared_click(session, sx, sy, button, count)
     if do_shot_after(args):
         post_shot(session, state, "desktop", None, pre_active)
     return 0
@@ -482,23 +456,13 @@ def cmd_click_at(args, session):
     y = int(round(args.y))
     button = args.button
     count = 2 if args.double else 1
+    x11_silent = getattr(args, "x11_silent", False)
     state = load_state(session)
-    pre_active = active_xid()
-    hit = hittest(x, y)
-    if hit:
-        overlay_move_pulse(session, x, y)
-        run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
-             str(hit["local_y"]), "button=%d" % BUTTON_X[button],
-             "count=%d" % count], timeout=10)
-        print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
-              % (hit["xid"], hit["local_x"], hit["local_y"], x, y,
-                 button, count))
+    pre_active = active_xid() if do_shot_after(args) else None
+    if x11_silent and _x11_hit_click(session, x, y, button, count):
+        pass
     else:
-        saved, restored = borrowed_pointer_click(
-            session, x, y, button, count)
-        print("click method=borrowed-pointer root=%d,%d button=%s count=%d %s"
-              % (x, y, button, count,
-                 pointer_restore_status(saved, restored)))
+        _shared_click(session, x, y, button, count)
     if do_shot_after(args):
         if state and state.get("source") == "window" and state.get("xid"):
             post_shot(session, state, "window", int(state["xid"]), pre_active)
@@ -526,10 +490,10 @@ def cmd_scroll_pixel(args, session):
         state.get("source") == "window" and state.get("xid")) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved, restored = borrowed_pointer_scroll(session, sx, sy, dy, dx)
-    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s %s"
-          % (sx, sy, number_text(dy), number_text(dx),
-             pointer_restore_status(saved, restored)))
+    shared_pointer_scroll(session, sx, sy, dy, dx)
+    print("scroll method=shared-pointer root=%d,%d dy=%s dx=%s "
+          "pointer_left=%d,%d"
+          % (sx, sy, number_text(dy), number_text(dx), sx, sy))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -544,10 +508,10 @@ def cmd_scroll_at(args, session):
     ) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved, restored = borrowed_pointer_scroll(session, x, y, dy, dx)
-    print("scroll method=borrowed-pointer root=%d,%d dy=%s dx=%s %s"
-          % (x, y, number_text(dy), number_text(dx),
-             pointer_restore_status(saved, restored)))
+    shared_pointer_scroll(session, x, y, dy, dx)
+    print("scroll method=shared-pointer root=%d,%d dy=%s dx=%s "
+          "pointer_left=%d,%d"
+          % (x, y, number_text(dy), number_text(dx), x, y))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -563,10 +527,10 @@ def cmd_drag_pixel(args, session):
         state.get("source") == "window" and state.get("xid")) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved, restored = borrowed_pointer_drag(session, sx, sy, ex, ey, ms)
-    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d %s"
-          % (sx, sy, ex, ey, ms,
-             pointer_restore_status(saved, restored)))
+    shared_pointer_drag(session, sx, sy, ex, ey, ms)
+    print("drag method=shared-pointer start=%d,%d end=%d,%d ms=%d "
+          "pointer_left=%d,%d"
+          % (sx, sy, ex, ey, ms, ex, ey))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -583,10 +547,10 @@ def cmd_drag_at(args, session):
     ) else "desktop"
     xid = int(state["xid"]) if source == "window" else None
     pre_active = active_xid() if do_shot_after(args) else None
-    saved, restored = borrowed_pointer_drag(session, x1, y1, x2, y2, ms)
-    print("drag method=borrowed-pointer start=%d,%d end=%d,%d ms=%d %s"
-          % (x1, y1, x2, y2, ms,
-             pointer_restore_status(saved, restored)))
+    shared_pointer_drag(session, x1, y1, x2, y2, ms)
+    print("drag method=shared-pointer start=%d,%d end=%d,%d ms=%d "
+          "pointer_left=%d,%d"
+          % (x1, y1, x2, y2, ms, x2, y2))
     _post_shot_for_state(args, session, state, source, xid, pre_active)
     return 0
 
@@ -684,6 +648,7 @@ def add_click_opts(p):
     p.add_argument("--button", choices=("left", "right", "middle"),
                    default="left")
     p.add_argument("--double", action="store_true")
+    p.add_argument("--x11-silent", action="store_true")
     add_shot_opts(p)
 
 

@@ -88,7 +88,7 @@ class LayoutTests(unittest.TestCase):
 
         return state, fake_get, fake_set
 
-    def test_switches_non_us_layout_and_restores_it(self):
+    def test_switches_non_us_layout_and_leaves_us_by_default(self):
         calls = []
         state, fake_get, fake_set = self._fake_layout_env(1, calls)
         with mock.patch.object(ukey, "get_layout_info", side_effect=fake_get), \
@@ -96,7 +96,23 @@ class LayoutTests(unittest.TestCase):
                 mock.patch.object(ukey.time, "sleep", return_value=None):
             with ukey.ensure_us_layout(switch_layout=True) as info:
                 self.assertTrue(info["switched"])
+                self.assertFalse(info["restored"])
                 self.assertEqual(state["active"], 0)
+        self.assertEqual(state["active"], 0)
+        self.assertEqual(calls, [0])
+
+    def test_restore_layout_option_restores_previous(self):
+        calls = []
+        state, fake_get, fake_set = self._fake_layout_env(1, calls)
+        with mock.patch.object(ukey, "get_layout_info", side_effect=fake_get), \
+                mock.patch.object(ukey, "set_layout", side_effect=fake_set), \
+                mock.patch.object(ukey.time, "sleep", return_value=None):
+            with ukey.ensure_us_layout(
+                    switch_layout=True, restore_layout=True) as info:
+                self.assertTrue(info["switched"])
+                self.assertFalse(info["restored"])
+                self.assertEqual(state["active"], 0)
+        self.assertTrue(info["restored"])
         self.assertEqual(state["active"], 1)
         self.assertEqual(calls, [0, 1])
 
@@ -121,7 +137,21 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(state["active"], 1)
 
-    def test_layout_restored_when_typing_fails(self):
+    def test_layout_restored_when_typing_fails_with_restore_option(self):
+        calls = []
+        state, fake_get, fake_set = self._fake_layout_env(1, calls)
+        with mock.patch.object(ukey, "get_layout_info", side_effect=fake_get), \
+                mock.patch.object(ukey, "set_layout", side_effect=fake_set), \
+                mock.patch.object(ukey.time, "sleep", return_value=None), \
+                mock.patch.object(ukey, "send_combos",
+                                  side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                ukey.type_text("abc", switch_layout=True, restore_layout=True)
+        self.assertEqual(state["active"], 1)
+        self.assertEqual(calls, [0, 1])
+
+    def test_typing_failure_leaves_us_layout_by_default(self):
         calls = []
         state, fake_get, fake_set = self._fake_layout_env(1, calls)
         with mock.patch.object(ukey, "get_layout_info", side_effect=fake_get), \
@@ -132,8 +162,48 @@ class LayoutTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError):
                 ukey.type_text("abc", switch_layout=True)
+        self.assertEqual(state["active"], 0)
+        self.assertEqual(calls, [0])
+
+    def test_type_text_reports_restored_false_by_default(self):
+        calls = []
+        state, fake_get, fake_set = self._fake_layout_env(1, calls)
+        out = io.StringIO()
+        with mock.patch.object(ukey, "get_layout_info", side_effect=fake_get), \
+                mock.patch.object(ukey, "set_layout", side_effect=fake_set), \
+                mock.patch.object(ukey.time, "sleep", return_value=None), \
+                mock.patch.object(ukey, "send_combos"), \
+                contextlib.redirect_stdout(out):
+            ukey.type_text("abc")
+        self.assertIn(
+            "typed 3 chars layout=us switched-from=ru restored=False",
+            out.getvalue())
+        self.assertEqual(state["active"], 0)
+        self.assertEqual(calls, [0])
+
+    def test_type_text_reports_restored_true_with_option(self):
+        calls = []
+        state, fake_get, fake_set = self._fake_layout_env(1, calls)
+        out = io.StringIO()
+        with mock.patch.object(ukey, "get_layout_info", side_effect=fake_get), \
+                mock.patch.object(ukey, "set_layout", side_effect=fake_set), \
+                mock.patch.object(ukey.time, "sleep", return_value=None), \
+                mock.patch.object(ukey, "send_combos"), \
+                contextlib.redirect_stdout(out):
+            ukey.type_text("abc", restore_layout=True)
+        self.assertIn(
+            "typed 3 chars layout=us switched-from=ru restored=True",
+            out.getvalue())
         self.assertEqual(state["active"], 1)
         self.assertEqual(calls, [0, 1])
+
+    def test_type_cli_restore_layout_option(self):
+        with mock.patch.object(ukey, "ensure_session_env"), \
+                mock.patch.object(ukey, "type_text") as type_mock:
+            rc = ukey.main(["type", "--restore-layout", "abc"])
+        self.assertEqual(rc, 0)
+        type_mock.assert_called_once_with(
+            "abc", delay=0.03, switch_layout=True, restore_layout=True)
 
     def test_missing_layout_info_warns_and_assumes_us(self):
         err = io.StringIO()

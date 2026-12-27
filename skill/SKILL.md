@@ -35,17 +35,19 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   active real mapped X11 window when sane; otherwise it captures the full
   desktop through KWin ScreenShot2 (never Spectacle).
 - `ui.py click-pixel PX PY [--button left|right|middle] [--double]
-[--no-shot] [--shot]` reads the last shot state. For a window source it
-  sends a silent X11 click to that window at the mapped local coordinates.
-  For a desktop source it hit-tests the topmost visible X11 InputOutput window
-  under the mapped root point (filtering tiny/helper windows and
-  `xwaylandvideobridge`/recording bridge). If an X11 window is under the point
-  it sends `xwin click`; otherwise it uses the documented borrowed-pointer
-  fallback: save `kwinpointer pos`, hide the overlay, move/click via KWin fake
-  input (button codes 272/273/274), restore the saved pointer position, then
-  re-show the overlay at the point and pulse. The overlay cursor and
-  `cursorctl.py` stay separate from the shared pointer except for this
-  fallback.
+[--x11-silent] [--no-shot] [--shot]` reads the last shot state and clicks
+  the mapped root point with the real shared pointer by default: `kwinpointer`
+  moves the pointer there, sends the click or double click (button codes
+  272/273/274), then moves the overlay ownership indicator to the point and
+  pulses. The pointer is left at the target; the overlay is not hidden and
+  the pointer is not restored. `--x11-silent` selects the optional X11 path
+  instead: for a window source it sends `xwin click` to that window at mapped
+  local coordinates; for a desktop source it hit-tests the topmost visible
+  X11 InputOutput window under the mapped root point (filtering tiny/helper
+  windows and `xwaylandvideobridge`/recording bridge) and uses `xwin click`
+  when one is found, falling back to the shared pointer when no X11 window is
+  hit. The overlay indicator stays separate from the shared pointer and
+  marks the action point.
 - Default post-click capture uses the compatible `look.py changed` wrapper
   (backed by `shot.py`) for the window or desktop (`--no-shot` disables it).
   The diff output is verification-only: it prints `click-state=unchanged` and
@@ -55,30 +57,28 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   a fresh desktop capture instead of following an unrelated active window.
   State is updated to the new context.
 - `ui.py click-at X Y [same click options]` clicks root coordinates with the
-  same X11 hit-test vs borrowed-pointer selection and default post-shot.
+  same shared-pointer default, optional `--x11-silent` hit-test path and
+  default post-shot.
 - `ui.py scroll-pixel PX PY --dy N [--dx N] [--no-shot] [--shot]` and
   `ui.py scroll-at X Y --dy N [--dx N] [--no-shot] [--shot]` send wheel
   notches at mapped pixels or root coordinates. At least one of `--dy`/`--dx`
   must be nonzero; positive `dy` scrolls down, positive `dx` scrolls right,
   negative values scroll up/left (for example `scroll-pixel 300 200 --dy 3`,
-  `scroll-at 900 500 --dy -2 --dx 0`). They always use the borrowed shared
-  pointer: save `kwinpointer pos`, hide the overlay, move to the point, send
-  `kwinpointer scroll`, restore the saved pointer, re-show the overlay at the
-  point and pulse. Default post-shot is the stable-state flow; `--no-shot`
-  skips it. Output prints method, root point, deltas and `pointer_restored=x,y`
-  (the saved position) after a successful restore; if the restore command
-  fails it warns on stderr and prints `pointer_restore=failed target=x,y`
-  instead without claiming restoration.
+  `scroll-at 900 500 --dy -2 --dx 0`). They always use the real shared
+  pointer: `kwinpointer move` to the point, `kwinpointer scroll`, leave the
+  pointer at the point, then move the overlay indicator there and pulse. No
+  pointer restore or overlay hide/show happens. Default post-shot is the
+  stable-state flow; `--no-shot` skips it. Output prints method, root point,
+  deltas and `pointer_left=x,y`.
 - `ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]` and
   `ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]` perform a
   left-button drag between mapped pixels or root coordinates using smooth
   absolute pointer motion (default 350 ms; `--ms` must be between 0 and
-  600000 inclusive). They use the same borrowed shared-pointer path, restore
-  the saved pointer even on errors, re-show the overlay at the drag end point
-  and pulse, and run the default stable-state post-shot unless `--no-shot` is
-  passed. Output prints method, start/end points, duration and
-  `pointer_restored=x,y` after a successful restore, or
-  `pointer_restore=failed target=x,y` plus a stderr warning if restore fails.
+  600000 inclusive). They use the same real shared-pointer path, leave the
+  pointer at the drag end point, move the overlay indicator there and pulse,
+  and run the default stable-state post-shot unless `--no-shot` is passed.
+  Output prints method, start/end points, duration and `pointer_left=x,y`.
+  No pointer restore or overlay hide/show happens.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
 [--shot]` uses AT-SPI through `ax.py click`, so accessible apps need no
   vision. On success it moves the overlay to the returned extents center when
@@ -103,11 +103,14 @@ given.
 
 - Never bypass a tool permission denial through shell, Python, git or another
   tool. Report it and stop that action.
-- The desktop belongs to the user. Prefer the separate overlay cursor
-  (`scripts/cursorctl.py`), which does not move the shared system pointer. If
-  the shared pointer is needed (`scripts/kwinpointer`), move it only for the
-  task, do not race the user's own mouse, and do not click destructive controls
-  without approval.
+- The desktop belongs to the user. `ui.py` uses the real shared pointer for
+  click, scroll and drag by default and leaves it at the action endpoint; the
+  overlay ownership indicator marks that point without drawing a second
+  cursor. Move the pointer only for the task, never race the user's own mouse,
+  and do not click destructive controls without approval. No automatic pointer
+  or keyboard-layout restore happens; for scratch tests, capture the user's
+  original pointer position and layout first and restore them manually during
+  cleanup.
 - Never start Steam or the real game for a GUI reference task. Use an isolated
   `WINEPREFIX` or `STEAM_COMPAT_DATA_PATH` and scratch paths under
   `/tmp/opencode`.
@@ -167,15 +170,17 @@ given.
   `computer-use-cursor`) anchored top-left with an empty input region and no
   keyboard interactivity. The overlay is click-through, stays above native
   Wayland and Xwayland windows, and is separate from the shared system pointer.
-- The overlay shows a classic rounded mouse-pointer arrow with a dark outline
-  and light inner edge (hotspot at surface-local `(30,28)`) plus a dark rounded
-  label pill about 202x34 px (radius 7, no colored dot): bold agent name about
-  9.5px absolute on the first line and session title about 10px absolute on the
-  second line (Pango `ELLIPSIZE_END`, max text width 192px). The overlay is
-  rendered at 2x buffer scale with Noto Sans and Cairo grayscale antialiasing
-  (`CAIRO_HINT_STYLE_SLIGHT`, hint metrics off) for smooth text. The click pulse
-  ring (max radius about 16px) fits inside the surface and is not clipped. The
-  color is a deterministic bright color from the session hash.
+- The overlay is an ownership indicator, not a second cursor: it draws a thin
+  colored ring with a dark outline centered at surface-local `(30,28)` over
+  the real pointer position, plus a dark rounded label pill about 202x34 px
+  (radius 7, no colored dot): bold agent name about 9.5px absolute on the
+  first line and session title about 10px absolute on the second line
+  (Pango `ELLIPSIZE_END`, max text width 192px). It draws no second arrow.
+  The overlay is rendered at 2x buffer scale with Noto Sans and Cairo
+  grayscale antialiasing (`CAIRO_HINT_STYLE_SLIGHT`, hint metrics off) for
+  smooth text. The click pulse ring (max radius about 16px) expands around
+  the same center and fits inside the surface and is not clipped. The color
+  is a deterministic bright color from the session hash.
   Session identity comes from `OPENCODE_SESSION_ID` (or `--session`). The agent
   and session title are read read-only from `~/.local/share/opencode/opencode.db`
   table `session_v2` columns `agent` and `title` (fallbacks `agent` and the
@@ -199,8 +204,9 @@ given.
   Tk XWayland and GTK3 native Wayland scratch views). `drag X1 Y1 X2 Y2 [ms]`
   performs a left-button drag (button 272) with smooth absolute motion
   (`ms` from 0 to 600000 inclusive, default 350 ms) and releases the button
-  on completion, interruption or error. Use it as the shared-pointer
-  fallback, not as the default visible cursor.
+  on completion, interruption or error. It is the primary shared-pointer
+  input for `ui.py` click, scroll and drag; the overlay ring marks the point
+  without drawing a second cursor.
 
 ## Input routes, in order
 
@@ -210,29 +216,31 @@ given.
    `_NET_ACTIVE_WINDOW` plus `XRaiseWindow` and `XSetInputFocus`, then send keys
    with `scripts/ukey.py` (the user has ACL write access to `/dev/uinput`).
    `ukey.py COMBO` accepts full key names and modifiers (including
-   `leftmeta`/`meta`); `ukey.py type [--no-layout-switch] [--delay SECONDS]
-   TEXT` types literal US-ASCII text in one process. On KDE Plasma `type`
-   detects the active layout through `org.kde.keyboard`, temporarily switches
-   to the configured English (US) layout, and restores the previous layout;
-   non-ASCII text is rejected. `Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`,
-   `Ctrl+A`, `Backspace` and ASCII typing reach KDE Wayland and
+   `leftmeta`/`meta`); `ukey.py type [--no-layout-switch] [--restore-layout]
+   [--delay SECONDS] TEXT` types literal US-ASCII text in one process. On KDE
+   Plasma `type` detects the active layout through `org.kde.keyboard`,
+   switches to the configured English (US) layout when needed, and leaves the
+   US layout active by default; pass `--restore-layout` to restore the
+   previous layout in a finally block. `--no-layout-switch` refuses non-US
+   layouts instead. Non-ASCII text is rejected. `Tab`, `Shift+Tab`, `Enter`,
+   `Space`, `Esc`, `Ctrl+A`, `Backspace` and ASCII typing reach KDE Wayland and
    Xwayland/Wine windows. Verify the focused control with a screenshot before
    pressing Enter.
-3. **Separate overlay cursor (`scripts/cursorctl.py`).** `ui.py` uses this
-   overlay automatically as the visible mouse route. It moves a compact colored
-   arrow overlay with a label showing the agent and session title, and does not
-   move the shared system pointer:
+3. **Overlay ownership indicator (`scripts/cursorctl.py`).** `ui.py` moves
+   this overlay automatically to mark the pointer position after actions. It
+   moves a compact colored ownership ring plus a label showing the agent and
+   session title, and does not move the shared system pointer:
    - `cursorctl.py status` auto-starts the per-session daemon if needed and
      prints session, agent, title, current label, color, socket, daemon status,
      hidden/idle state, idle timeout and current position.
-   - `cursorctl.py move X Y [ms]` smoothly moves the arrow tip to root layout
-     coordinates (default 140 ms), resets the idle timer and re-shows the
-     overlay if hidden.
+   - `cursorctl.py move X Y [ms]` smoothly moves the indicator ring center to
+     root layout coordinates (default 140 ms), resets the idle timer and
+     re-shows the overlay if hidden.
    - `cursorctl.py click` plays a brief about-150 ms expanding ring pulse at
-     the arrow tip only; it does not send an application click. It resets idle
-     and re-shows the overlay if needed.
+     the indicator center only; it does not send an application click. It
+     resets idle and re-shows the overlay if needed.
    - `cursorctl.py clickat XID LX LY [ms]` reads the X window root origin,
-     moves the overlay so the arrow tip is at root origin plus local
+     moves the overlay so the indicator center is at root origin plus local
      coordinates, waits for the animation, plays the click pulse, and runs
      `xwin click XID LX LY` to perform the actual silent click. This works for
      X11, Xwayland and Wine windows without moving the shared system pointer.
@@ -242,23 +250,26 @@ given.
      `hide` hides manually; `quit` stops the daemon and removes the socket and
      pid file.
      For native Wayland surfaces where XSendEvent cannot reach the window, use
-     the keyboard route or `kwinpointer` (which moves the shared pointer).
+     keyboard input or `kwinpointer` (which moves the shared pointer); the
+     optional `ui.py click --x11-silent` path handles X11 clicks.
      `cursorctl.py` accepts `--session` and `--agent`; by default the agent and
      session title come from the read-only OpenCode database lookup and the
      color from the session hash. Coordinates such as `X,Y` are root layout
      coordinates. The overlay auto-hides after 15 seconds by default.
-4. **Shared-pointer fallback via KDE fake input (`scripts/kwinpointer`).** Use
-   when the overlay cannot deliver the click, such as a native Wayland surface
-   that ignores XSendEvent. `kwinpointer pos` is read-only; `move`, `click`,
-   `double`, `down`, `up`, `scroll` and `drag` move, click, scroll or drag
-   with the shared real Wayland pointer. `scroll` values are wheel notches
-   (positive down/right, negative up/left); `drag` uses the left button with
-   smooth motion in the given milliseconds (default 350). Move first, confirm
-   with `shot.py` (or the `look.py` wrapper), then click; never race the user's
-   mouse. Prefer `ui.py` scroll/drag commands to get mapping and pointer
-   restoration automatically.
-5. **Direct XSendEvent fallback (`scripts/xwin`).** Use when the overlay is
-   unavailable or only window metadata/events are needed: `xwin click <xid>
+4. **Shared pointer via KDE fake input (`scripts/kwinpointer`).** This is the
+   primary mouse-input route used by `ui.py` click, scroll and drag. Use it
+   directly when needed, including native Wayland surfaces that ignore
+   XSendEvent. `kwinpointer pos` is read-only; `move`, `click`, `double`,
+   `down`, `up`, `scroll` and `drag` move, click, scroll or drag with the
+   shared real Wayland pointer. `scroll` values are wheel notches (positive
+   down/right, negative up/left); `drag` uses the left button with smooth
+   motion in the given milliseconds (default 350). Move first, confirm with
+   `shot.py` (or the `look.py` wrapper), then click; never race the user's
+   mouse. `ui.py` leaves the pointer at the action endpoint and updates the
+   overlay indicator there; no automatic pointer restore happens.
+5. **Direct XSendEvent fallback (`scripts/xwin`).** Use for window metadata,
+   events or the optional `ui.py click --x11-silent` path when `kwinpointer`
+   is not wanted: `xwin click <xid>
 X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
    `hittest X Y`. Coordinates are window-local; click targets the deepest
    visible child window under that point, and `button`/`count` support double
@@ -271,7 +282,7 @@ X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
    or `scripts/ax.py`); Electron/OpenCode may need accessibility enabled and
    Wine apps do not expose useful AT-SPI here. A uinput relative mouse and
    XWarpPointer/XTest are unreliable under KDE Wayland; avoid them now that
-   `ui.py`, the overlay cursor and `kwinpointer` exist.
+   `ui.py`, the overlay indicator and `kwinpointer` exist.
 
 ## Fast vision
 
@@ -383,7 +394,7 @@ Wayland protocols via `wayland-info`; KWin ScreenShot2 D-Bus availability;
 required helper binaries and scripts (including executable `shot.py` and
 `look.py`); the overlay binary basename (`xwaylandvideobridge`); the
 `look.py desktop` wrapper capture time, child RSS and that no Spectacle
-process was spawned; an ephemeral overlay cursor daemon start, label
+process was spawned; an ephemeral overlay indicator daemon start, label
 and clean socket/process shutdown; bundled Tesseract version and a tiny OCR
 smoke test; and AT-SPI availability. It prints one `PASS`, `WARN` or `FAIL`
 line per check and a `SUMMARY` line. `WARN` is non-fatal (for example optional
@@ -454,6 +465,7 @@ ui.py shot
 ui.py click-pixel 300 160
 ui.py click-pixel 300 160 --double --no-shot
 ui.py click-at 900 500 --button left
+ui.py click-at 900 500 --x11-silent --no-shot
 ui.py scroll-pixel 300 160 --dy 3
 ui.py scroll-at 900 500 --dy -2 --dx 1 --no-shot
 ui.py drag-pixel 300 160 500 260 --ms 400
@@ -467,7 +479,7 @@ ax.py apps
 ax.py list --app zenity --role button
 ax.py click OKTOUCH --app zenity
 
-# separate click-through overlay cursor (shared pointer stays still)
+# separate click-through overlay indicator (shared pointer stays still)
 cursorctl.py status
 cursorctl.py move 1200 700 160
 cursorctl.py click
@@ -493,6 +505,7 @@ ukey.py leftshift-tab
 ukey.py leftalt-o
 ukey.py leftmeta-leftalt-k
 ukey.py type "kwin scripts"
+ukey.py type --restore-layout "kwin scripts"
 ukey.py type --no-layout-switch "ascii only"
 
 # fast vision (shot.py is primary; look.py remains a compatible wrapper)
@@ -537,29 +550,31 @@ back to the session id. `--label TEXT`, `COMPUTER_USE_LABEL` and
 with Pango to fit the compact pill. The color is deterministic from the session
 hash, so the same session keeps its color and different sessions get different
 colors. Each session has a separate socket and overlay, so multiple agents can
-show their own cursors at once. `clickat` moves the overlay and sends the click
-through `xwin` without moving the shared system pointer; for a click that must
-reach a native Wayland surface use keyboard input or `kwinpointer`. The overlay
-auto-hides after 15 seconds of inactivity by default; `--idle SECONDS` or
-`CURSOR_IDLE_SECONDS` changes the timeout, and any new action re-shows it.
-The daemon binary is deliberately named `xwaylandvideobridge` so KWin reports
-that resourceClass and Snowhush's window filter excludes the overlay; do not
-rename it.
+show their own indicators at once. `clickat` moves the overlay indicator and
+sends the click through `xwin` without moving the shared system pointer; for a
+click that must reach a native Wayland surface use keyboard input or
+`kwinpointer`. The overlay auto-hides after 15 seconds of inactivity by default;
+`--idle SECONDS` or `CURSOR_IDLE_SECONDS` changes the timeout, and any new
+action re-shows it. The daemon binary is deliberately named
+`xwaylandvideobridge` so KWin reports that resourceClass and Snowhush's window
+filter excludes the overlay; do not rename it.
 
-`ui.py` is the primary workflow: it maps view pixels from the last shot,
-chooses X11 `xwin click` when an X11 window is present, and otherwise uses the
-borrowed-pointer fallback (save pointer, hide overlay, KWin fake input
-move/click, restore pointer, re-show overlay and pulse). It prints concise
-metadata and changed diff results; use `--no-shot` to skip the post-click
-capture. `ax.py` handles AT-SPI accessibility; its click matches prefer
-click/press/activate/toggle actions and interactive roles. `kwinpointer` uses
-KDE `org_kde_kwin_fake_input` v6; its real cursor moves and clicks so the user
-can watch. `ukey.py` creates a short-lived virtual keyboard; keys go to the
-currently focused Wayland window, so activate the intended window first.
-`ukey.py type` auto-switches the KDE layout to US and restores it afterwards;
-use `--no-layout-switch` to refuse non-US layouts instead. In
-Wine file dialogs, clicking a text field or clearing it can clear the list
-selection.
+`ui.py` is the primary workflow: it maps view pixels from the last shot and
+uses the real shared pointer through `kwinpointer` for click, scroll and drag by
+default. It leaves the pointer at the action endpoint and moves the overlay
+ownership indicator there without hiding it or restoring the pointer. The
+optional `--x11-silent` click path selects X11 `xwin click` via hit-testing when
+an X11 window handles the point, falling back to the shared pointer otherwise.
+It prints concise metadata and changed diff results; use `--no-shot` to skip
+the post-click capture. `ax.py` handles AT-SPI accessibility; its click matches
+prefer click/press/activate/toggle actions and interactive roles.
+`kwinpointer` uses KDE `org_kde_kwin_fake_input` v6; its real cursor moves and
+clicks so the user can watch. `ukey.py` creates a short-lived virtual keyboard;
+keys go to the currently focused Wayland window, so activate the intended window
+first. `ukey.py type` switches the KDE layout to US when needed and leaves it
+active by default; pass `--restore-layout` to restore the previous layout, or
+use `--no-layout-switch` to refuse non-US layouts instead. In Wine file dialogs,
+clicking a text field or clearing it can clear the list selection.
 
 ## Traps observed here
 
@@ -595,10 +610,11 @@ selection.
 - `shot.py`/`look.py` metadata mapping uses image pixels in the saved view,
   not native window pixels when `scale != 1`; convert before calling
   `cursorctl.py move`, `cursorctl.py clickat` or `xwin`.
-- The compact overlay surface is about 264x58, hotspot/arrow tip `(30,28)`.
-  The click pulse ring expands to about 16px radius around the tip and stays
-  inside the surface without clipping. Long session titles are ellipsized at
-  the pill edge.
+- The compact overlay surface is about 264x58, indicator ring center
+  `(30,28)`. The overlay draws a thin colored ownership ring with a dark
+  outline and no second arrow. The click pulse ring expands to about 16px
+  radius around the center and stays inside the surface without clipping.
+  Long session titles are ellipsized at the pill edge.
 - The overlay daemon binary must stay named `scripts/xwaylandvideobridge`:
   KWin derives resourceClass from the executable basename, and Snowhush's
   `invisible(window)` filter ignores that class so the cursor does not appear
@@ -617,21 +633,18 @@ selection.
   target another session; use `quit` to remove that session's socket and stop
   its daemon. Stale sockets are removed by the daemon on startup.
 - `kwinpointer pos` is the read-only check for the shared system pointer; the
-  overlay cursor does not change those coordinates. `ui.py` clicks use the
-  borrowed shared pointer only when no usable X11 window handles the point;
-  scroll and drag always use it. They briefly move the shared pointer, try
-  to restore it in a `finally` cleanup, and re-show the overlay at the action
-  endpoint even when the action or restore errors. Output prints
-  `pointer_restored=x,y` only after a successful restore; a failed restore
-  prints a stderr warning and `pointer_restore=failed target=x,y`. Scroll/drag
-  notches map to 10 fake-input axis units per notch on this tested KDE Plasma
-  6.8.4 session; positive values scroll down/right and negative up/left.
+  overlay indicator does not change those coordinates. `ui.py` click, scroll
+  and drag use the real shared pointer, leave it at the action endpoint and
+  move the overlay indicator there without hiding it or restoring the pointer.
+  Output prints `pointer_left=x,y`. Scroll/drag notches map to 10 fake-input
+  axis units per notch on this tested KDE Plasma 6.8.4 session; positive values
+  scroll down/right and negative up/left.
 - GTK4 X11 apps (for example zenity 4.x with `GDK_BACKEND=x11`) use XI2 and
   ignore core synthetic `XSendEvent` button events from `xwin click`. For such
-  apps use AT-SPI (`ui.py find` / `ax.py`) or the borrowed-pointer path; Xaw,
-  Qt/Wine and other core-X11 windows respond to `xwin click`, which targets the
-  deepest child window under the point. Xaw/Xt apps such as xmessage need that
-  child targeting.
+  apps use AT-SPI (`ui.py find` / `ax.py`), the shared-pointer path or keyboard
+  input; Xaw, Qt/Wine and other core-X11 windows respond to `xwin click`, which
+  targets the deepest child window under the point. Xaw/Xt apps such as
+  xmessage need that child targeting.
 - On this KDE/Wayland setup AT-SPI screen extents often report `0,0` (window
   extents can still be valid relative to the window), so `ui.py find` skips
   overlay placement when extents look invalid but still performs the AT-SPI
@@ -659,9 +672,10 @@ selection.
   requested. If only one region remains, the single-image behavior is kept;
   `changed=no`, `first` and `resize` JSON include an empty `regions` list
   when `--regions` was requested.
-- `ukey.py type` temporarily switches KDE's active keyboard layout to US via
-  `org.kde.keyboard` and restores it in a `finally` block. Older behavior sent
-  physical keycodes into the active layout, so on Russian layout
-  `kwin scripts` became Cyrillic text. Use `--no-layout-switch` when a layout
-  change is unwanted; it refuses non-US layouts instead of typing garbled
-  text.
+- `ukey.py type` switches KDE's active keyboard layout to US via
+  `org.kde.keyboard` when needed and leaves it active by default; pass
+  `--restore-layout` to restore the previous layout in a `finally` block.
+  Older behavior sent physical keycodes into the active layout, so on Russian
+  layout `kwin scripts` became Cyrillic text. Use `--no-layout-switch` when a
+  layout change is unwanted; it refuses non-US layouts instead of typing
+  garbled text.

@@ -10,16 +10,19 @@ verify the result with minimal vision round trips.
 
 ## Features
 
-- Visible per-session labeled overlay cursor: a click-through layer-shell
-  arrow and pill showing the agent name and OpenCode session title. Each
-  session gets its own colored overlay, Unix socket and daemon state.
+- Visible per-session labeled overlay indicator: a click-through layer-shell
+  ownership ring and pill showing the agent name and OpenCode session title,
+  with no duplicate arrow. Each session gets its own colored indicator, Unix
+  socket and daemon state.
 - `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
   `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `find`, `windows` and
   `active`. It maps image pixels to root coordinates, keeps per-session state
-  and chooses a silent X11 click or the borrowed-pointer fallback. Scroll and
-  drag use the borrowed shared-pointer path with pointer restore and overlay
-  re-show. Post-action diff images are verification-only and do not replace
-  the explicit shot coordinate state.
+  and uses the real shared pointer via `kwinpointer` for clicks, scrolls and
+  drags by default, leaving the pointer at the action endpoint and moving the
+  overlay indicator there without hiding it or restoring the pointer.
+  `--x11-silent` selects the optional X11 hit-test/`xwin click` path. Post-action
+  diff images are verification-only and do not replace the explicit shot
+  coordinate state.
 - Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
   external compositor screenshot tool. Default desktop capture uses the
@@ -31,16 +34,17 @@ verify the result with minimal vision round trips.
   `--version`, default `eng+rus` and `--psm 11`.
 - AT-SPI semantic clicks through `ax.py` and `ui.py find`.
 - X11 hit-testing and silent `XSendEvent` controls through `xwin`, plus the
-  KWin fake-input shared-pointer path: clicks use it as a fallback when no
-  usable X11 window is under the point (for example on native Wayland), while
-  wheel scrolling and left-button drags always use it.
+  KWin fake-input shared-pointer path as primary mouse input for `ui.py`
+  clicks, scrolls and drags. The optional `--x11-silent` click path uses an
+  X11 hit-test and falls back to the shared pointer when no X11 window is hit.
 - Automatic session environment discovery: Python entry points fill missing
   `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
   `XAUTHORITY` and `XDG_CURRENT_DESKTOP` from the same-UID `plasmashell`
   process environment without overriding existing values.
 - Keyboard input through `ukey.py` using `/dev/uinput`: full key names and
   modifiers via combos, plus `ukey.py type TEXT` for US-ASCII text with
-  automatic KDE layout detection and temporary English (US) switching.
+  automatic KDE layout detection that switches to English (US) and leaves it
+  active by default (`--restore-layout` restores the previous layout).
 - Environment self-check through `doctor.py`.
 
 ## Tested environment
@@ -113,6 +117,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 # High-level workflow: capture, map pixels, click, capture diff
 ./ui.py shot
 ./ui.py click-pixel 300 160
+./ui.py click-at 900 500 --x11-silent --no-shot
 ./ui.py scroll-pixel 300 160 --dy 3
 ./ui.py scroll-at 900 500 --dy -2 --dx 1 --no-shot
 ./ui.py drag-pixel 300 160 500 260 --ms 400
@@ -133,8 +138,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./shot.py changed desktop --regions 3
 ./look.py desktop
 
-# Keyboard input (text mode temporarily switches KDE layout to US and restores)
+# Keyboard input (text mode switches KDE layout to US and leaves it active;
+# --restore-layout restores the previous layout)
 ./ukey.py type "kwin scripts"
+./ukey.py type --restore-layout "kwin scripts"
 ./ukey.py leftmeta-leftalt-k
 
 # OCR (coordinates are image pixels; no --image uses the last ui.py shot)
@@ -142,7 +149,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./ocr.py find "Save"
 ./ocr.py find "Save" --image /path/printed/by/look-or-ui.jpg
 
-# Overlay cursor control
+# Overlay ownership indicator control
 ./cursorctl.py status
 ./cursorctl.py move 1200 700 160
 ./cursorctl.py clickat 0x2e0000c 105 12 140
@@ -191,14 +198,15 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   before GUI work.
 - `skill/scripts/ui.py`: primary stateful workflow. Keeps per-session state in
   `/tmp/opencode/computer-use/last-ui-<hash>.json`, maps view pixels to root
-  coordinates, selects X11 silent clicks or the borrowed-pointer fallback for
-  clicks, and always uses the borrowed shared pointer for scroll and drag,
-  with saved-pointer restore, overlay hide/re-show and post-action diffs.
-  Scroll values are wheel notches (positive down/right, negative up/left);
-  drag defaults to 350 ms and accepts `--ms` from 0 to 600000 inclusive.
-  Output reports `pointer_restored=x,y` after a successful restore; if the
-  restore command fails it prints a warning on stderr and
-  `pointer_restore=failed target=x,y` instead.
+  coordinates, and uses the real shared pointer through `kwinpointer` for
+  click, scroll and drag by default. The pointer is left at the action
+  endpoint and the overlay ownership indicator moves there without hiding the
+  overlay or restoring the pointer. The optional `--x11-silent` click path
+  uses X11 hit-testing/`xwin` and falls back to the shared pointer when no X11
+  window is hit. Scroll values are wheel notches (positive down/right, negative
+  up/left); drag defaults to 350 ms and accepts `--ms` from 0 to 600000
+  inclusive. Output prints `method=shared-pointer ... pointer_left=x,y` for
+  shared-pointer actions.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -212,14 +220,15 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/look.py`: compatibility wrapper that re-exports the public
   helpers from `shot.py` and delegates its CLI to `shot.main()` for existing
   `ui.py`, `doctor.py` and documented commands.
-- `skill/scripts/cursorctl.py`: client for the per-session overlay daemon.
-  Commands include `status`, `show`, `hide`, `move`, `click`, `clickat`,
-  `label` and `quit`.
-- `skill/scripts/cursor-daemon.c`: overlay daemon source. It also handles the
-  `capture` command with Gio D-Bus KWin ScreenShot2 and
-  `hide-caller-windows=true`. `build.sh` links `gio-2.0` and compiles it to
-  `skill/scripts/xwaylandvideobridge`. The binary must keep that basename; see
-  safety notes.
+- `skill/scripts/cursorctl.py`: client for the per-session overlay indicator
+  daemon. Commands include `status`, `show`, `hide`, `move`, `click`,
+  `clickat`, `label` and `quit`; commands position the ownership indicator.
+- `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Draws a
+  thin colored ownership ring with dark outline and a label pill (no second
+  arrow) plus a click pulse. It also handles the `capture` command with Gio
+  D-Bus KWin ScreenShot2 and `hide-caller-windows=true`. `build.sh` links
+  `gio-2.0` and compiles it to `skill/scripts/xwaylandvideobridge`. The binary
+  must keep that basename; see safety notes.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper with `apps`, `list` and
   `click`.
 - `skill/scripts/ocr.py`: OCR helper wrapping the bundled Tesseract runtime
@@ -242,7 +251,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `plasmashell` and fills missing KDE session variables in Python entry points
   without overriding existing values.
 - `skill/scripts/ukey.py`: short-lived `/dev/uinput` virtual keyboard helper
-  for key combos and layout-aware US-ASCII text typing.
+  for key combos and US-ASCII text typing; `type` switches to US and leaves it
+  active by default, with `--restore-layout` to restore the previous layout.
 - `skill/scripts/fake-input.xml` and
   `skill/scripts/wlr-layer-shell-unstable-v1.xml`: protocol definitions with
   their checked-in generated C/H protocol bindings.
@@ -261,22 +271,22 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   shared pointer, XWayland/X11 for X11 window controls, AT-SPI where apps
   expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
   synthetic events.
-- **Borrowed pointer restores position.** The separate overlay cursor never
-  moves the shared system pointer. `ui.py` clicks borrow the shared pointer
-  only when no usable X11 window handles the mapped point (for example on a
-  native Wayland surface); scroll and drag always use the borrowed shared
-  pointer. It saves the position with `kwinpointer pos`, hides the overlay,
-  moves and clicks/scrolls/drags through KWin fake input, restores the saved
-  pointer position in cleanup, then re-shows the overlay at the action
-  endpoint and pulses even after an error. Output prints `pointer_restored=x,y`
-  (the saved position) after a successful restore; if the restore command
-  fails it prints a warning on stderr and `pointer_restore=failed target=x,y`
-  instead without claiming restoration. Direct `kwinpointer` scroll values
-  are wheel notches (positive down/right, negative up/left); calibrated unit
-  is 10 fake-input axis units per notch on the tested KDE Plasma 6.8.4
-  session. Drag `--ms` must be between 0 and 600000 inclusive (default 350).
-  Do not race the user's own mouse; move only for the task and do not click
-  destructive controls without approval.
+- **Real pointer is primary; no automatic restore.** The separate overlay
+  indicator draws a colored ownership ring and label and never draws a second
+  arrow or moves the shared system pointer. `ui.py` click, scroll and drag use
+  the real shared pointer through KWin fake input, leave it at the action
+  endpoint, and move the overlay indicator there without hiding the overlay or
+  restoring the pointer; output prints `pointer_left=x,y`. `--x11-silent` is an
+  optional click path using X11 hit-testing/`xwin` with shared-pointer fallback
+  when no X11 window is hit. Direct `kwinpointer` scroll values are wheel
+  notches (positive down/right, negative up/left); the calibrated unit is 10
+  fake-input axis units per notch on the tested KDE Plasma 6.8.4 session. Drag
+  `--ms` must be between 0 and 600000 inclusive (default 350). Move the pointer
+  only deliberately for the task, do not race the user's own mouse, and do not
+  click destructive controls without approval. `ui.py` and `ukey.py type` do not
+  automatically restore pointer position or keyboard layout; after scratch
+  tests, capture the user's original pointer and layout beforehand and restore
+  them manually during cleanup.
 - **Session environment discovery.** Python entry points (`ui.py`, `shot.py`,
   `look.py`, `cursorctl.py`, `doctor.py`, `ax.py`, `ukey.py`) fill missing
   display/session variables from the same-UID `plasmashell` environment at
@@ -285,7 +295,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - **X11 GTK4 limitation.** GTK4 X11 apps (for example zenity 4.x with
   `GDK_BACKEND=x11`) use XI2 and ignore core synthetic `XSendEvent` button
   events from `xwin click`. Use AT-SPI (`ui.py find` or `ax.py`), the
-  borrowed-pointer path or keyboard input for those apps.
+  shared-pointer path or keyboard input for those apps.
 - **AT-SPI limitations.** Electron/OpenCode may need accessibility enabled to
   expose a useful tree; Wine apps expose no useful AT-SPI tree here. On this
   KDE/Wayland setup AT-SPI screen extents often report `0,0`, so `ui.py find`
@@ -341,11 +351,11 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   idle-hidden overlay stays hidden and socket errors never fail the capture.
   Use `--show-overlay` when testing the overlay itself.
 - **Keyboard layout during typing.** `ukey.py type` queries
-  `org.kde.keyboard`, temporarily switches to the configured English (US)
-  layout and restores the previous layout afterwards; non-ASCII text is
-  rejected. `--no-layout-switch` refuses non-US layouts instead of sending
-  wrong characters. Combo mode still sends physical keycodes into the active
-  layout.
+  `org.kde.keyboard`, switches to the configured English (US) layout when
+  needed and leaves it active by default; `--restore-layout` restores the
+  previous layout in a `finally` block. Non-ASCII text is rejected.
+  `--no-layout-switch` refuses non-US layouts instead of sending wrong
+  characters. Combo mode still sends physical keycodes into the active layout.
 
 ## Development checks
 
