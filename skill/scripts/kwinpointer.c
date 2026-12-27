@@ -227,13 +227,136 @@ cleanup:
     return rc;
 }
 
+typedef struct {
+    uint32_t *codes;
+    int count;
+} KeyCombo;
+
+static void free_key_combos(KeyCombo *combos, int count) {
+    if (!combos) return;
+    for (int i = 0; i < count; i++) free(combos[i].codes);
+    free(combos);
+}
+
+static int parse_combo_codes(const char *text, uint32_t **codes_out,
+                             int *count_out) {
+    if (!text || !*text) return 0;
+    int count = 1;
+    for (const char *p = text; *p; p++) {
+        if (*p == '+') count++;
+    }
+    uint32_t *codes = calloc((size_t)count, sizeof(uint32_t));
+    if (!codes) return 0;
+    int index = 0;
+    const char *p = text;
+    while (1) {
+        const char *start = p;
+        while (*p && *p != '+') {
+            if (*p < '0' || *p > '9') {
+                free(codes);
+                return 0;
+            }
+            p++;
+        }
+        if (p == start) {
+            free(codes);
+            return 0;
+        }
+        unsigned long value = 0;
+        for (const char *q = start; q < p; q++) {
+            value = value * 10 + (unsigned long)(*q - '0');
+            if (value > 0x2ff) {
+                free(codes);
+                return 0;
+            }
+        }
+        if (value == 0) {
+            free(codes);
+            return 0;
+        }
+        codes[index++] = (uint32_t)value;
+        if (*p == '\0') break;
+        p++;
+    }
+    *codes_out = codes;
+    *count_out = index;
+    return 1;
+}
+
+static int do_keys_send(KeyCombo *combos, int combo_count, int delay) {
+    for (int i = 0; i < combo_count; i++) {
+        KeyCombo *combo = &combos[i];
+        for (int j = 0; j < combo->count; j++) {
+            org_kde_kwin_fake_input_keyboard_key(
+                fake_input, combo->codes[j], 1);
+            if (flush_display() != 0 || wl_display_roundtrip(wdisplay) < 0) {
+                return 1;
+            }
+        }
+        for (int j = combo->count - 1; j >= 0; j--) {
+            org_kde_kwin_fake_input_keyboard_key(
+                fake_input, combo->codes[j], 0);
+            if (flush_display() != 0 || wl_display_roundtrip(wdisplay) < 0) {
+                return 1;
+            }
+        }
+        if (delay > 0 && i + 1 < combo_count) {
+            usleep((useconds_t)(delay * 1000));
+        }
+    }
+    return 0;
+}
+
+static int do_keys(int argc, char **argv) {
+    int delay = 0;
+    int delay_set = 0;
+    KeyCombo *combos = calloc((size_t)(argc > 0 ? argc : 1), sizeof(KeyCombo));
+    if (!combos) {
+        fprintf(stderr, "kwinpointer: bad arguments\n");
+        return 2;
+    }
+    int combo_count = 0;
+    int ok = 1;
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--delay") == 0) {
+            if (delay_set || i + 1 >= argc ||
+                !parse_nonneg_int(argv[i + 1], &delay)) {
+                ok = 0;
+                break;
+            }
+            delay_set = 1;
+            i++;
+        } else {
+            if (!parse_combo_codes(argv[i], &combos[combo_count].codes,
+                                   &combos[combo_count].count)) {
+                ok = 0;
+                break;
+            }
+            combo_count++;
+        }
+    }
+    if (!ok || combo_count == 0) {
+        fprintf(stderr, "kwinpointer: bad arguments\n");
+        free_key_combos(combos, combo_count);
+        return 2;
+    }
+    if (connect_wayland() != 0) {
+        free_key_combos(combos, combo_count);
+        return 1;
+    }
+    int rc = do_keys_send(combos, combo_count, delay);
+    free_key_combos(combos, combo_count);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
             "usage: kwinpointer pos | move X Y [ms] | click [button] | double [button] | down [button] | up [button]\n"
             "       kwinpointer scroll VERTICAL [HORIZONTAL]  (wheel notches, positive down/right)\n"
             "       kwinpointer drag X1 Y1 X2 Y2 [ms] [--ready]  (left-button drag)\n"
-            "       kwinpointer move-path X1 Y1 X2 Y2 [ms] [--ready]  (smoothstep move)\n");
+            "       kwinpointer move-path X1 Y1 X2 Y2 [ms] [--ready]  (smoothstep move)\n"
+            "       kwinpointer keys [--delay MS] COMBO [COMBO ...]  (+-joined evdev key codes)\n");
         return 2;
     }
     if (strcmp(argv[1], "pos") == 0) {
@@ -318,6 +441,9 @@ int main(int argc, char **argv) {
         }
         if (connect_wayland() != 0) return 1;
         return do_move_path(x1, y1, x2, y2, ms, ready);
+    }
+    if (strcmp(argv[1], "keys") == 0) {
+        return do_keys(argc - 2, argv + 2);
     }
     if (connect_wayland() != 0) return 1;
 

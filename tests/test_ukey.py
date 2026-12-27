@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -220,6 +221,179 @@ class LayoutTests(unittest.TestCase):
             with self.assertRaises(ukey.UKeyError):
                 with ukey.ensure_us_layout(switch_layout=True):
                     pass
+
+
+class VirtualTransportTests(unittest.TestCase):
+    def _virtual_env(self):
+        env = os.environ.copy()
+        env["COMPUTER_USE_VIRTUAL_SESSION"] = "sess-test"
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def _real_env(self):
+        env = os.environ.copy()
+        env.pop("COMPUTER_USE_VIRTUAL_SESSION", None)
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def _ok_run(self):
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    @staticmethod
+    def _combo_arg(codes):
+        return "+".join(str(code) for code in codes)
+
+    def test_marker_controls_virtual_detection(self):
+        with self._virtual_env():
+            self.assertTrue(ukey.using_virtual_session())
+        with self._real_env():
+            self.assertFalse(ukey.using_virtual_session())
+
+    def test_virtual_combo_uses_kwinpointer_and_not_uinput(self):
+        codes = ukey.resolve_combo("leftctrl-a")
+        self.assertEqual(codes, [ukey.KEYCODES["leftctrl"], ukey.KEYCODES["a"]])
+        out = io.StringIO()
+        with self._virtual_env(), \
+                mock.patch.object(ukey, "VirtualKeyboard",
+                                  side_effect=AssertionError("uinput used")), \
+                mock.patch.object(ukey.subprocess, "run",
+                                  return_value=self._ok_run()) as run, \
+                contextlib.redirect_stdout(out):
+            ukey.send_combo("leftctrl-a")
+        run.assert_called_once()
+        argv = run.call_args[0][0]
+        self.assertEqual(
+            argv,
+            [str(ukey.KWINPOINTER), "keys", "--delay", "50",
+             self._combo_arg(codes)])
+        self.assertIn(
+            "sent leftctrl-a %s" % codes, out.getvalue())
+
+    def test_virtual_type_builds_one_batch_and_skips_layout_services(self):
+        text = "Hi!"
+        combos = ukey.text_to_combos(text)
+        expected_combos = [self._combo_arg(combo) for combo in combos]
+        out = io.StringIO()
+        with self._virtual_env(), \
+                mock.patch.object(ukey, "_busctl",
+                                  side_effect=AssertionError("busctl used")), \
+                mock.patch.object(ukey, "get_layout_info",
+                                  side_effect=AssertionError("layout read")), \
+                mock.patch.object(ukey, "set_layout",
+                                  side_effect=AssertionError("layout set")), \
+                mock.patch.object(ukey, "VirtualKeyboard",
+                                  side_effect=AssertionError("uinput used")), \
+                mock.patch.object(ukey.subprocess, "run",
+                                  return_value=self._ok_run()) as run, \
+                contextlib.redirect_stdout(out):
+            ukey.type_text(text, delay=0.02)
+        run.assert_called_once()
+        self.assertEqual(
+            run.call_args[0][0],
+            [str(ukey.KWINPOINTER), "keys", "--delay", "20"]
+            + expected_combos)
+        self.assertIn(
+            "typed 3 chars layout=us restored=False", out.getvalue())
+        self.assertNotIn("switched-from", out.getvalue())
+
+    def test_virtual_type_cli_flags_are_noops_without_layout_services(self):
+        combos = ukey.text_to_combos("Hi!")
+        expected_combos = [self._combo_arg(combo) for combo in combos]
+        for flags in ([], ["--restore-layout"], ["--no-layout-switch"],
+                      ["--restore-layout", "--no-layout-switch"]):
+            with self.subTest(flags=flags):
+                out = io.StringIO()
+                with self._virtual_env(), \
+                        mock.patch.object(ukey, "ensure_session_env"), \
+                        mock.patch.object(
+                            ukey, "_busctl",
+                            side_effect=AssertionError("busctl used")), \
+                        mock.patch.object(
+                            ukey, "get_layout_info",
+                            side_effect=AssertionError("layout read")), \
+                        mock.patch.object(
+                            ukey, "set_layout",
+                            side_effect=AssertionError("layout set")), \
+                        mock.patch.object(
+                            ukey, "VirtualKeyboard",
+                            side_effect=AssertionError("uinput used")), \
+                        mock.patch.object(
+                            ukey.subprocess, "run",
+                            return_value=self._ok_run()) as run, \
+                        contextlib.redirect_stdout(out):
+                    rc = ukey.main(["type"] + flags + ["Hi!"])
+                self.assertEqual(rc, 0)
+                run.assert_called_once()
+                self.assertEqual(
+                    run.call_args[0][0],
+                    [str(ukey.KWINPOINTER), "keys", "--delay", "30"]
+                    + expected_combos)
+                self.assertIn(
+                    "typed 3 chars layout=us restored=False",
+                    out.getvalue())
+                self.assertNotIn("switched-from", out.getvalue())
+
+    def test_virtual_keyboard_failure_does_not_fall_back_to_uinput(self):
+        failures = (
+            {"return_value": mock.Mock(
+                returncode=1, stdout="", stderr="helper failed")},
+            {"side_effect": FileNotFoundError("missing helper")},
+        )
+        for kwargs in failures:
+            with self.subTest(kwargs=kwargs):
+                with self._virtual_env(), \
+                        mock.patch.object(
+                            ukey, "VirtualKeyboard",
+                            side_effect=AssertionError("uinput used")), \
+                        mock.patch.object(
+                            ukey, "_busctl",
+                            side_effect=AssertionError("busctl used")), \
+                        mock.patch.object(ukey.subprocess, "run", **kwargs):
+                    with self.assertRaises(ukey.UKeyError):
+                        ukey.send_combo("a")
+
+    def test_virtual_type_failure_does_not_fall_back_to_uinput(self):
+        with self._virtual_env(), \
+                mock.patch.object(ukey, "VirtualKeyboard",
+                                  side_effect=AssertionError("uinput used")), \
+                mock.patch.object(ukey, "_busctl",
+                                  side_effect=AssertionError("busctl used")), \
+                mock.patch.object(ukey, "get_layout_info",
+                                  side_effect=AssertionError("layout read")), \
+                mock.patch.object(ukey.subprocess, "run",
+                                  return_value=mock.Mock(
+                                      returncode=1, stdout="",
+                                      stderr="helper failed")):
+            with self.assertRaises(ukey.UKeyError):
+                ukey.type_text("Hi!")
+
+    def test_real_mode_still_uses_uinput_and_layout_flow(self):
+        out = io.StringIO()
+        with self._real_env(), \
+                mock.patch.object(ukey, "get_layout_info",
+                                  return_value=(0, list(US_LAYOUTS))), \
+                mock.patch.object(ukey, "VirtualKeyboard") as vk, \
+                mock.patch.object(ukey.subprocess, "run",
+                                  side_effect=AssertionError("subprocess")), \
+                contextlib.redirect_stdout(out):
+            self.assertFalse(ukey.using_virtual_session())
+            ukey.type_text("abc")
+        self.assertEqual(vk.call_count, 1)
+        kb = vk.return_value.__enter__.return_value
+        self.assertEqual(kb.tap.call_count, 3)
+        self.assertIn(
+            "typed 3 chars layout=us restored=False", out.getvalue())
+
+    def test_empty_virtual_text_does_not_spawn_helper(self):
+        out = io.StringIO()
+        with self._virtual_env(), \
+                mock.patch.object(ukey, "VirtualKeyboard",
+                                  side_effect=AssertionError("uinput used")), \
+                mock.patch.object(ukey, "_busctl",
+                                  side_effect=AssertionError("busctl used")), \
+                mock.patch.object(ukey.subprocess, "run") as run, \
+                contextlib.redirect_stdout(out):
+            ukey.type_text("", restore_layout=True)
+        run.assert_not_called()
+        self.assertIn("typed 0 chars", out.getvalue())
 
 
 if __name__ == "__main__":
