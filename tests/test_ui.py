@@ -2603,6 +2603,46 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertTrue(any("--app" in c and "Demo" in c
                             for c in ax_lists))
 
+    def test_map_ax_app_lookup_matches_wmclass_parts(self):
+        cases = (
+            ("zenity/Zenity", "app=other\napp=zenity\n", "zenity"),
+            ("zenity/Zenity", "app=other\napp=Zenity\n", "Zenity"),
+        )
+        for wmclass, apps_out, expected in cases:
+            with self.subTest(wmclass=wmclass, apps=apps_out):
+                self._make_map_state(
+                    source="window", xid=0x123, root_x=10, root_y=20,
+                    full_w=800, full_h=600, crop=(0, 0, 800, 600),
+                    view=(1280, 720), scale=0.666667)
+
+                def extra(cmd_s, wmclass=wmclass, apps_out=apps_out):
+                    name = Path(cmd_s[0]).name
+                    if name == "xwin" and cmd_s[1] == "info" and \
+                            cmd_s[2] in ("291", "0x123"):
+                        return FakeResult(stdout=(
+                            "0x123 geom=800x600 root=10,20 name=Zenity "
+                            "wmclass=%s\n" % wmclass))
+                    if name == "ax.py" and cmd_s[1] == "apps":
+                        return FakeResult(stdout=apps_out)
+                    return None
+
+                args = self._map_args()
+                commands, fake_run = self._fake_run(
+                    self._map_handler(extra=extra))
+                out = io.StringIO()
+                err = io.StringIO()
+                with mock.patch.object(ui, "run", side_effect=fake_run), \
+                        contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(err):
+                    rc = ui.cmd_map(args, self.session)
+                self.assertEqual(rc, 0)
+                ax_lists = [c for c in commands
+                            if Path(c[0]).name == "ax.py"
+                            and c[1] == "list"]
+                matches = [c[c.index("--app") + 1] for c in ax_lists
+                           if "--app" in c]
+                self.assertEqual(matches, [expected])
+
     def test_map_missing_image_file_errors(self):
         state = self._make_map_state()
         state["path"] = str(ui.WORK_DIR / "gone.png")
