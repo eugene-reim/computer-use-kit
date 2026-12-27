@@ -975,12 +975,16 @@ def map_ax_app(state, explicit_app):
         return None
     if apps.returncode != 0:
         return None
-    needle = wmcls.casefold()
+    candidates = {wmcls.casefold()}
+    for part in wmcls.split("/"):
+        part = part.strip()
+        if part:
+            candidates.add(part.casefold())
     for line in apps.stdout.splitlines():
         if not line.startswith("app="):
             continue
         name = line[4:].strip()
-        if name and name.casefold() == needle:
+        if name and name.casefold() in candidates:
             return name
     return None
 
