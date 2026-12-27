@@ -157,8 +157,11 @@ contains:
   start time, command marker), paths and readiness summary.
 - `env.json`: authoritative session environment values for display, runtime
   and D-Bus keys, mode 0600.
-- `run/`: private `XDG_RUNTIME_DIR`, containing the Wayland socket and private
-  D-Bus socket.
+- `run/`: actual private runtime directory, containing the Wayland socket and
+  private D-Bus socket. The exported `XDG_RUNTIME_DIR` is a short
+  `/tmp/opencode/v<digest8>` symlink to this directory so Wayland, KWin
+  Xwayland EIS, AT-SPI and overlay socket paths stay within the Unix socket
+  path limit.
 - `config/`, `cache/`, `state/`, `data/`: private XDG directories for KWin and
   virtual-session applications.
 - `logs/`: KWin, private bus and accessibility-bus logs.

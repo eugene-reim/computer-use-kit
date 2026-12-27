@@ -29,6 +29,7 @@ AX_SCRIPT = SCRIPT_DIR / "ax.py"
 ATSPI_LAUNCHER = Path("/usr/libexec/at-spi-bus-launcher")
 ATSPI_REGISTRY = Path("/usr/libexec/at-spi2-registryd")
 ATSPI_SEARCH_DIRS = ("/usr/libexec", "/usr/lib", "/usr/lib64", "/libexec")
+RUNTIME_ALIAS_ROOT = Path("/tmp/opencode")
 
 MIN_WIDTH = 320
 MAX_WIDTH = 7680
@@ -133,6 +134,78 @@ def session_lock(session, root=STATE_ROOT):
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def runtime_alias(session, alias_root=None):
+    base = (Path(alias_root) if alias_root is not None
+            else RUNTIME_ALIAS_ROOT)
+    digest = vsession_lib.session_key(session).rsplit("-", 1)[-1]
+    return base / ("v" + digest)
+
+
+def _alias_matches_target(alias, link_target, target):
+    target_str = str(target)
+    if link_target == target_str:
+        return True
+    try:
+        return Path(alias).resolve() == target.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _ensure_runtime_alias(session, run_dir):
+    alias = runtime_alias(session)
+    target = Path(os.path.abspath(str(run_dir)))
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        if not os.path.lexists(alias):
+            try:
+                os.symlink(str(target), str(alias))
+                return alias
+            except FileExistsError:
+                continue
+        if not alias.is_symlink():
+            raise VirtualSessionError(
+                "runtime alias path exists and is not a symlink: %s"
+                % alias)
+        try:
+            link_target = os.readlink(alias)
+        except OSError as exc:
+            raise VirtualSessionError(
+                "cannot read runtime alias %s: %s"
+                % (alias, exc)) from None
+        if _alias_matches_target(alias, link_target, target):
+            return alias
+        raise VirtualSessionError(
+            "runtime alias %s points to foreign path %s (expected %s)"
+            % (alias, link_target, target))
+    raise VirtualSessionError(
+        "could not create runtime alias: %s" % alias)
+
+
+def _remove_runtime_alias(session, run_dir):
+    alias = runtime_alias(session)
+    if not os.path.lexists(alias):
+        return False
+    target = Path(os.path.abspath(str(run_dir)))
+    if not alias.is_symlink():
+        raise VirtualSessionError(
+            "runtime alias path is not a symlink: %s" % alias)
+    try:
+        link_target = os.readlink(alias)
+    except OSError as exc:
+        raise VirtualSessionError(
+            "cannot read runtime alias %s: %s"
+            % (alias, exc)) from None
+    if not _alias_matches_target(alias, link_target, target):
+        raise VirtualSessionError(
+            "runtime alias %s points to foreign path %s (expected %s)"
+            % (alias, link_target, target))
+    try:
+        alias.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def build_kwin_command(width, height, bootstrap_app):
@@ -288,18 +361,11 @@ def _create_session_dirs(session, root):
     base.mkdir(mode=0o700, exist_ok=True)
     os.chmod(base, 0o700)
     dirs = {"dir": base}
-    for name, key in (
-        ("run", "runtime"),
-        ("config", "config"),
-        ("cache", "cache"),
-        ("state", "state"),
-        ("data", "data"),
-        ("logs", "logs"),
-    ):
+    for name in ("run", "config", "cache", "state", "data", "logs"):
         path = base / name
         path.mkdir(mode=0o700, exist_ok=True)
         os.chmod(path, 0o700)
-        dirs[key] = path
+        dirs[name] = path
     dirs["kwin_log"] = base / "logs" / "kwin.log"
     dirs["bus_log"] = base / "logs" / "bus.log"
     dirs["atspi_log"] = base / "logs" / "atspi.log"
@@ -307,11 +373,18 @@ def _create_session_dirs(session, root):
 
 
 def _paths_dict(dirs):
-    keys = (
-        "dir", "runtime", "config", "cache", "state", "data", "logs",
+    paths = {
+        "dir": str(dirs["dir"]),
+        "runtime": str(dirs["runtime"]),
+        "runtime_alias": str(dirs["runtime"]),
+        "runtime_dir": str(dirs["run"]),
+    }
+    for key in (
+        "config", "cache", "state", "data", "logs",
         "kwin_log", "bus_log", "atspi_log",
-    )
-    return {key: str(dirs[key]) for key in keys}
+    ):
+        paths[key] = str(dirs[key])
+    return paths
 
 
 def _save_record(session, root, record):
@@ -702,7 +775,9 @@ def _wait_for_gone(session, candidates, excluded, grace):
 def _stop_owned_locked(session, root, grace=1.0, record=None,
                        remove_dir=True):
     base = Path(vsession_lib.session_dir(session, root))
+    run_dir = base / "run"
     if not base.exists():
+        _remove_runtime_alias(session, run_dir)
         return "absent"
     if record is None:
         record = vsession_lib.read_session_record(session, root)
@@ -719,11 +794,13 @@ def _stop_owned_locked(session, root, grace=1.0, record=None,
             info = remaining[pid]
             if _candidate_owned(pid, info, session, excluded):
                 _safe_kill(pid, signal.SIGKILL)
-    if remove_dir and base.exists():
-        if base.is_dir():
-            shutil.rmtree(base)
-        else:
-            base.unlink()
+    if remove_dir:
+        if base.exists():
+            if base.is_dir():
+                shutil.rmtree(base)
+            else:
+                base.unlink()
+        _remove_runtime_alias(session, run_dir)
     return "stopped"
 
 
@@ -773,7 +850,7 @@ def _reused_result(session, root):
 
 def _launch_session(session, root, dirs, paths, record, bins, width, height):
     deadline = time.monotonic() + START_TIMEOUT
-    dbus_address = "unix:path=%s" % (dirs["runtime"] / "bus")
+    dbus_address = "unix:path=%s" % (dirs["run"] / "bus")
     launcher_env = build_private_env(session, dirs, dbus_address)
 
     bus_cmd = [
@@ -785,14 +862,14 @@ def _launch_session(session, root, dirs, paths, record, bins, width, height):
     _append_process(record, "dbus", bus_proc, bus_cmd)
     _save_record(session, root, record)
     _wait_for_bus(
-        bus_proc, dirs["runtime"] / "bus", bins["gdbus"],
+        bus_proc, dirs["run"] / "bus", bins["gdbus"],
         launcher_env, deadline)
 
     (dirs["config"] / "kxkbrc").write_text(
         "[Layout]\nUse=true\nLayoutList=us\n", encoding="utf-8")
     env_path = dirs["dir"] / "env.json"
     bootstrap_wrapper = _write_bootstrap_wrapper(
-        dirs["runtime"], env_path)
+        dirs["run"], env_path)
     kwin_cmd = build_kwin_command(
         width, height, str(bootstrap_wrapper))
     kwin_cmd[0] = bins["kwin"]
@@ -885,6 +962,10 @@ def _record_failed_start(session, root, record, exc):
         (base / "run" / "bootstrap.sh").unlink()
     except OSError:
         pass
+    try:
+        _remove_runtime_alias(session, base / "run")
+    except Exception as alias_exc:
+        cleanup_note += "; alias_cleanup_error=%s" % alias_exc
     return base, log_path, cleanup_note
 
 
@@ -909,6 +990,12 @@ def start_session(session, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
             _stop_owned_locked(
                 session, root, grace=1.0, remove_dir=True)
         dirs = _create_session_dirs(session, root)
+        try:
+            dirs["runtime"] = _ensure_runtime_alias(
+                session, dirs["run"])
+        except Exception:
+            shutil.rmtree(dirs["dir"], ignore_errors=True)
+            raise
         paths = _paths_dict(dirs)
         record = {
             "version": 1,

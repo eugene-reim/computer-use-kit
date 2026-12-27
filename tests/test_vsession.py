@@ -1,7 +1,9 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -183,6 +185,11 @@ class FakeProcTestCase(unittest.TestCase):
         self.uid = os.getuid()
         self.proc = self.base / "proc"
         self.proc.mkdir()
+        self.alias_root = self.base / "aliases"
+        alias_patch = mock.patch.object(
+            vsession, "RUNTIME_ALIAS_ROOT", self.alias_root)
+        alias_patch.start()
+        self.addCleanup(alias_patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -488,6 +495,92 @@ class AtspiStartupTests(FakeProcTestCase):
                     FakeBins().values, {}, time.monotonic() + 5.0)
         self.assertIn("at-spi-bus-launcher", str(cm.exception))
 
+class RuntimeAliasTests(FakeProcTestCase):
+    def test_runtime_alias_socket_path_lengths_for_long_session_id(self):
+        session = "opencode-session-0123456789abcdef-abcdef0123"
+        self.assertGreaterEqual(len(session), 35)
+        alias = vsession.runtime_alias(session, alias_root="/tmp/opencode")
+        self.assertEqual(
+            alias.name,
+            "v" + vsession_lib.session_key(session).rsplit("-", 1)[-1])
+        self.assertEqual(len(str(alias)), 23)
+        eis_socket = alias / (
+            "kwin-xwayland-eis-socket.%d" % 999999)
+        self.assertLess(len(str(eis_socket)), 107)
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session)[:48] or "session"
+        digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
+        cursor_socket = alias / "computer-use" / (
+            "cursor-%s-%s.sock" % (safe, digest))
+        self.assertLess(len(str(cursor_socket)), 107)
+
+    def test_runtime_alias_create_verify_and_remove(self):
+        session = "alias-sess"
+        root = self.base / "aliasroot"
+        run_dir = vsession_lib.session_dir(session, root) / "run"
+        run_dir.mkdir(parents=True, mode=0o700)
+        alias = vsession._ensure_runtime_alias(session, run_dir)
+        self.assertEqual(alias, vsession.runtime_alias(session))
+        self.assertEqual(alias, self.alias_root / alias.name)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(os.readlink(alias), str(run_dir))
+        self.assertEqual(alias.resolve(), run_dir.resolve())
+        self.assertEqual(
+            vsession._ensure_runtime_alias(session, run_dir), alias)
+        self.assertTrue(vsession._remove_runtime_alias(session, run_dir))
+        self.assertFalse(os.path.lexists(alias))
+        self.assertFalse(vsession._remove_runtime_alias(session, run_dir))
+
+    def test_runtime_alias_refuses_foreign_and_non_symlink_paths(self):
+        session = "foreign-sess"
+        root = self.base / "foreignroot"
+        run_dir = vsession_lib.session_dir(session, root) / "run"
+        run_dir.mkdir(parents=True, mode=0o700)
+        alias = vsession.runtime_alias(session)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        foreign = self.base / "foreign-target"
+        foreign.mkdir()
+        os.symlink(str(foreign), str(alias))
+        with self.assertRaises(vsession.VirtualSessionError) as cm:
+            vsession._ensure_runtime_alias(session, run_dir)
+        self.assertIn("foreign", str(cm.exception))
+        self.assertEqual(os.readlink(alias), str(foreign))
+        with self.assertRaises(vsession.VirtualSessionError) as cm:
+            vsession._remove_runtime_alias(session, run_dir)
+        self.assertIn("foreign", str(cm.exception))
+        self.assertEqual(os.readlink(alias), str(foreign))
+        alias.unlink()
+        alias.write_text("not a symlink", encoding="utf-8")
+        with self.assertRaises(vsession.VirtualSessionError) as cm:
+            vsession._ensure_runtime_alias(session, run_dir)
+        self.assertIn("not a symlink", str(cm.exception))
+        self.assertEqual(alias.read_text(encoding="utf-8"), "not a symlink")
+        with self.assertRaises(vsession.VirtualSessionError) as cm:
+            vsession._remove_runtime_alias(session, run_dir)
+        self.assertIn("not a symlink", str(cm.exception))
+        self.assertEqual(alias.read_text(encoding="utf-8"), "not a symlink")
+
+    def test_start_refuses_foreign_runtime_alias_without_touching_it(self):
+        root = self.base / "startforeign"
+        session = "start-foreign"
+        alias = vsession.runtime_alias(session)
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        foreign = self.base / "foreign-start"
+        foreign.mkdir()
+        os.symlink(str(foreign), str(alias))
+        bins = FakeBins()
+        with mock.patch.object(
+                vsession, "_require_binaries",
+                return_value=bins.values), \
+                mock.patch.object(
+                    vsession.subprocess, "Popen",
+                    side_effect=AssertionError("must not spawn")):
+            with self.assertRaises(vsession.VirtualSessionError) as cm:
+                vsession.start_session(session, root=root)
+        self.assertIn("foreign", str(cm.exception))
+        self.assertEqual(os.readlink(alias), str(foreign))
+        self.assertFalse(
+            vsession_lib.session_dir(session, root).exists())
+
 
 class StartSessionTests(FakeProcTestCase):
     def _install_ops(self, ops):
@@ -668,7 +761,8 @@ class StartSessionTests(FakeProcTestCase):
             self.assertTrue(kwargs.get("start_new_session"))
             env = kwargs["env"]
             self.assertEqual(env[vsession_lib.MARKER], "sess-b")
-            self.assertEqual(env["XDG_RUNTIME_DIR"], str(clean_dir / "run"))
+            runtime_alias = vsession.runtime_alias("sess-b")
+            self.assertEqual(env["XDG_RUNTIME_DIR"], str(runtime_alias))
             self.assertEqual(
                 env["XDG_CONFIG_HOME"], str(clean_dir / "config"))
             self.assertEqual(
@@ -705,8 +799,19 @@ class StartSessionTests(FakeProcTestCase):
             merged_env["AT_SPI_BUS_ADDRESS"],
             "unix:path=/tmp/private/atspi/bus")
         self.assertEqual(merged_env[vsession_lib.MARKER], "sess-b")
+        runtime_alias = vsession.runtime_alias("sess-b")
         self.assertEqual(merged_env["XDG_RUNTIME_DIR"],
-                         str(clean_dir / "run"))
+                         str(runtime_alias))
+        self.assertTrue(runtime_alias.is_symlink())
+        self.assertEqual(
+            os.readlink(runtime_alias), str(clean_dir / "run"))
+        self.assertTrue((clean_dir / "run").is_dir())
+        self.assertEqual(
+            final_record["paths"]["runtime"], str(runtime_alias))
+        self.assertEqual(
+            final_record["paths"]["runtime_alias"], str(runtime_alias))
+        self.assertEqual(
+            final_record["paths"]["runtime_dir"], str(clean_dir / "run"))
         self.assertEqual(final_record["state"], "running")
         self.assertEqual(final_record["width"], 1280)
         self.assertEqual(final_record["height"], 800)
@@ -781,6 +886,8 @@ class StartSessionTests(FakeProcTestCase):
         self.assertTrue((fail_dir / "env.json").exists())
         self.assertFalse(
             (fail_dir / "run" / "bootstrap.sh").exists())
+        self.assertFalse(os.path.lexists(
+            vsession.runtime_alias("sess-c")))
         self.assertEqual(seen["state"], "running")
         self.assertFalse(any(seen["ready"].values()))
         self.assertEqual(
@@ -835,6 +942,8 @@ class StartSessionTests(FakeProcTestCase):
         self.assertTrue((state_dir / "env.json").exists())
         self.assertFalse(
             (state_dir / "run" / "bootstrap.sh").exists())
+        self.assertFalse(os.path.lexists(
+            vsession.runtime_alias("kb-sess")))
 
 class StatusListEnvRunTests(FakeProcTestCase):
     def _setup_status_sessions(self):
@@ -1211,6 +1320,8 @@ class StopSessionTests(FakeProcTestCase):
         (state_dir / "run").mkdir()
         (state_dir / "run" / "bootstrap.sh").write_text(
             "#!/bin/sh\n", encoding="utf-8")
+        stop_alias = vsession.runtime_alias(session)
+        vsession._ensure_runtime_alias(session, state_dir / "run")
         self.install_fake_proc()
         real_stat = os.stat
         foreign_target = str(self.proc / "503")
@@ -1253,6 +1364,7 @@ class StopSessionTests(FakeProcTestCase):
             self.assertNotIn(untouched, signaled_pids)
         self.assertFalse(state_dir.exists())
         self.assertFalse((state_dir / "run" / "bootstrap.sh").exists())
+        self.assertFalse(os.path.lexists(stop_alias))
         lock_file = vsession_lib.lock_path(session, root)
         self.assertTrue(lock_file.exists())
         self.assertEqual(
