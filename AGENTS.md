@@ -44,6 +44,26 @@ alone when the UI change must also be verified with a screenshot.
 
 ## Safety constraints
 
+- Agent-launched GUI work is virtual by default: start or verify the current
+  session's virtual session with `vsession.py start` and launch its apps with
+  `vsession.py run -- ...`. Touch the user's real desktop only when the user
+  explicitly asks about their real screen, an already-running real window or
+  another real-session action, using `COMPUTER_USE_TARGET=real` on that
+  command. Never move the real pointer or type into real windows by default.
+- Virtual state is fail-closed and explicit: helpers never auto-start a
+  virtual session, and stale/failed/dead virtual state errors out with state
+  and log paths instead of falling back to the real desktop. Stop your own
+  scratch sessions with `vsession.py stop`; `vsession.py list` only helps find
+  your own leftovers. Never stop, signal, modify or delete another session's
+  virtual state, sockets or processes. `vsession.py stop` must keep verifying
+  ownership, uid, start time and the exact
+  `COMPUTER_USE_VIRTUAL_SESSION=<session id>` marker before signalling; do not
+  bypass those checks.
+- In a virtual session `ukey.py` sends keyboard input through `kwinpointer
+  keys` on the virtual display with the virtual US layout; it must never open
+  `/dev/uinput` or call the real `org.kde.keyboard` layout service, and it has
+  no virtual fallback to uinput. Real-mode `ukey.py` keeps its `/dev/uinput`
+  behavior.
 - Never launch Spectacle. Use `shot.py` (KWin ScreenShot2) for capture;
   `look.py` is a compatible wrapper for existing commands.
 - `ui.py` click, scroll, drag and move use the real shared pointer, leave it
@@ -139,9 +159,34 @@ alone when the UI change must also be verified with a screenshot.
   and Pillow only): AT-SPI/OCR parsing, simple edge-based CV candidate pass,
   merge/order/limit, numbered overlay drawing, text/JSON formatting and shot
   state snapshot/match helpers.
-- `skill/scripts/session_env.py`: fills missing KDE display/session variables
-  from the same-UID `plasmashell` `/proc` environment at Python entry points;
-  existing values always win and a missing `plasmashell` is a no-op.
+- `skill/scripts/vsession.py`: per-agent headless virtual KDE session manager
+  (`start`, `status`, `list`, `env`, `run`, `stop`, internal `_bootstrap`).
+  State lives under `/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/`
+  (mode 0700) with `session.json`, `env.json` (mode 0600), private
+  `run`/`config`/`cache`/`state`/`data`/`logs`; per-session locks live outside
+  the session directory under `.locks/`. `start` is idempotent and reuses a
+  live session; `status` exits 0 only when live; `run` requires a live session
+  and returns the child's exit status; `stop` is idempotent and terminates
+  only verified owned/recorded and exact-marker processes. It starts headless
+  `kwin_wayland --virtual --xwayland` with a private D-Bus and AT-SPI bus; no
+  auto-start, no background reaper, fail-closed stale/failed state.
+- `skill/scripts/vsession_lib.py`: shared virtual-session state names,
+  cursor-style session key/directory/lock helpers, `/proc` ownership and exact
+  marker checks, session status/stale classification and authoritative
+  `env.json` loading.
+- `skill/scripts/session_env.py`: resolves the active target at Python entry
+  points before real plasmashell lookup. Precedence is explicit
+  `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`), then the
+  `COMPUTER_USE_VIRTUAL_SESSION=<id>` marker, then auto discovery of a live
+  virtual session for the current session, then the real-desktop fallback.
+  `COMPUTER_USE_TARGET=real` replaces injected virtual display/runtime/D-Bus
+  and private XDG values with real desktop values and removes the marker;
+  stale/failed/dead virtual state fails closed instead of falling back to the
+  real desktop. Real fallback fills missing KDE display/session variables from
+  the same-UID `plasmashell` `/proc` environment without overriding existing
+  values; a missing `plasmashell` is a no-op. It also provides the state
+  namespace helpers used by `ui.py`, `shot.py` and `ocr.py` so virtual and
+  real click/shot/OCR state stay separate.
 - `skill/scripts/shot.py`: primary KWin ScreenShot2 desktop and X11 window
   capture, crops, changed-region diffs, JSON, settle/wait-change and regions.
   Default desktop capture uses the session daemon `capture` command, which
@@ -181,8 +226,12 @@ alone when the UI change must also be verified with a screenshot.
   it. Do not rename it. Existing protocol commands stay backward compatible.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper.
 - `skill/scripts/ocr.py`: OCR wrapper for the bundled Tesseract runtime with
-  PATH fallback.
-- `skill/scripts/doctor.py`: environment self-check.
+  PATH fallback; uses the namespaced session state path in virtual mode.
+- `skill/scripts/doctor.py`: environment self-check that resolves the target
+  through `session_env.py` and reports `PASS session_target: target=virtual
+  session=<id> state_dir=<path>` when the virtual marker is set or
+  `PASS session_target: target=real` otherwise. `vsession.py` is a required
+  helper binary.
 - `skill/scripts/xwin.c`, `kwinpointer.c`, `ukey.py`: X11, shared-pointer and
   keyboard helpers. `kwinpointer` is the primary shared-pointer input for
   `ui.py`, supports `scroll VERTICAL [HORIZONTAL]` in wheel notches (10
@@ -191,9 +240,15 @@ alone when the UI change must also be verified with a screenshot.
   `move-path X1 Y1 X2 Y2 [ms] [--ready]` (default 350 ms, range 0 to 600000);
   `--ready` prints and flushes `ready` after the press roundtrip for drag or
   after the explicit start move for move-path, just before motion. Existing
-  `move` stays unchanged.
+  `move` stays unchanged. `keys [--delay MS] COMBO...` sends batched KWin
+  fake-input keyboard presses/releases on the current `WAYLAND_DISPLAY`; each
+  combo is `+`-joined positive Linux evdev key codes.
   `ukey.py type` leaves US layout active by default; `--restore-layout`
-  restores the previous layout.
+  restores the previous layout in real mode. In virtual mode `ukey.py` uses
+  `kwinpointer keys` and the virtual KWin US layout, reports `layout=us
+  restored=False`, accepts `--no-layout-switch`/`--restore-layout` without
+  touching real settings, and never opens `/dev/uinput` or calls the real
+  `org.kde.keyboard` service.
 - `skill/scripts/build.sh`: helper build script.
 - `skill/vendor/tesseract/`: bundled Tesseract 5.5.6 Linux x86_64 runtime,
   language data, README and Apache-2.0 license.

@@ -8,6 +8,104 @@ description: Use when a task needs a Linux desktop GUI with no usable CLI or API
 Use an application CLI, config file or API first. Use GUI control only for what
 those cannot reach. This skill records practices proven on this machine.
 
+## Virtual sessions (default for agent-launched GUI work)
+
+Each OpenCode session can own a headless KWin virtual session. Virtual
+sessions are the default for GUI tasks where the agent launches its own apps
+or tests: before the first GUI action, start or verify the current session's
+virtual session, launch the app with `vsession.py run -- ...`, and use
+`ui.py`, `shot.py`, `ax.py`, `ukey.py` and the other helpers normally. They
+auto-target the current session's live virtual session. Stop scratch sessions
+when the task is finished.
+
+Use the user's real desktop only when the user explicitly asks about their
+screen, an already-running real window or another real-session action. Add
+`COMPUTER_USE_TARGET=real` to that command (for example
+`COMPUTER_USE_TARGET=real ui.py shot`). Never move the real pointer or type
+into real windows by default.
+
+`vsession.py` lives in `scripts/`. All commands accept `--session ID`
+(default `OPENCODE_SESSION_ID`, then `default-session`); `start` also accepts
+`--width`/`--height` (default 1920x1080, range 320..7680 by 240..4320):
+
+```
+vsession.py start              # idempotent; reuses a live session (reused=1)
+vsession.py status             # exit 0 only when live, 1 when absent/stale
+vsession.py list               # known sessions; only to find own leftovers
+vsession.py env                # live session only; shell export lines
+vsession.py env --json
+vsession.py run -- APP [ARGS]  # live session only; returns child exit status
+vsession.py stop               # idempotent; stops owned processes, removes state
+```
+
+`start` prints `vsession=started|running session=... size=... wayland=...
+display=... pid=... state_dir=...` (plus `reused=1` when reusing a live
+session). `status` prints `vsession=<status> state=... state_dir=... pid=...
+wayland=... display=...`; `list` prints one `session=... state=... size=...
+state_dir=...` line per known session. Session state lives under
+`/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/` (mode 0700) with
+`session.json`, `env.json` (mode 0600), private `run/`, `config/`, `cache/`,
+`state/`, `data/` and `logs/` (for example `logs/kwin.log`). Per-session locks
+live separately under `.locks/` so concurrent manager calls serialize without
+deleting an active lock.
+
+Rules:
+
+- No automatic start. `ui.py shot`, `shot.py`, `ukey.py` and the other helpers
+  never start a virtual session for you; with no session state they keep the
+  documented real-desktop behavior. Starting or reusing a session is an
+  explicit step.
+- Fail closed. If the current session's virtual state is stale, dead, failed
+  or corrupt, helpers report a clear error naming the state/log paths instead
+  of falling back to the real desktop or real pointer/keyboard. `start`
+  cleans stale/failed state for that session and retries; `stop` removes it.
+- Ownership and cleanup. `stop` only stops this session's recorded processes
+  and same-UID processes carrying the exact
+  `COMPUTER_USE_VIRTUAL_SESSION=<session id>` marker, verifying ownership
+  before signalling. Every process launched via `vsession.py run` (and an
+  exported `vsession.py env` shell) inherits that marker. Do not stop another
+  session; `list` only helps find your own leftovers. Explicit `stop` is the
+  only normal cleanup trigger in v1 (no background reaper); stop scratch
+  sessions yourself.
+- Target precedence. `COMPUTER_USE_TARGET` accepts `real`, `virtual` or
+  `auto` (default). `real` always wins, including inside a `vsession.py
+  env`/`run` shell, and replaces injected virtual display/session/private XDG
+  values with the real desktop values and removes the marker. `virtual`
+  requires a live virtual session for the current session or marker. `auto`
+  uses a live virtual session for the current session or marker when present;
+  existing state that is stale/dead/failed fails closed. With no session state
+  it keeps the documented real-desktop behavior. Invalid values fail clearly.
+  `vsession.py run` unsets an inherited `COMPUTER_USE_TARGET` for its child;
+  opt into the real desktop per command with `env COMPUTER_USE_TARGET=real ...`.
+- Bare KWin scope. A virtual session runs only headless
+  `kwin_wayland --virtual --xwayland` with private runtime, D-Bus, AT-SPI and
+  XDG config/cache/state/data directories. There is no Plasma shell, panel,
+  system tray, kded services, portals, notifications or phone integration,
+  and no clipboard, audio or notification sharing with the real desktop or
+  other virtual sessions. Apps that need a portal file dialog or tray may not
+  behave fully. The user's home directory and filesystem are shared: a virtual
+  session isolates display, input and session services, not data or
+  privileges, so it is not a security sandbox. The isolated Wine/Proton
+  prefix rule under `/tmp/opencode/` and the no-Steam/no-real-game rules are
+  unchanged.
+- Display helpers. `ui.py`, `shot.py`/`look.py`, `cursorctl.py`, `kwinpointer`,
+  `xwin`, `ax.py`, `ocr.py` and `doctor.py` use the resolved virtual display,
+  private bus and private AT-SPI bus, so screenshots, pointer moves, overlays
+  and accessibility trees exist only inside the virtual session; the real
+  pointer, windows, clipboard and desktop stay untouched.
+- Keyboard transport. In a virtual session `ukey.py` sends keys through
+  `kwinpointer keys` using `org_kde_kwin_fake_input` on the virtual display.
+  It never opens `/dev/uinput` and never calls the real `org.kde.keyboard`
+  layout service. The virtual KWin layout is US; `ukey.py type` reports
+  `layout=us restored=False` and accepts `--no-layout-switch` and
+  `--restore-layout` without touching real settings. Non-ASCII text is still
+  rejected. A keyboard connection failure is a normal error with no fallback
+  to `/dev/uinput` or the real layout service.
+- State namespacing. `ui.py`, `shot.py` and `ocr.py` keep real-session state
+  filenames unchanged without a virtual marker; in a virtual session they key
+  click/screenshot/OCR state by both session id and the virtual marker id so
+  virtual and real state never overwrite each other.
+
 ## Primary workflow: ui.py (least actions and vision)
 
 `scripts/ui.py` is the primary entry point. It keeps per-session state in
@@ -229,6 +327,12 @@ given.
 
 - Never bypass a tool permission denial through shell, Python, git or another
   tool. Report it and stop that action.
+- Virtual sessions are the default for agent-launched GUI work; use
+  `COMPUTER_USE_TARGET=real` only when the user explicitly asks about their
+  real screen or an already-running real window. Never move the real pointer
+  or type into real windows by default, never silently fall back to the real
+  desktop from a stale/failed virtual session, and never touch another
+  session's virtual state, sockets or processes.
 - The desktop belongs to the user. `ui.py` uses the real shared pointer for
   click, scroll, drag and move by default and leaves it at the action endpoint; the
   overlay ownership indicator marks that point without drawing a second
@@ -263,14 +367,26 @@ given.
   `DBUS_SESSION_BUS_ADDRESS`. Read them from `/proc/<plasmashell-pid>/environ`
   when launching a GUI app from shell.
 - Python entry points (`ui.py`, `shot.py`/`look.py`, `cursorctl.py`,
-  `doctor.py`, `ax.py`, `ukey.py`) call `session_env.py` at `main()` start to
-  fill missing `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
-  `DBUS_SESSION_BUS_ADDRESS`, `XAUTHORITY` and `XDG_CURRENT_DESKTOP` from the
-  same-UID `plasmashell` process environment. Existing environment values
-  always win; missing values stay missing if no suitable `plasmashell` is
-  found. The Python wrappers export the values for child processes; directly
-  executed C helpers such as `kwinpointer` and `xwin` still need them in the
-  shell environment.
+  `vsession.py`, `doctor.py`, `ax.py`, `ukey.py`, `ocr.py`) resolve the target
+  through `session_env.py` at `main()` start. Precedence is an explicit
+  `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`), then the
+  `COMPUTER_USE_VIRTUAL_SESSION=<id>` marker, then auto discovery of a live
+  virtual session for the current session, then the existing real-desktop
+  behavior. `COMPUTER_USE_TARGET=real` replaces injected virtual display,
+  runtime, D-Bus and private XDG values with real desktop values and removes
+  the marker; stale/failed/dead virtual state fails closed instead of falling
+  back to the real desktop. In auto/real fallback, missing `DISPLAY`,
+  `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
+  `XAUTHORITY` and `XDG_CURRENT_DESKTOP` are filled from the same-UID
+  `plasmashell` process environment without overriding existing values. The
+  Python wrappers export the resolved values for child processes; directly
+  executed C helpers such as `kwinpointer` and `xwin` need them in the shell,
+  for example through `vsession.py run` or `vsession.py env`.
+- Per-session state for `ui.py`, `shot.py` and `ocr.py` lives under
+  `/tmp/opencode/computer-use/`. Real mode keeps the existing
+  session-id-keyed filenames; virtual mode keys state by both session id and
+  the virtual marker id (a namespace suffix) so real and virtual click, shot,
+  diff and OCR state stay separate.
 - `scripts/shot.py` is the primary screenshot helper; `scripts/look.py` remains
   a compatible wrapper with the same CLI and helper re-exports. Default full
   desktop capture goes through the current session cursor daemon Unix socket:
@@ -355,7 +471,12 @@ given.
   from the explicit start point to the end point with the same smoothstep
   curve (`ms` from 0 to 600000 inclusive, default 350 ms); with `--ready` it
   prints and flushes `ready` after the explicit start move, immediately before
-  motion, and the existing `move` command is unchanged. `kwinpointer` is the
+  motion, and the existing `move` command is unchanged.
+  `keys [--delay MS] COMBO [COMBO ...]` sends one batch of KWin fake-input
+  keyboard presses and releases on the current `WAYLAND_DISPLAY` (each `COMBO`
+  is `+`-joined positive Linux evdev key codes; `--delay MS` waits between
+  combos; missing Wayland or bad arguments fail before connecting). `ukey.py`
+  uses it as the virtual-session keyboard transport. `kwinpointer` is the
   primary shared-pointer input for `ui.py` click, scroll, drag and move; the
   overlay ring marks the point without drawing a second cursor.
 
@@ -363,13 +484,20 @@ given.
 
 1. **Application CLI, config or keyboard shortcut.** Prefer a direct API or a
    keyboard shortcut over mouse coordinates.
-2. **Keyboard via uinput.** Focus the target window with EWMH
+2. **Keyboard via `ukey.py` (uinput on the real desktop, KWin fake-input in
+   virtual sessions).** In real mode, focus the target window with EWMH
    `_NET_ACTIVE_WINDOW` plus `XRaiseWindow` and `XSetInputFocus`, then send keys
-   with `scripts/ukey.py` (the user has ACL write access to `/dev/uinput`).
+   with `scripts/ukey.py` (the user has ACL write access to `/dev/uinput`). In
+   a virtual session `ukey.py` sends the same key names, combos and US-ASCII
+   text through `kwinpointer keys` on the virtual display with the virtual
+   KWin US layout; it never opens `/dev/uinput` or calls the real
+   `org.kde.keyboard` service, and `--no-layout-switch`/`--restore-layout` are
+   accepted with `layout=us restored=False` output. There is no fallback to
+   `/dev/uinput` in virtual mode.
    `ukey.py COMBO` accepts full key names and modifiers (including
    `leftmeta`/`meta`); `ukey.py type [--no-layout-switch] [--restore-layout]
-   [--delay SECONDS] TEXT` types literal US-ASCII text in one process. On KDE
-   Plasma `type` detects the active layout through `org.kde.keyboard`,
+   [--delay SECONDS] TEXT` types literal US-ASCII text in one process. On the
+   real desktop `type` detects the active layout through `org.kde.keyboard`,
    switches to the configured English (US) layout when needed, and leaves the
    US layout active by default; pass `--restore-layout` to restore the
    previous layout in a finally block. `--no-layout-switch` refuses non-US
@@ -498,7 +626,9 @@ crop, view size, scale and mapping) and writes a compact image.
   view). Baseline state is kept per window ID under
   `/tmp/opencode/computer-use/state/`.
 - `shot.py changed desktop` - same diff flow for the full desktop with baseline
-  `/tmp/opencode/computer-use/state/desktop.png`; no Spectacle process. The
+  `/tmp/opencode/computer-use/state/desktop.png` (a virtual session adds its
+  state namespace suffix so real and virtual baselines stay separate); no
+  Spectacle process. The
   default daemon-side capture excludes the current session overlay and any
   active highlight without hiding or flickering them. `--wait-change SECONDS` polls the baseline until a
   difference appears or the timeout expires (JSON timeout metadata when
@@ -577,8 +707,9 @@ whether `source=bundled` or `source=system` was selected.
   1. `COMPUTER_USE_IMAGE` if set.
   2. Otherwise, if `OPENCODE_SESSION_ID` is set, the `path` field in
      `/tmp/opencode/computer-use/last-ui-<sha256[:16]>.json` if it is an
-     existing file. After `ui.py shot`, `ocr.py find "Save"` therefore uses
-     that last shot without needing an image path.
+     existing file (virtual mode uses its namespaced session-state hash, which
+     `ui.py` and `ocr.py` share). After `ui.py shot`, `ocr.py find "Save"`
+     therefore uses that last shot without needing an image path.
   3. Otherwise, the newest existing `.jpg` or `.png` directly under
      `/tmp/opencode/computer-use/` by mtime.
      If none is found it exits nonzero and tells you to pass `--image PATH`, set
@@ -591,11 +722,15 @@ whether `source=bundled` or `source=system` was selected.
   handles the mapping itself for the last `ui.py shot` image.
 
 `scripts/doctor.py` is the environment self-check. Run it after environment,
-KDE/KWin, driver or skill updates. It uses only the Python standard library
-plus optional gi/Atspi and checks: Wayland environment and socket; required
+KDE/KWin, driver or skill updates. It resolves the target through
+`session_env.py` and first reports the session target: `PASS session_target:
+target=virtual session=<id> state_dir=<path>` when
+`COMPUTER_USE_VIRTUAL_SESSION` is set, otherwise `PASS session_target:
+target=real`. It uses only the Python standard library plus optional gi/Atspi
+and checks: Wayland environment and socket; required
 Wayland protocols via `wayland-info`; KWin ScreenShot2 D-Bus availability;
-required helper binaries and scripts (including executable `shot.py` and
-`look.py`); the overlay binary basename (`xwaylandvideobridge`); the
+required helper binaries and scripts (including executable `shot.py`,
+`look.py` and `vsession.py`); the overlay binary basename (`xwaylandvideobridge`); the
 `look.py desktop` wrapper capture time, child RSS and that no Spectacle
 process was spawned; an ephemeral overlay indicator daemon start, label
 and clean socket/process shutdown; bundled Tesseract version and a tiny OCR
@@ -606,6 +741,11 @@ exit nonzero and should be fixed before relying on the helper.
 
 ## Working loop
 
+0. For agent-launched GUI work, start or verify the current session's virtual
+   session with `vsession.py start` and launch the app with
+   `vsession.py run -- ...`; use the real desktop only on explicit user
+   request with `COMPUTER_USE_TARGET=real`. Stop your scratch session when
+   done.
 1. Prefer `ui.py shot` (auto active X11 window or full desktop), read the
    printed image path, then `ui.py click-pixel PX PY` and read only the diff if
    it changed. Use `ui.py find TEXT` for accessible apps to avoid vision.
@@ -663,6 +803,15 @@ three helpers (the overlay daemon links `gio-2.0` for daemon-side capture) and
 removes any stale `cursor-daemon` binary.
 
 ```
+# virtual session lifecycle (default for agent-launched GUI work)
+vsession.py start
+vsession.py status
+vsession.py list
+vsession.py env
+vsession.py env --json
+vsession.py run -- xmessage "hello"
+vsession.py stop
+
 # primary high-level workflow (state, mapping, click, diff in one helper)
 ui.py shot
 ui.py map
@@ -708,6 +857,8 @@ kwinpointer scroll -2 1
 kwinpointer drag 300 400 700 500 350
 kwinpointer move-path 300 400 700 500 350
 kwinpointer move-path 300 400 700 500 350 --ready
+kwinpointer keys 28
+kwinpointer keys --delay 50 30+31
 
 # keyboard
 ukey.py enter
@@ -777,6 +928,18 @@ timeout, and any new action re-shows it. The daemon binary is deliberately named
 `xwaylandvideobridge` so KWin reports that resourceClass and Snowhush's window
 filter excludes the overlay; do not rename it.
 
+`vsession.py` is the per-agent virtual session lifecycle manager (`start`,
+`status`, `list`, `env`, `run`, `stop`; see "Virtual sessions" above). It
+keeps private state under `/tmp/opencode/computer-use/vsessions/`, serializes
+commands with locks outside the session directory, starts headless
+`kwin_wayland --virtual --xwayland` with a private D-Bus and AT-SPI bus, and
+stops only verified owned/marked processes. `vsession.py env` exports the
+authoritative session environment (including the marker) for a shell;
+`vsession.py run` requires a live session and preserves the child's exit code.
+`ui.py`, `shot.py`, `ocr.py` use namespaced state with the marker, while real
+mode keeps today's filenames. `doctor.py` reports `session_target` first and
+requires `vsession.py`.
+
 `ui.py` is the primary workflow: it maps view pixels from the last shot and
 uses the real shared pointer through `kwinpointer` for click, scroll, drag and
 move by default. It leaves the pointer at the action endpoint and moves the
@@ -805,8 +968,13 @@ It prints concise metadata and changed diff results; use `--no-shot` to skip
 the post-click capture. `ax.py` handles AT-SPI accessibility; its click matches
 prefer click/press/activate/toggle actions and interactive roles.
 `kwinpointer` uses KDE `org_kde_kwin_fake_input` v6; its real cursor moves and
-clicks so the user can watch. `ukey.py` creates a short-lived virtual keyboard;
-keys go to the currently focused Wayland window, so activate the intended window
+clicks so the user can watch, and `kwinpointer keys [--delay MS] COMBO...`
+sends batched keyboard input on the current Wayland display. In a virtual
+session `ukey.py` uses that helper and never `/dev/uinput` or the real
+`org.kde.keyboard` layout service; the virtual layout is US and
+`--restore-layout` reports `restored=False`. On the real desktop `ukey.py`
+creates a short-lived virtual keyboard; keys go to the currently focused
+Wayland window, so activate the intended window
 first. `ukey.py type` switches the KDE layout to US when needed and leaves it
 active by default; pass `--restore-layout` to restore the previous layout, or
 use `--no-layout-switch` to refuse non-US layouts instead. In Wine file dialogs,
@@ -950,4 +1118,16 @@ clicking a text field or clearing it can clear the list selection.
   Older behavior sent physical keycodes into the active layout, so on Russian
   layout `kwin scripts` became Cyrillic text. Use `--no-layout-switch` when a
   layout change is unwanted; it refuses non-US layouts instead of typing
-  garbled text.
+  garbled text. In a virtual session the layout is the virtual compositor's
+  US layout, sent through `kwinpointer keys`; no `/dev/uinput` or real layout
+  service is touched.
+- Virtual sessions do not auto-start, and stale/failed virtual state fails
+  closed with state/log paths rather than falling back to the real desktop.
+  A virtual session has no Plasma shell/tray/portals and no clipboard, audio
+  or notification sharing; its filesystem is shared, so it is not a security
+  sandbox. Use `COMPUTER_USE_TARGET=real` only on explicit user request, stop
+  scratch sessions yourself, and never stop or inspect another session's
+  virtual state or processes.
+- Virtual and real state are namespaced by the
+  `COMPUTER_USE_VIRTUAL_SESSION` marker, so the same OpenCode session id does
+  not confuse real `last-ui`/`shot.py changed`/OCR state with virtual state.

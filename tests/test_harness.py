@@ -146,6 +146,19 @@ class HarnessSurfaceTests(unittest.TestCase):
                       ".opencode/commands/", ".opencode/agents/",
                       "docs/STATE.md", "docs/superpowers/", "tests/"):
             self.assertIn(token, doc)
+        self.assertIn("vsession.py", doc)
+
+    def test_docs_document_virtual_sessions_default(self):
+        for rel in ("AGENTS.md", "skill/SKILL.md", "README.md"):
+            text = (ROOT / rel).read_text()
+            for token in ("vsession.py", "COMPUTER_USE_TARGET=real"):
+                self.assertIn(token, text, "%s missing %s" % (rel, token))
+        agents = (ROOT / "AGENTS.md").read_text()
+        skill = (ROOT / "skill/SKILL.md").read_text()
+        self.assertIn("virtual by default", agents)
+        self.assertIn("Virtual sessions are the default", skill)
+        self.assertIn("kwinpointer keys", agents)
+        self.assertIn("kwinpointer keys", skill)
 
     def test_harness_files_have_no_personal_paths_or_foreign_project_names(self):
         paths = list(REQUIRED_FILES) + [".opencode/opencode.json"]

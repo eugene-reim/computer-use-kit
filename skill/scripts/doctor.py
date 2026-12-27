@@ -20,6 +20,7 @@ import sys
 import time
 from pathlib import Path
 
+import vsession_lib
 from session_env import ensure_session_env
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -33,6 +34,7 @@ REQUIRED = [
     "shot.py",
     "look.py",
     "cursorctl.py",
+    "vsession.py",
     "ukey.py",
     "ocr.py",
 ]
@@ -98,6 +100,19 @@ def run_cmd(cmd, timeout, env=None):
 def tail(text, n=2):
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     return " | ".join(lines[-n:]) if lines else "no output"
+
+
+def check_session_target():
+    session = os.environ.get(vsession_lib.MARKER) or ""
+    if session:
+        state_dir = vsession_lib.session_dir(
+            session, vsession_lib.STATE_ROOT)
+        report(
+            "PASS", "session_target",
+            "target=virtual session=%s state_dir=%s" % (session, state_dir),
+        )
+    else:
+        report("PASS", "session_target", "target=real")
 
 
 def check_wayland_env():
@@ -533,6 +548,7 @@ def main():
     counts = {"PASS": 0, "WARN": 0, "FAIL": 0}
     try:
         for name, func in [
+            ("session-target", check_session_target),
             ("wayland-env", check_wayland_env),
             ("wayland-protocols", check_wayland_protocols),
             ("kwin-screenshot2", check_kwin_screenshot2),
