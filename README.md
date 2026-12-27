@@ -27,11 +27,26 @@ verify the result with minimal vision round trips.
   only `ui.py` real-pointer actions send internal move/click/scroll/drag
   commands directly to the daemon socket; manual indicator movement or click is
   not exposed on the `cursorctl.py` CLI.
+- Visual-only animated selection highlight: `ui.py highlight-at X Y W H` and
+  `ui.py highlight-pixel PX PY PW PH` draw a separate click-through
+  layer-shell rectangle on its own surface using the session color (thin
+  rounded border, soft outer glow, low-alpha translucent fill and corner
+  accents). It grows from the top-left (default 500 ms), holds with a subtle
+  glow pulse (1200 ms), then fades (300 ms) and destroys the surface. The box
+  defaults to 6 px base padding on all sides plus 4 extra px right/bottom
+  (like a selection dragged slightly past the element); `--padding N` sets the
+  base padding and `--grow-ms`/`--hold-ms`/`--fade-ms` tune the timing.
+  Highlighting is strictly visual: it never moves the pointer, never calls
+  `kwinpointer`, emits no click, drag, scroll or key input, and does not move
+  or show the main ownership indicator. Find a target with vision, OCR,
+  AT-SPI or `ui.py find`, then highlight its pixel box or root rectangle.
+  Screenshots exclude the highlight by default and `hide`/`quit` cancel it;
+  `--show-overlay` includes it for verification.
 - `ui.py` high-level workflow: `shot`, `map`, `click-map`, `click-pixel`,
   `click-at`, `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`,
-  `move-pixel`, `move-at`, `find`, `windows` and `active`. It maps image
-  pixels to root coordinates, keeps per-session state and uses the real shared
-  pointer via
+  `move-pixel`, `move-at`, `highlight-at`, `highlight-pixel`, `find`,
+  `windows` and `active`. It maps image pixels to root coordinates,
+  keeps per-session state and uses the real shared pointer via
   `kwinpointer` for clicks, scrolls, drags and moves by default, leaving the
   pointer at the action endpoint and moving the overlay indicator there
   without hiding it or restoring the pointer. Clicks and scrolls keep their
@@ -186,6 +201,9 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./ui.py drag-at 900 500 1100 620 --no-shot
 ./ui.py move-pixel 300 160 --ms 400
 ./ui.py move-at 900 500 --no-shot
+# Visual-only highlight (no pointer move, no input events, excluded from shots)
+./ui.py highlight-at 880 480 120 48
+./ui.py highlight-pixel 300 160 120 48 --padding 8 --hold-ms 1500
 ./ui.py find "OK" --app zenity
 ./ui.py windows
 ./ui.py active
@@ -299,6 +317,14 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   edge-based CV candidate pass, merges, deduplicates and orders elements,
   draws the numbered overlay, formats map text/JSON and snapshots/matches shot
   state.
+  `highlight-at` and `highlight-pixel` are visual-only: they pad the box
+  (default 6 px base plus 4 extra px right/bottom, `--padding N` overrides the
+  base), clamp root x/y to non-negative, map pixel boxes through the last
+  explicit shot state, and send raw daemon `highlight X Y W H grow_ms hold_ms
+  fade_ms` (auto-starting the daemon through `cursorctl.py status` without
+  moving or showing the main indicator). They never call `kwinpointer` or emit
+  input, print `highlight root=...,grow_ms=...,hold_ms=...,fade_ms=...`, and
+  exit 1 if the highlight cannot be shown.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -315,18 +341,25 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/cursorctl.py`: lifecycle and identity client for the
   per-session overlay indicator daemon. Public commands are `status`, `show`,
   `hide`, `label TEXT` and `quit` only. The daemon Unix protocol keeps internal
-  `move`, `move-cancel`, `click [left|right|middle]`, `scroll DY [DX]` and
-  `drag-start` / `drag-end` / `drag-cancel` commands plus the `state` query
-  for `ui.py` real-pointer actions; they are not public CLI commands. `ui.py`
-  sends those commands directly to the socket; only the placement move
-  auto-starts the daemon via `status`.
+  `move`, `move-cancel`, `click [left|right|middle]`, `scroll DY [DX]`,
+  `drag-start` / `drag-end` / `drag-cancel`, `highlight X Y W H grow_ms
+  hold_ms fade_ms` / `highlight-cancel` and the `state` query
+  for `ui.py` actions; they are not public CLI commands. `ui.py`
+  sends those commands directly to the socket; only the placement move and
+  explicit highlight auto-start the daemon via `status`. `state` includes
+  `positioned=0|1` and `highlight=0|1`; `hide` cancels an active highlight.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
   320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
   soft radial halo plus a thin colored ring and compact dark label pill (no
   second arrow). It animates a fading tapered movement trail,
   button-specific click rings (left session color, right amber, middle cyan),
   directional scroll chevrons, and a dashed/bracketed drag state with a
-  stronger trail and final pulse. It starts hidden without drawing at the
+  stronger trail and final pulse. A separate transparent click-through
+  layer-shell surface (namespace `computer-use-highlight`, empty input region,
+  buffer scale 1) draws the visual highlight with a thin rounded session-color
+  border, soft outer glow, low-alpha fill, corner accents, smooth grow from
+  top-left, hold pulse and fade before destroy; a new highlight replaces the
+  active one and `hide`/`quit` clean it up. It starts hidden without drawing at the
   default `500,300` point; the first move of an unpositioned daemon snaps
   unconditionally to its target (even after an explicit show) and sets
   `positioned=1` in `state`, a later move after an idle hide animates from the
@@ -388,7 +421,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - **Real pointer is primary; indicator only; no automatic restore.** The
   overlay indicator draws a soft halo, thin colored ring and label with action
   dynamics and never draws a second arrow or moves the shared system pointer;
-  screenshots still exclude it by default. Only `ui.py` real-pointer click,
+  screenshots still exclude it by default. The separate visual highlight
+  rectangle is click-through, visual-only feedback: it never moves the pointer
+  or emits clicks, drags, scrolls or keys its target app would receive, and
+  `hide`/`quit` cancel it. Only `ui.py` real-pointer click,
   scroll, drag and move actions may move or trigger indicator effects, sending
   internal commands directly to the daemon socket with the same root
   coordinates as the real pointer action. Manual indicator movement/click is
@@ -479,14 +515,16 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   new-window capture. Take a new `ui.py shot` to act from a changed view.
 - **Overlay-free desktop captures.** Default `desktop` and `changed desktop`
   captures use the current session cursor daemon's `capture` command, which
-  calls KWin ScreenShot2 with `hide-caller-windows=true`; the overlay stays
-  visible (no hide/show flicker) and is excluded from the frame. `--show-overlay`
+  calls KWin ScreenShot2 with `hide-caller-windows=true`; the overlay and any
+  active highlight stay visible (no hide/show flicker) and are excluded from
+  the frame. `--show-overlay`
   uses a direct KWin call with `hide-caller-windows=false` and never changes
   overlay visibility. When the daemon socket is missing, old, or returns an
   error, `shot.py` falls back to direct capture that hides a visible overlay
-  over its Unix socket and restores it afterward; an already hidden or
-  idle-hidden overlay stays hidden and socket errors never fail the capture.
-  Use `--show-overlay` when testing the overlay itself.
+  or active highlight over its Unix socket and restores a visible main
+  overlay afterward; an already hidden or idle-hidden overlay stays hidden and
+  socket errors never fail the capture. `hide`/`quit` cancel the highlight.
+  Use `--show-overlay` when testing the overlay or highlight itself.
 - **Keyboard layout during typing.** `ukey.py type` queries
   `org.kde.keyboard`, switches to the configured English (US) layout when
   needed and leaves it active by default; `--restore-layout` restores the

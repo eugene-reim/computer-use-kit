@@ -68,6 +68,15 @@ alone when the UI change must also be verified with a screenshot.
   failure falls back to an instant move plus the action with a warning, and
   post-ready `move-path` failure/timeout/interruption sends best-effort
   internal `move-cancel` so the indicator stops at its current animated point.
+  `ui.py highlight-at X Y W H [--padding N] [--grow-ms N] [--hold-ms N]
+  [--fade-ms N]` and `ui.py highlight-pixel PX PY PW PH [same]` draw a
+  visual-only animated selection highlight over a root or mapped pixel box
+  (default 6 px base padding plus 4 extra px right/bottom, grow/hold/fade
+  defaults 500/1200/300 ms). They send raw `highlight`/`highlight-cancel`
+  commands directly to the daemon socket, may auto-start the daemon via
+  `cursorctl.py status`, never move the pointer, never call `kwinpointer` and
+  emit no input; the highlight is excluded from screenshots by default and
+  `hide`/`quit` cancel it.
   Use `ui.py` real-pointer actions only for verification and demos. Move the pointer only deliberately
   for the task, never race the user's mouse, and use the optional
   `--x11-silent` path only when requested.
@@ -123,20 +132,26 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/scripts/shot.py`: primary KWin ScreenShot2 desktop and X11 window
   capture, crops, changed-region diffs, JSON, settle/wait-change and regions.
   Default desktop capture uses the session daemon `capture` command, which
-  excludes the overlay without hiding it; `--show-overlay` includes it.
+  excludes the overlay and any highlight without hiding them; `--show-overlay`
+  includes them.
 - `skill/scripts/look.py`: compatibility wrapper re-exporting `shot.py`
   helpers and delegating its CLI to `shot.main()`.
 - `skill/scripts/cursorctl.py`: per-session overlay indicator lifecycle and
   identity client. Public CLI commands are `status`, `show`, `hide`, `label`
   and `quit` only. The daemon Unix protocol keeps internal `move`,
-  `move-cancel`, `click`, `scroll`, `drag-*` commands and the `state` query
-  for `ui.py` real-pointer actions, but they are not exposed on the CLI; there
-  is no manual indicator cursor path.
+  `move-cancel`, `click`, `scroll`, `drag-*`, `highlight`/`highlight-cancel`
+  commands and the `state` query (`positioned=0|1`, `highlight=0|1`) for
+  `ui.py` actions, but they are not exposed on the CLI; there is no manual
+  indicator cursor path. `hide` and `quit` also cancel the highlight.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
   320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
   thin colored ring and compact label pill (no second arrow), movement trail,
   button-specific click rings, directional scroll chevrons, dashed drag state
-  with final pulse, `state` (`positioned=0|1`, target x/y while animating),
+  with final pulse, a separate click-through `computer-use-highlight`
+  layer-surface (empty input region, buffer scale 1) drawing the session-color
+  rounded border/glow/fill/corner-accent highlight with grow/hold/fade
+  animation (replaced by a new highlight, destroyed on finish/`hide`/`quit`),
+  `state` (`positioned=0|1`, `highlight=0|1`, target x/y while animating),
   `move-cancel` (stop animation at current point without jump) and GIO D-Bus
   `capture`, starts hidden (configure does not draw at the default point,
   first move of an unpositioned daemon snaps unconditionally to target even

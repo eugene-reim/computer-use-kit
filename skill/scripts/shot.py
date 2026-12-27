@@ -75,10 +75,13 @@ def overlay_hidden(session, suppress=True):
         if candidate.exists():
             try:
                 state = _overlay_cmd(candidate, 'state')
-                if 'hidden=0' in state:
+                tokens = set(state.split())
+                main_visible = 'hidden=0' in tokens
+                highlight_visible = 'highlight=1' in tokens
+                if main_visible or highlight_visible:
                     resp = _overlay_cmd(candidate, 'hide')
                     if resp.startswith('ok'):
-                        was_visible = True
+                        was_visible = main_visible
                         sock_path = candidate
             except OSError:
                 was_visible = False

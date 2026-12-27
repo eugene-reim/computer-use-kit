@@ -18,10 +18,25 @@ Commands:
             [--no-cv] [--out PATH] [--json]
   ui.py click-map N [--button left|right|middle] [--double] [--no-shot]
             [--shot]
+  ui.py highlight-at X Y W H [--padding N] [--grow-ms N] [--hold-ms N] [--fade-ms N]
+  ui.py highlight-pixel PX PY PW PH [same options]
   ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains] [--shot]
   ui.py windows
   ui.py active
 All commands accept --session ID before or after the command.
+
+Highlight commands are visual-only: they draw an animated selection rectangle
+over a screen area found by the model or requested by the user ("find and
+highlight"). They never move the pointer, never call kwinpointer, and never
+send clicks, drags, scrolls or key input. highlight-pixel maps a pixel box
+through the last explicit ui.py shot state. By default the box is padded 6
+pixels on all sides and extended 4 extra pixels to the right and bottom so it
+looks like a selection dragged slightly past the element; --padding N sets the
+base padding while the 4-pixel right/bottom extension stays. The default
+animation grows from the top-left for 500 ms, holds and pulses for 1200 ms,
+then fades for 300 ms. Explicit highlight commands may auto-start the session
+daemon without moving or showing the main ownership indicator. Screenshots
+exclude the highlight by default.
 
 Overlay indicator effects are user-facing feedback only and are sent directly
 to the session daemon Unix socket by real pointer actions: clicks play
@@ -72,6 +87,14 @@ GLIDE_MIN_MS = 120
 GLIDE_MAX_MS = 260
 GLIDE_FULL_DISTANCE = 700.0
 GLIDE_SNAP_DISTANCE = 4.0
+DEFAULT_HIGHLIGHT_PADDING = 6
+HIGHLIGHT_EXTRA_RIGHT_BOTTOM = 4
+DEFAULT_HIGHLIGHT_GROW_MS = 500
+DEFAULT_HIGHLIGHT_HOLD_MS = 1200
+DEFAULT_HIGHLIGHT_FADE_MS = 300
+MAX_HIGHLIGHT_PADDING = 1024
+MAX_HIGHLIGHT_MS = 600000
+MAX_HIGHLIGHT_DIM = 8192
 META_RE = re.compile(
     r"path=(\S+)\s+root=\((-?\d+),(-?\d+)\)\s+full=(\d+)x(\d+)\s+"
     r"crop=\((-?\d+),(-?\d+),(\d+),(\d+)\)\s+view=(\d+)x(\d+)\s+"
@@ -1129,6 +1152,174 @@ def cmd_click_map(args, session):
     return cmd_click_pixel(click_args, session)
 
 
+def check_highlight_box(x, y, w, h):
+    values = []
+    for value, label in ((x, "x"), (y, "y"), (w, "width"), (h, "height")):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise UIError("highlight %s must be a finite number" % label)
+        if not math.isfinite(number):
+            raise UIError("highlight %s must be a finite number" % label)
+        values.append(int(round(number)))
+    xi, yi, wi, hi = values
+    if wi <= 0 or hi <= 0:
+        raise UIError("highlight width and height must be positive")
+    if wi > MAX_HIGHLIGHT_DIM or hi > MAX_HIGHLIGHT_DIM:
+        raise UIError(
+            "highlight width and height must be at most %d"
+            % MAX_HIGHLIGHT_DIM)
+    return xi, yi, wi, hi
+
+
+def _highlight_int(value, label, minimum, maximum):
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise UIError("%s must be an integer" % label)
+        number = int(value)
+    else:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise UIError("%s must be an integer" % label)
+    if number < minimum or number > maximum:
+        raise UIError(
+            "%s must be between %d and %d" % (label, minimum, maximum))
+    return number
+
+
+def check_highlight_options(padding=None, grow_ms=None, hold_ms=None,
+                            fade_ms=None):
+    if padding is None:
+        padding = DEFAULT_HIGHLIGHT_PADDING
+    if grow_ms is None:
+        grow_ms = DEFAULT_HIGHLIGHT_GROW_MS
+    if hold_ms is None:
+        hold_ms = DEFAULT_HIGHLIGHT_HOLD_MS
+    if fade_ms is None:
+        fade_ms = DEFAULT_HIGHLIGHT_FADE_MS
+    pad = _highlight_int(
+        padding, "--padding", 0, MAX_HIGHLIGHT_PADDING)
+    grow = _highlight_int(
+        grow_ms, "--grow-ms", 0, MAX_HIGHLIGHT_MS)
+    hold = _highlight_int(
+        hold_ms, "--hold-ms", 0, MAX_HIGHLIGHT_MS)
+    fade = _highlight_int(
+        fade_ms, "--fade-ms", 0, MAX_HIGHLIGHT_MS)
+    return pad, grow, hold, fade
+
+
+def pad_highlight_box(x, y, w, h, padding=DEFAULT_HIGHLIGHT_PADDING):
+    pad = _highlight_int(
+        padding, "--padding", 0, MAX_HIGHLIGHT_PADDING)
+    xi, yi, wi, hi = int(x), int(y), int(w), int(h)
+    if wi <= 0 or hi <= 0:
+        raise UIError("highlight width and height must be positive")
+    x0 = xi - pad
+    y0 = yi - pad
+    x1 = xi + wi + pad + HIGHLIGHT_EXTRA_RIGHT_BOTTOM
+    y1 = yi + hi + pad + HIGHLIGHT_EXTRA_RIGHT_BOTTOM
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    pw = x1 - x0
+    ph = y1 - y0
+    if pw <= 0 or ph <= 0:
+        raise UIError("highlight box is outside visible area")
+    if pw > MAX_HIGHLIGHT_DIM or ph > MAX_HIGHLIGHT_DIM:
+        raise UIError(
+            "padded highlight box must be at most %dx%d"
+            % (MAX_HIGHLIGHT_DIM, MAX_HIGHLIGHT_DIM))
+    return x0, y0, pw, ph
+
+
+def compute_pixel_box(state, px, py, pw, ph):
+    nums = []
+    for value, label in ((px, "px"), (py, "py"),
+                         (pw, "pixel width"), (ph, "pixel height")):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise UIError("%s must be a finite number" % label)
+        if not math.isfinite(number):
+            raise UIError("%s must be a finite number" % label)
+        nums.append(number)
+    px, py, pw, ph = nums
+    if pw <= 0.0 or ph <= 0.0:
+        raise UIError("highlight pixel width and height must be positive")
+    try:
+        scale = float(state.get("scale") or 1.0)
+    except (TypeError, ValueError):
+        raise UIError("invalid state scale")
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise UIError("invalid state scale")
+    vw = int(state.get("view_w") or 0)
+    vh = int(state.get("view_h") or 0)
+    if px < 0.0 or py < 0.0 or px >= vw or py >= vh:
+        raise UIError(
+            "pixel %g,%g outside last shot view %dx%d" % (px, py, vw, vh))
+    if px + pw > vw + 1e-9 or py + ph > vh + 1e-9:
+        raise UIError(
+            "highlight box %g,%g %gx%g outside last shot view %dx%d"
+            % (px, py, pw, ph, vw, vh))
+    root_x = float(state.get("root_x") or 0)
+    root_y = float(state.get("root_y") or 0)
+    crop_x = float(state.get("crop_x") or 0)
+    crop_y = float(state.get("crop_y") or 0)
+    x0 = int(round(root_x + crop_x + px / scale))
+    y0 = int(round(root_y + crop_y + py / scale))
+    x1 = int(round(root_x + crop_x + (px + pw) / scale))
+    y1 = int(round(root_y + crop_y + (py + ph) / scale))
+    width = max(1, x1 - x0)
+    height = max(1, y1 - y0)
+    return x0, y0, width, height
+
+
+def _daemon_highlight(session, x, y, w, h, grow_ms, hold_ms, fade_ms):
+    command = "highlight %d %d %d %d %d %d %d" % (
+        int(x), int(y), int(w), int(h),
+        int(grow_ms), int(hold_ms), int(fade_ms))
+    return _daemon_cmd(session, command, timeout=2.0)
+
+
+def _emit_highlight(session, raw_box, padding=None, grow_ms=None,
+                    hold_ms=None, fade_ms=None):
+    pad, grow, hold, fade = check_highlight_options(
+        padding, grow_ms, hold_ms, fade_ms)
+    x, y, w, h = check_highlight_box(*raw_box)
+    rx, ry, rw, rh = pad_highlight_box(x, y, w, h, pad)
+    _daemon_highlight(session, rx, ry, rw, rh, grow, hold, fade)
+    print("highlight root=%d,%d,%d,%d grow_ms=%d hold_ms=%d fade_ms=%d"
+          % (rx, ry, rw, rh, grow, hold, fade))
+    return 0
+
+
+def cmd_highlight_at(args, session):
+    return _emit_highlight(
+        session,
+        (args.x, args.y, args.w, args.h),
+        getattr(args, "padding", None),
+        getattr(args, "grow_ms", None),
+        getattr(args, "hold_ms", None),
+        getattr(args, "fade_ms", None))
+
+
+def cmd_highlight_pixel(args, session):
+    state = load_state(session)
+    if not state:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    raw_box = compute_pixel_box(
+        state, args.px, args.py, args.pw, args.ph)
+    return _emit_highlight(
+        session,
+        raw_box,
+        getattr(args, "padding", None),
+        getattr(args, "grow_ms", None),
+        getattr(args, "hold_ms", None),
+        getattr(args, "fade_ms", None))
+
+
 def cmd_find(args, session):
     cmd = [AX, "click", args.text]
     if args.app:
@@ -1330,6 +1521,37 @@ def main():
     p.add_argument("--double", action="store_true")
     add_shot_opts(p)
     p.set_defaults(func=cmd_click_map)
+
+
+    p = sub.add_parser("highlight-at")
+    add_session(p)
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("w", type=float)
+    p.add_argument("h", type=float)
+    p.add_argument("--padding", type=int, default=DEFAULT_HIGHLIGHT_PADDING)
+    p.add_argument("--grow-ms", dest="grow_ms", type=int,
+                   default=DEFAULT_HIGHLIGHT_GROW_MS)
+    p.add_argument("--hold-ms", dest="hold_ms", type=int,
+                   default=DEFAULT_HIGHLIGHT_HOLD_MS)
+    p.add_argument("--fade-ms", dest="fade_ms", type=int,
+                   default=DEFAULT_HIGHLIGHT_FADE_MS)
+    p.set_defaults(func=cmd_highlight_at)
+
+    p = sub.add_parser("highlight-pixel")
+    add_session(p)
+    p.add_argument("px", type=float)
+    p.add_argument("py", type=float)
+    p.add_argument("pw", type=float)
+    p.add_argument("ph", type=float)
+    p.add_argument("--padding", type=int, default=DEFAULT_HIGHLIGHT_PADDING)
+    p.add_argument("--grow-ms", dest="grow_ms", type=int,
+                   default=DEFAULT_HIGHLIGHT_GROW_MS)
+    p.add_argument("--hold-ms", dest="hold_ms", type=int,
+                   default=DEFAULT_HIGHLIGHT_HOLD_MS)
+    p.add_argument("--fade-ms", dest="fade_ms", type=int,
+                   default=DEFAULT_HIGHLIGHT_FADE_MS)
+    p.set_defaults(func=cmd_highlight_pixel)
 
     p = sub.add_parser("find")
     add_session(p)

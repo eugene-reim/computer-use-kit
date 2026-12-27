@@ -14,7 +14,15 @@
  * with a stronger trail and a final pulse. It never draws a second pointer
  * arrow and never moves the shared system pointer. It starts hidden with no
  * surface buffer until an explicit show or action, and move animations use
- * smoothstep easing to match kwinpointer drag motion. Controlled over a Unix
+ * smoothstep easing to match kwinpointer drag motion.
+ *
+ * A separate transparent click-through layer surface (namespace
+ * "computer-use-highlight", empty input region, buffer scale 1) draws the
+ * visual-only animated selection highlight: thin rounded session-color border,
+ * soft outer glow, low-alpha translucent fill and corner accents that grow
+ * from the top-left, hold with a subtle pulse and fade before destroy. It is
+ * independent of the main indicator surface and never moves the pointer.
+ * Controlled over a Unix
  * socket with newline commands:
  *   move X Y [ms]    animate indicator to root coordinates (default 140 ms);
  *                    the first move on an unpositioned daemon snaps to target;
@@ -28,11 +36,17 @@
  *   drag-start       enter the dashed/bracketed drag indicator state
  *   drag-end         leave drag state and play a final pulse
  *   drag-cancel      clear drag state and trail without a pulse
- *   hide / show      hide or show the overlay
+ *   highlight X Y W H grow_ms hold_ms fade_ms
+ *                    show a separate visual-only animated selection
+ *                    highlight over root rectangle X,Y,W,H; a new highlight
+ *                    replaces an active one without moving the indicator
+ *   highlight-cancel cancel the active highlight immediately
+ *   hide / show      hide or show the overlay (hide also cancels highlight)
  *   label TEXT       change the human label and redraw
  *   label            print current label
- *   state            print hidden/idle/position/positioned/idle_seconds;
- *                    during an active move animation x/y report the target
+ *   state            print hidden/idle/position/positioned/highlight/
+ *                    idle_seconds; during an active move animation x/y report
+ *                    the target
  *   pos              print current indicator ring coordinates
  *   capture          capture desktop via KWin ScreenShot2 excluding this
  *                    overlay; reply ok capture width=W height=H stride=S
@@ -95,6 +109,9 @@ const struct wl_interface xdg_popup_interface = {
 #define MAX_CAPTURE_DIM 16384
 #define MAX_CAPTURE_STRIDE (MAX_CAPTURE_DIM * 4)
 #define MAX_CAPTURE_PAYLOAD (512ULL * 1024ULL * 1024ULL)
+#define HIGHLIGHT_NAMESPACE "computer-use-highlight"
+#define HIGHLIGHT_MAX_DIM 8192
+#define HIGHLIGHT_MAX_MS 600000
 
 static struct wl_display *display;
 static struct wl_compositor *compositor;
@@ -161,6 +178,24 @@ struct shm_buffer {
 };
 static struct shm_buffer bufs[2];
 static struct shm_buffer hide_buf;
+
+/* Separate transparent click-through layer surface for visual highlight. */
+static struct wl_surface *hl_surface;
+static struct zwlr_layer_surface_v1 *hl_layer_surface;
+static struct shm_buffer hl_bufs[2];
+static int hl_configured;
+static int hl_active;
+static int hl_x, hl_y, hl_w, hl_h;
+static uint64_t hl_start_ms;
+static uint64_t hl_last_draw_ms;
+static int hl_grow_ms, hl_hold_ms, hl_fade_ms;
+
+struct highlight_state {
+    double grow;
+    double pulse;
+    double alpha;
+    int done;
+};
 
 struct client {
     int fd;
@@ -275,10 +310,12 @@ static const struct wl_buffer_listener buffer_listener = {
     buffer_release
 };
 
-static int create_buffer(struct shm_buffer *b) {
-    int stride = BUFFER_W * 4;
-    size_t size = (size_t)stride * BUFFER_H;
-    int fd = memfd_create("cursor-daemon", MFD_CLOEXEC);
+static int create_buffer_dims(struct shm_buffer *b, int width, int height,
+                              const char *name) {
+    if (width <= 0 || height <= 0) return -1;
+    int stride = width * 4;
+    size_t size = (size_t)stride * (size_t)height;
+    int fd = memfd_create(name, MFD_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "cursor-daemon: memfd_create failed: %s\n", strerror(errno));
         return -1;
@@ -296,7 +333,7 @@ static int create_buffer(struct shm_buffer *b) {
     }
     memset(data, 0, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size);
-    b->buffer = wl_shm_pool_create_buffer(pool, 0, BUFFER_W, BUFFER_H,
+    b->buffer = wl_shm_pool_create_buffer(pool, 0, width, height,
                                           stride, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
     close(fd);
@@ -309,6 +346,10 @@ static int create_buffer(struct shm_buffer *b) {
     b->busy = 0;
     wl_buffer_add_listener(b->buffer, &buffer_listener, b);
     return 0;
+}
+
+static int create_buffer(struct shm_buffer *b) {
+    return create_buffer_dims(b, BUFFER_W, BUFFER_H, "cursor-daemon");
 }
 
 static void rounded_rect(cairo_t *cr, double x, double y, double w, double h,
@@ -691,10 +732,286 @@ static void tick_animation(void) {
     if (t >= 1.0) anim_active = 0;
 }
 
-static void set_empty_input_region(void) {
+static void set_empty_input_region_for(struct wl_surface *s) {
     struct wl_region *region = wl_compositor_create_region(compositor);
-    wl_surface_set_input_region(surface, region);
+    wl_surface_set_input_region(s, region);
     wl_region_destroy(region);
+}
+
+static void set_empty_input_region(void) {
+    set_empty_input_region_for(surface);
+}
+
+static void destroy_highlight_surface(void) {
+    if (hl_layer_surface) {
+        zwlr_layer_surface_v1_destroy(hl_layer_surface);
+        hl_layer_surface = NULL;
+    }
+    if (hl_surface) {
+        wl_surface_destroy(hl_surface);
+        hl_surface = NULL;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (hl_bufs[i].buffer) {
+            wl_buffer_destroy(hl_bufs[i].buffer);
+            hl_bufs[i].buffer = NULL;
+        }
+        if (hl_bufs[i].data) {
+            munmap(hl_bufs[i].data, hl_bufs[i].size);
+            hl_bufs[i].data = NULL;
+        }
+        hl_bufs[i].size = 0;
+        hl_bufs[i].busy = 0;
+    }
+    hl_configured = 0;
+}
+
+static void highlight_cancel(void) {
+    int had_surface = hl_surface != NULL || hl_layer_surface != NULL;
+    destroy_highlight_surface();
+    hl_active = 0;
+    hl_x = hl_y = hl_w = hl_h = 0;
+    hl_start_ms = 0;
+    hl_last_draw_ms = 0;
+    hl_grow_ms = hl_hold_ms = hl_fade_ms = 0;
+    if (had_surface && display && !shutdown_requested()) {
+        wl_display_flush(display);
+    }
+}
+
+static double highlight_ease(double t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return t * t * (3.0 - 2.0 * t);
+}
+
+static struct highlight_state highlight_state_at(uint64_t elapsed_ms,
+                                                 int grow_ms, int hold_ms,
+                                                 int fade_ms) {
+    struct highlight_state st;
+    st.grow = 1.0;
+    st.pulse = 0.0;
+    st.alpha = 1.0;
+    st.done = 0;
+    uint64_t t = elapsed_ms;
+    if (grow_ms > 0) {
+        if (t < (uint64_t)grow_ms) {
+            st.grow = (double)t / (double)grow_ms;
+            st.pulse = 0.0;
+            st.alpha = 1.0;
+            return st;
+        }
+        t -= (uint64_t)grow_ms;
+    }
+    st.grow = 1.0;
+    if (hold_ms > 0) {
+        if (t < (uint64_t)hold_ms) {
+            double f = (double)t / (double)hold_ms;
+            st.pulse = 0.5 - 0.5 * cos(2.0 * M_PI * f);
+            st.alpha = 1.0;
+            return st;
+        }
+        t -= (uint64_t)hold_ms;
+    }
+    if (fade_ms > 0) {
+        if (t < (uint64_t)fade_ms) {
+            double f = (double)t / (double)fade_ms;
+            st.alpha = 1.0 - highlight_ease(f);
+            st.pulse = 0.0;
+            return st;
+        }
+    }
+    st.alpha = 0.0;
+    st.done = 1;
+    return st;
+}
+
+static void draw_highlight_content(cairo_t *cr, int width, int height,
+                                   double grow, double pulse, double alpha) {
+    if (width <= 0 || height <= 0 || alpha <= 0.0) return;
+    if (grow < 0.0) grow = 0.0;
+    if (grow > 1.0) grow = 1.0;
+    double progress = highlight_ease(grow);
+    double cw = (double)width * progress;
+    double ch = (double)height * progress;
+    if (cw < 2.0 || ch < 2.0) return;
+    double inset = 3.0;
+    if (cw < 2.0 * inset + 2.0 || ch < 2.0 * inset + 2.0) inset = 1.0;
+    double rw = cw - 2.0 * inset;
+    double rh = ch - 2.0 * inset;
+    if (rw <= 0.0 || rh <= 0.0) return;
+    double radius = fmin(8.0, fmin(rw, rh) * 0.22);
+    double glow = 0.72 + 0.40 * pulse;
+
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_rectangle(cr, 0.0, 0.0, cw, ch);
+    cairo_clip(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+
+    rounded_rect(cr, inset, inset, rw, rh, radius);
+    cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.10 * alpha);
+    cairo_fill(cr);
+
+    static const double glow_widths[3] = {10.0, 6.0, 3.5};
+    static const double glow_alphas[3] = {0.05, 0.09, 0.15};
+    for (int i = 0; i < 3; i++) {
+        cairo_new_path(cr);
+        rounded_rect(cr, inset, inset, rw, rh, radius);
+        cairo_set_source_rgba(cr, color_r, color_g, color_b,
+                              glow_alphas[i] * glow * alpha);
+        cairo_set_line_width(cr, glow_widths[i]);
+        cairo_stroke(cr);
+    }
+
+    cairo_new_path(cr);
+    rounded_rect(cr, inset, inset, rw, rh, radius);
+    cairo_set_source_rgba(cr, 0.02, 0.025, 0.04, 0.35 * alpha);
+    cairo_set_line_width(cr, 2.8);
+    cairo_stroke(cr);
+
+    cairo_new_path(cr);
+    rounded_rect(cr, inset, inset, rw, rh, radius);
+    cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.96 * alpha);
+    cairo_set_line_width(cr, 2.0);
+    cairo_stroke(cr);
+
+    double len = fmin(18.0, fmin(rw, rh) * 0.28);
+    if (len > 2.0) {
+        double x0 = inset, y0 = inset;
+        double x1 = inset + rw, y1 = inset + rh;
+        cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.98 * alpha);
+        cairo_set_line_width(cr, 3.0);
+        cairo_new_path(cr);
+        cairo_move_to(cr, x0, y0 + len);
+        cairo_line_to(cr, x0, y0);
+        cairo_line_to(cr, x0 + len, y0);
+        cairo_move_to(cr, x1 - len, y0);
+        cairo_line_to(cr, x1, y0);
+        cairo_line_to(cr, x1, y0 + len);
+        cairo_move_to(cr, x1, y1 - len);
+        cairo_line_to(cr, x1, y1);
+        cairo_line_to(cr, x1 - len, y1);
+        cairo_move_to(cr, x0 + len, y1);
+        cairo_line_to(cr, x0, y1);
+        cairo_line_to(cr, x0, y1 - len);
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+}
+
+static int draw_highlight_frame(uint64_t now) {
+    if (!hl_active || !hl_configured || !hl_surface ||
+        hl_w <= 0 || hl_h <= 0) {
+        return 0;
+    }
+    uint64_t elapsed = now >= hl_start_ms ? now - hl_start_ms : 0;
+    struct highlight_state st = highlight_state_at(
+        elapsed, hl_grow_ms, hl_hold_ms, hl_fade_ms);
+    if (st.done) return 1;
+    if (hl_last_draw_ms != 0 && now < hl_last_draw_ms + 16) return 0;
+    if (hl_w > HIGHLIGHT_MAX_DIM || hl_h > HIGHLIGHT_MAX_DIM) return 1;
+    struct shm_buffer *b = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (!hl_bufs[i].busy) {
+            b = &hl_bufs[i];
+            break;
+        }
+    }
+    if (!b) return 0;
+    if (!b->buffer) {
+        if (create_buffer_dims(b, hl_w, hl_h,
+                               "cursor-highlight") < 0) {
+            return 1;
+        }
+    }
+    b->busy = 1;
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        b->data, CAIRO_FORMAT_ARGB32, hl_w, hl_h, hl_w * 4);
+    cairo_t *cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    draw_highlight_content(cr, hl_w, hl_h, st.grow, st.pulse, st.alpha);
+    cairo_destroy(cr);
+    cairo_surface_flush(cs);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(hl_surface, b->buffer, 0, 0);
+    wl_surface_damage_buffer(hl_surface, 0, 0, hl_w, hl_h);
+    wl_surface_commit(hl_surface);
+    hl_last_draw_ms = now;
+    if (display) wl_display_flush(display);
+    return 0;
+}
+
+static void hl_layer_surface_configure(void *data,
+                                       struct zwlr_layer_surface_v1 *ls,
+                                       uint32_t serial, uint32_t width,
+                                       uint32_t height) {
+    (void)data;
+    (void)width;
+    (void)height;
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    hl_configured = 1;
+}
+
+static void hl_layer_surface_closed(void *data,
+                                    struct zwlr_layer_surface_v1 *ls) {
+    (void)data;
+    (void)ls;
+    highlight_cancel();
+}
+
+static const struct zwlr_layer_surface_v1_listener hl_layer_surface_listener = {
+    hl_layer_surface_configure,
+    hl_layer_surface_closed
+};
+
+static int highlight_start(int x, int y, int w, int h, int grow_ms,
+                           int hold_ms, int fade_ms) {
+    highlight_cancel();
+    if (!compositor || !shm || !layer_shell) return -1;
+    hl_surface = wl_compositor_create_surface(compositor);
+    if (!hl_surface) {
+        highlight_cancel();
+        return -1;
+    }
+    wl_surface_set_buffer_scale(hl_surface, 1);
+    hl_layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        layer_shell, hl_surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+        HIGHLIGHT_NAMESPACE);
+    if (!hl_layer_surface) {
+        highlight_cancel();
+        return -1;
+    }
+    zwlr_layer_surface_v1_add_listener(hl_layer_surface,
+                                       &hl_layer_surface_listener, NULL);
+    zwlr_layer_surface_v1_set_size(hl_layer_surface, (uint32_t)w,
+                                   (uint32_t)h);
+    zwlr_layer_surface_v1_set_anchor(
+        hl_layer_surface,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_exclusive_zone(hl_layer_surface, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        hl_layer_surface,
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_set_margin(hl_layer_surface, y, 0, 0, x);
+    set_empty_input_region_for(hl_surface);
+    hl_x = x;
+    hl_y = y;
+    hl_w = w;
+    hl_h = h;
+    hl_grow_ms = grow_ms;
+    hl_hold_ms = hold_ms;
+    hl_fade_ms = fade_ms;
+    hl_start_ms = now_ms();
+    hl_configured = 0;
+    hl_active = 1;
+    wl_surface_commit(hl_surface);
+    if (display) wl_display_flush(display);
+    return 0;
 }
 
 static void layer_surface_configure(void *data,
@@ -748,6 +1065,7 @@ static const struct wl_registry_listener registry_listener = {
 };
 
 static void do_hide(int by_idle) {
+    highlight_cancel();
     if (hidden) return;
     hidden = 1;
     idle_hidden = by_idle ? 1 : 0;
@@ -1320,6 +1638,48 @@ static int parse_scroll_command(const char *line, double *dy_out,
     return 1;
 }
 
+static int parse_highlight_int(const char **cursor, int *out, int minval,
+                               int maxval) {
+    const char *p = *cursor;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') return 0;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(p, &end, 10);
+    if (end == p || errno == ERANGE || value < (long)minval ||
+        value > (long)maxval) {
+        return 0;
+    }
+    *out = (int)value;
+    *cursor = end;
+    return 1;
+}
+
+static int parse_highlight_command(const char *line, int *x, int *y, int *w,
+                                   int *h, int *grow, int *hold, int *fade) {
+    if (strncmp(line, "highlight", 9) != 0) return 0;
+    const char *p = line + 9;
+    if (*p != ' ' && *p != '\t') return 0;
+    int vx, vy, vw, vh, vgrow, vhold, vfade;
+    if (!parse_highlight_int(&p, &vx, 0, 1000000)) return 0;
+    if (!parse_highlight_int(&p, &vy, 0, 1000000)) return 0;
+    if (!parse_highlight_int(&p, &vw, 1, HIGHLIGHT_MAX_DIM)) return 0;
+    if (!parse_highlight_int(&p, &vh, 1, HIGHLIGHT_MAX_DIM)) return 0;
+    if (!parse_highlight_int(&p, &vgrow, 0, HIGHLIGHT_MAX_MS)) return 0;
+    if (!parse_highlight_int(&p, &vhold, 0, HIGHLIGHT_MAX_MS)) return 0;
+    if (!parse_highlight_int(&p, &vfade, 0, HIGHLIGHT_MAX_MS)) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '\0') return 0;
+    *x = vx;
+    *y = vy;
+    *w = vw;
+    *h = vh;
+    *grow = vgrow;
+    *hold = vhold;
+    *fade = vfade;
+    return 1;
+}
+
 static int handle_command(int fd, char *line) {
     while (*line == ' ' || *line == '\t') line++;
     size_t len = strlen(line);
@@ -1403,6 +1763,22 @@ static int handle_command(int fd, char *line) {
     } else if (strcmp(line, "hide") == 0) {
         do_hide(0);
         send_line(fd, "ok hide\n");
+    } else if (strcmp(line, "highlight-cancel") == 0) {
+        highlight_cancel();
+        send_line(fd, "ok highlight-cancel\n");
+    } else if (strncmp(line, "highlight", 9) == 0) {
+        int hx, hy, hw, hh, hgrow, hhold, hfade;
+        if (parse_highlight_command(line, &hx, &hy, &hw, &hh,
+                                    &hgrow, &hhold, &hfade)) {
+            if (highlight_start(hx, hy, hw, hh, hgrow, hhold, hfade) == 0) {
+                send_line(fd, "ok highlight\n");
+            } else {
+                send_line(fd, "err highlight unavailable\n");
+            }
+        } else {
+            send_line(fd,
+                      "err usage: highlight X Y W H grow_ms hold_ms fade_ms\n");
+        }
     } else if (strcmp(line, "show") == 0) {
         do_show();
         send_line(fd, "ok show\n");
@@ -1419,9 +1795,9 @@ static int handle_command(int fd, char *line) {
         double state_y = anim_active ? anim_to_y : cur_y;
         snprintf(out, sizeof(out),
                  "state hidden=%d idle=%d x=%.0f y=%.0f positioned=%d "
-                 "idle_seconds=%.1f\n",
+                 "highlight=%d idle_seconds=%.1f\n",
                  hidden, idle_hidden, state_x, state_y, positioned,
-                 idle_seconds);
+                 hl_active ? 1 : 0, idle_seconds);
         send_line(fd, out);
     } else if (strcmp(line, "label") == 0) {
         char out[320];
@@ -1676,6 +2052,7 @@ static void cleanup(void) {
     cancel_active_captures();
     for (int i = 0; i < MAX_CLIENTS; i++) close_client(&clients[i].fd);
     cleanup_capture_jobs();
+    highlight_cancel();
     for (int i = 0; i < 2; i++) {
         if (bufs[i].buffer) {
             wl_buffer_destroy(bufs[i].buffer);
@@ -1841,11 +2218,16 @@ int main(int argc, char **argv) {
         }
         tick_animation();
         if (!hidden && (busy || (pending_draw && configured))) draw_frame();
+        if (hl_active) {
+            if (hl_configured) {
+                if (draw_highlight_frame(loop_now)) highlight_cancel();
+            }
+        }
         wl_display_dispatch_pending(display);
         wl_display_flush(display);
 
         int timeout = -1;
-        if (busy) timeout = 16;
+        if (busy || hl_active) timeout = 16;
         if (anim_active) {
             uint64_t elapsed = loop_now - anim_start_ms;
             int rem = anim_duration_ms - (int)elapsed;

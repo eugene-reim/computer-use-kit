@@ -15,9 +15,10 @@ import shot  # noqa: E402
 
 
 class FakeOverlayServer:
-    def __init__(self, path, hidden):
+    def __init__(self, path, hidden, highlight=0):
         self.path = path
         self.hidden = hidden
+        self.highlight = highlight
         self.commands = []
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -52,11 +53,13 @@ class FakeOverlayServer:
                 self.commands.append(cmd)
                 if cmd == "state":
                     resp = (
-                        "state hidden=%d idle=0 x=0 y=0 idle_seconds=15.0\n"
-                        % self.hidden
+                        "state hidden=%d idle=0 x=0 y=0 "
+                        "highlight=%d idle_seconds=15.0\n"
+                        % (self.hidden, self.highlight)
                     )
                 elif cmd == "hide":
                     self.hidden = 1
+                    self.highlight = 0
                     resp = "ok hide\n"
                 elif cmd == "show":
                     self.hidden = 0
@@ -108,6 +111,17 @@ class OverlayHiddenTests(unittest.TestCase):
         finally:
             server.stop()
         self.assertEqual(server.commands, ["state"])
+
+    def test_highlight_only_is_hidden_without_show_restore(self):
+        path = look.overlay_socket_path(self.session)
+        server = FakeOverlayServer(path, hidden=1, highlight=1).start()
+        try:
+            with look.overlay_hidden(self.session):
+                pass
+        finally:
+            server.stop()
+        self.assertEqual(server.commands, ["state", "hide"])
+        self.assertEqual(server.highlight, 0)
 
     def test_missing_socket_is_noop(self):
         with look.overlay_hidden(self.session):

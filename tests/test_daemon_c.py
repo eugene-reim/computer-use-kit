@@ -1571,6 +1571,173 @@ static void test_overlay_dynamics(void) {
     trail_reset();
 }
 
+static int highlight_test_alpha(cairo_surface_t *s, int x, int y) {
+    cairo_surface_flush(s);
+    unsigned char *data = cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s);
+    int w = cairo_image_surface_get_width(s);
+    int h = cairo_image_surface_get_height(s);
+    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
+    uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
+    return (int)((row[x] >> 24) & 0xff);
+}
+
+static void highlight_test_clear(cairo_surface_t *s) {
+    cairo_t *cr = cairo_create(s);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+}
+
+static void test_highlight_commands_and_render(void) {
+    int x = 0, y = 0, w = 0, h = 0, grow = 0, hold = 0, fade = 0;
+    CHECK(parse_highlight_command("highlight 10 20 300 200 500 1200 300",
+                                  &x, &y, &w, &h, &grow, &hold, &fade),
+          "valid highlight command parses");
+    CHECK(x == 10 && y == 20 && w == 300 && h == 200 &&
+          grow == 500 && hold == 1200 && fade == 300,
+          "highlight command fields parsed");
+    CHECK(!parse_highlight_command("highlight 10 20 300 200 500 1200",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects missing timing");
+    CHECK(!parse_highlight_command("highlight -1 20 300 200 500 1200 300",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects negative x");
+    CHECK(!parse_highlight_command("highlight 10 20 0 200 500 1200 300",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects zero width");
+    CHECK(!parse_highlight_command("highlight 10 20 300 200 -1 1200 300",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects negative grow");
+    CHECK(!parse_highlight_command(
+              "highlight 10 20 300 200 500 1200 300 1",
+              &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects extra token");
+    CHECK(!parse_highlight_command("highlight 10 20 300 200 500 1200 junk",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects junk timing");
+    CHECK(!parse_highlight_command("highlight 10 20 9000 200 500 1200 300",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects oversized width");
+    CHECK(!parse_highlight_command("highlight 10 20 300.5 200 500 1200 300",
+                                   &x, &y, &w, &h, &grow, &hold, &fade),
+          "highlight rejects fractional numbers");
+
+    char resp[256];
+    hl_active = 0;
+    hidden = 0;
+    positioned = 1;
+    cur_x = 123.0;
+    cur_y = 45.0;
+    command_reply("highlight 1 2 0 4 5 6 7", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage: highlight") != NULL,
+          "invalid highlight command returns usage error");
+    CHECK(hl_active == 0, "rejected highlight stays inactive");
+    CHECK(hidden == 0 && positioned == 1 &&
+          fabs(cur_x - 123.0) < 1e-9 && fabs(cur_y - 45.0) < 1e-9,
+          "rejected highlight leaves indicator state untouched");
+
+    command_reply("highlight-cancel", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok highlight-cancel\n") == 0,
+          "highlight-cancel replies ok");
+
+    CHECK(highlight_start(10, 20, 100, 80, 500, 1200, 300) == -1,
+          "highlight_start fails cleanly without Wayland globals");
+    CHECK(hl_active == 0, "failed highlight_start stays inactive");
+    CHECK(hidden == 0 && positioned == 1 &&
+          fabs(cur_x - 123.0) < 1e-9 && fabs(cur_y - 45.0) < 1e-9,
+          "highlight_start leaves indicator state untouched");
+    highlight_cancel();
+
+    hl_active = 1;
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "highlight=1") != NULL,
+          "state reports active highlight flag");
+    hl_active = 0;
+    command_reply("state", resp, sizeof(resp));
+    CHECK(strstr(resp, "highlight=0") != NULL,
+          "state reports inactive highlight flag");
+
+    hl_active = 1;
+    hidden = 1;
+    command_reply("hide", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok hide\n") == 0,
+          "hide while already hidden still replies ok");
+    CHECK(hl_active == 0, "hide cancels highlight even when main hidden");
+    hidden = 0;
+
+    struct highlight_state st = highlight_state_at(0, 500, 1200, 300);
+    CHECK(!st.done && fabs(st.grow) < 1e-9 && fabs(st.alpha - 1.0) < 1e-9,
+          "highlight starts growing at zero");
+    st = highlight_state_at(250, 500, 1200, 300);
+    CHECK(!st.done && fabs(st.grow - 0.5) < 1e-9 &&
+          fabs(st.alpha - 1.0) < 1e-9,
+          "highlight grows linearly through first half");
+    st = highlight_state_at(500, 500, 1200, 300);
+    CHECK(!st.done && fabs(st.grow - 1.0) < 1e-9 &&
+          fabs(st.pulse) < 1e-9 && fabs(st.alpha - 1.0) < 1e-9,
+          "highlight reaches full size at hold start");
+    st = highlight_state_at(1100, 500, 1200, 300);
+    CHECK(!st.done && fabs(st.grow - 1.0) < 1e-9 &&
+          fabs(st.pulse - 1.0) < 1e-9 && fabs(st.alpha - 1.0) < 1e-9,
+          "highlight pulses at mid hold");
+    st = highlight_state_at(1850, 500, 1200, 300);
+    CHECK(!st.done && fabs(st.grow - 1.0) < 1e-9 &&
+          st.alpha > 0.0 && st.alpha < 1.0,
+          "highlight fades smoothly after hold");
+    st = highlight_state_at(2000, 500, 1200, 300);
+    CHECK(st.done && fabs(st.alpha) < 1e-9,
+          "highlight finishes and reports done");
+    st = highlight_state_at(0, 0, 0, 0);
+    CHECK(st.done, "zero-duration highlight finishes immediately");
+
+    int hw = 120, hh = 80;
+    cairo_surface_t *hs = cairo_image_surface_create(
+        CAIRO_FORMAT_ARGB32, hw, hh);
+    cairo_t *hcr = cairo_create(hs);
+    cairo_set_operator(hcr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(hcr);
+    draw_highlight_content(hcr, hw, hh, 1.0, 0.0, 1.0);
+    cairo_destroy(hcr);
+    int border_alpha = highlight_test_alpha(hs, 3, hh / 2);
+    int fill_alpha = highlight_test_alpha(hs, hw / 2, hh / 2);
+    CHECK(border_alpha > 0, "highlight border renders alpha");
+    CHECK(fill_alpha > 0 && fill_alpha < border_alpha,
+          "highlight translucent fill is lighter than border");
+
+    highlight_test_clear(hs);
+    hcr = cairo_create(hs);
+    draw_highlight_content(hcr, hw, hh, 0.5, 0.0, 1.0);
+    cairo_destroy(hcr);
+    CHECK(highlight_test_alpha(hs, hw / 4, hh / 4) > 0,
+          "half-grown highlight renders inside grown area");
+    CHECK(highlight_test_alpha(hs, hw - 2, hh / 2) == 0,
+          "half-grown highlight clips ungrown right side");
+
+    highlight_test_clear(hs);
+    hcr = cairo_create(hs);
+    draw_highlight_content(hcr, hw, hh, 1.0, 0.0, 0.25);
+    cairo_destroy(hcr);
+    int faded_alpha = highlight_test_alpha(hs, hw / 2, hh / 2);
+    CHECK(faded_alpha > 0 && faded_alpha < fill_alpha,
+          "faded highlight has lower alpha");
+
+    highlight_test_clear(hs);
+    hcr = cairo_create(hs);
+    draw_highlight_content(hcr, hw, hh, 1.0, 0.0, 0.0);
+    cairo_destroy(hcr);
+    CHECK(highlight_test_alpha(hs, hw / 2, hh / 2) == 0,
+          "fully faded highlight draws nothing");
+    cairo_surface_destroy(hs);
+
+    hl_active = 0;
+    hidden = 1;
+    positioned = 0;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+}
+
 int main(void) {
     setenv("DBUS_SESSION_BUS_ADDRESS",
            "unix:path=/tmp/opencode/no-such-session-bus", 1);
@@ -1620,6 +1787,8 @@ int main(void) {
     test_capture_with_fake_dbus_success();
     g_atomic_int_set(&shutdown_flag, 0);
     test_capture_aborts_on_shutdown();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_highlight_commands_and_render();
     g_cond_clear(&fake_cond);
     g_mutex_clear(&fake_mutex);
     g_mutex_clear(&blocked_mutex);

@@ -170,6 +170,26 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   valid and prints the result; `--shot` captures changed context. If screen
   extents are invalid (this KDE/Wayland setup often reports 0,0 for AT-SPI
   screen extents), it skips overlay placement but still invokes the action.
+- `ui.py highlight-at X Y W H [--padding N] [--grow-ms N] [--hold-ms N]
+  [--fade-ms N]` and `ui.py highlight-pixel PX PY PW PH [same options]` draw a
+  separate visual-only animated selection rectangle over a root rectangle or a
+  pixel box mapped through the last explicit `ui.py shot` state. Use them for
+  a "find and highlight" request after locating a target with vision, OCR,
+  AT-SPI or `ui.py find`: highlight-pixel uses the image pixel box, while
+  highlight-at uses root coordinates. They never move the real pointer, never
+  call `kwinpointer`, emit no click, drag, scroll or key input, and do not
+  move, show or label the main ownership indicator. The target app receives no
+  input events from a highlight. Default padding is 6 px on all sides plus 4
+  extra px on the right and bottom so it resembles a selection dragged
+  slightly past the element; `--padding N` sets the base padding and the 4 px
+  right/bottom extension stays. Root x/y are clamped to non-negative values.
+  The animation defaults to 500 ms grow from the top-left, 1200 ms hold with a
+  subtle glow pulse, then 300 ms fade and surface destroy; grow/hold/fade are
+  non-negative integers up to 600000 ms. Explicit highlight may auto-start the
+  daemon through `cursorctl.py status` without showing the main indicator.
+  Output is `highlight root=x,y,w,h grow_ms=... hold_ms=... fade_ms=...`;
+  failure to show the highlight prints an error and exits 1. Screenshots
+  exclude the highlight by default, like the main overlay.
 - `ui.py windows` lists concise X11 windows plus accessible app names;
   `ui.py active` prints the active real X11 window or `active=none
 fallback=desktop`.
@@ -203,7 +223,10 @@ given.
   overlay ownership indicator marks that point without drawing a second
   cursor. The overlay is indicator-only: only `ui.py` real-pointer actions may
   move or trigger it, and manual indicator movement/click is forbidden for
-  agents, demos and verification. Move the pointer only for the task, never
+  agents, demos and verification. The visual highlight is a separate
+  click-through layer surface with an empty input region: it is feedback only,
+  never moves the pointer or emits system input, and `hide`/`quit` cancel it.
+  Move the pointer only for the task, never
   race the user's own mouse, and do not click destructive controls without
   approval. No automatic pointer
   or keyboard-layout restore happens; for scratch tests, capture the user's
@@ -460,20 +483,20 @@ crop, view size, scale and mapping) and writes a compact image.
   `/tmp/opencode/computer-use/state/`.
 - `shot.py changed desktop` - same diff flow for the full desktop with baseline
   `/tmp/opencode/computer-use/state/desktop.png`; no Spectacle process. The
-  default daemon-side capture excludes the current session overlay without
-  hiding or flickering it. `--wait-change SECONDS` polls the baseline until a
+  default daemon-side capture excludes the current session overlay and any
+  active highlight without hiding or flickering them. `--wait-change SECONDS` polls the baseline until a
   difference appears or the timeout expires (JSON timeout metadata when
   `--json`); `--regions N` (N >= 2) splits the change into up to N padded
   crops.
 - `shot.py desktop` - full desktop captured through the current session daemon
   with no Spectacle process, scaled (default max width 1280). The daemon calls
-  KWin ScreenShot2 with `hide-caller-windows=true`, so the overlay stays
-  visible (no hide/show flicker) and is excluded by default. Pass
-  `--show-overlay` to use a direct KWin capture with
+  KWin ScreenShot2 with `hide-caller-windows=true`, so the overlay and active
+  highlight stay visible (no hide/show flicker) and are excluded by default.
+  Pass `--show-overlay` to use a direct KWin capture with
   `hide-caller-windows=false` and include the overlay explicitly. If the
   session daemon socket is missing, old or returns an error, capture falls
-  back to direct KWin capture (hiding a visible overlay through its socket and
-  restoring it). All desktop commands accept `--session ID`; `--settle SECONDS`
+  back to direct KWin capture (hiding a visible overlay or active highlight
+  through its socket and restoring a visible main overlay afterward). All desktop commands accept `--session ID`; `--settle SECONDS`
   captures until two consecutive raw frames match or the timeout expires;
   `--json` prints one JSON object with `path`, `root_x`, `root_y`, `full_w`,
   `full_h`, `crop_x`, `crop_y`, `crop_w`, `crop_h`, `view_w`, `view_h`,
@@ -640,6 +663,8 @@ ui.py drag-pixel 300 160 500 260 --ms 400
 ui.py drag-at 900 500 1100 620 --no-shot
 ui.py move-pixel 300 160 --ms 400
 ui.py move-at 900 500 --no-shot
+ui.py highlight-at 880 480 120 48
+ui.py highlight-pixel 300 160 120 48 --padding 8 --hold-ms 1500
 ui.py find "OKTOUCH" --app zenity --shot
 ui.py windows
 ui.py active
@@ -713,9 +738,12 @@ xwin type 0x2e00004 "z:\tmp\opencode\game"
 
 `cursorctl.py` is lifecycle-only: `status` auto-starts `xwaylandvideobridge`
 for the current session (or queries the running daemon), `label`/`show`/`hide`
-manage identity and visibility, and `quit` stops it. It has no public manual
+manage identity and visibility, and `quit` stops it. `hide` and `quit` also
+cancel and destroy any active visual highlight. It has no public manual
 indicator movement or click commands; only `ui.py` real-pointer actions send
-internal indicator protocol commands directly to the daemon socket. The label
+internal indicator protocol commands directly to the daemon socket, and
+`ui.py highlight-at`/`highlight-pixel` send the internal `highlight` /
+`highlight-cancel` commands directly. The label
 shows the agent name and the OpenCode session title (Cyrillic/UTF-8 is
 supported); if the title is missing or empty it falls back to the session id.
 `--label TEXT`, `COMPUTER_USE_LABEL` and `cursorctl.py label TEXT` override the
@@ -734,6 +762,14 @@ filter excludes the overlay; do not rename it.
 uses the real shared pointer through `kwinpointer` for click, scroll, drag and
 move by default. It leaves the pointer at the action endpoint and moves the
 overlay ownership indicator there without hiding it or restoring the pointer.
+`highlight-at`/`highlight-pixel` are visual-only: they send the internal
+`highlight X Y W H grow_ms hold_ms fade_ms` (or `highlight-cancel`) command
+directly to the daemon socket, may auto-start the daemon via `cursorctl.py
+status` without moving/showing the main indicator, and never call
+`kwinpointer` or emit system input. The daemon draws the highlight on a
+separate click-through layer surface using the session color and destroys it
+after the fade; `hide`/`quit` and the direct-capture fallback cancel it too,
+and `state` reports `highlight=0|1`.
 Clicks and scrolls glide the pointer and indicator first when the daemon
 reports a positioned start, and `move-at`/`move-pixel` expose explicit
 synchronized point-to-point moves; failed glides fall back to an instant move,
