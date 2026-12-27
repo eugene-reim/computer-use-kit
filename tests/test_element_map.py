@@ -146,6 +146,52 @@ class ElementCvTests(unittest.TestCase):
             element_map.cv_elements(self._buttons_image(), _state(), cv_max=0),
             [])
 
+    def _icon_row_image(self, count, pitch=34, side=30):
+        width = 20 + (count - 1) * pitch + side + 20
+        im = Image.new("RGB", (max(400, width), 150), (240, 240, 240))
+        draw = ImageDraw.Draw(im)
+        rects = []
+        for i in range(count):
+            x = 20 + i * pitch
+            rects.append((x, 40, x + side, 40 + side))
+            draw.rectangle([x, 40, x + side, 40 + side], fill=(40, 40, 40))
+        return im, rects
+
+    def test_cv_adjacent_icon_buttons_stay_separate(self):
+        im, rects = self._icon_row_image(8)
+        boxes = element_map.cv_candidates(im)
+        self.assertEqual(len(boxes), len(rects))
+        for x0, y0, x1, y1 in rects:
+            self.assertTrue(any(
+                x0 <= b["x"] + b["w"] // 2 <= x1
+                and y0 <= b["y"] + b["h"] // 2 <= y1
+                and b["w"] <= 50 and b["h"] <= 50 for b in boxes))
+        self.assertLessEqual(max(b["w"] for b in boxes), 50)
+
+    def test_cv_long_row_of_controls_still_yields_boxes(self):
+        im, rects = self._icon_row_image(24)
+        boxes = element_map.cv_candidates(im)
+        self.assertGreaterEqual(len(boxes), 16)
+        self.assertLessEqual(len(boxes), len(rects))
+        self.assertLessEqual(max(b["w"] for b in boxes), 50)
+
+    def test_cv_merge_does_not_chain_valid_candidates(self):
+        boxes = [
+            {"x": 10, "y": 10, "w": 30, "h": 30, "edges": 10},
+            {"x": 44, "y": 10, "w": 30, "h": 30, "edges": 10},
+            {"x": 78, "y": 10, "w": 30, "h": 30, "edges": 10},
+        ]
+        merged = element_map._merge_boxes(
+            boxes, element_map.CV_MERGE_GAP, 400, 200)
+        self.assertEqual(len(merged), 3)
+        fragments = [
+            {"x": 10, "y": 10, "w": 5, "h": 5, "edges": 2},
+            {"x": 17, "y": 10, "w": 5, "h": 5, "edges": 2},
+        ]
+        merged = element_map._merge_boxes(
+            fragments, element_map.CV_MERGE_GAP, 400, 200)
+        self.assertEqual(len(merged), 1)
+
 
 class ElementCombineTests(unittest.TestCase):
     def _el(self, source, x, y, w=20, h=12, label="", kind="text"):

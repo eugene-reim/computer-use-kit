@@ -2549,6 +2549,27 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertIn("ocr", err.getvalue())
         self.assertIn("ax", err.getvalue())
 
+    def test_map_degrades_when_ocr_json_shape_is_malformed(self):
+        self._make_map_state()
+
+        def ocr(cmd_s):
+            return FakeResult(stdout=json.dumps({"lines": [123]}))
+
+        args = self._map_args()
+        commands, fake_run = self._fake_run(self._map_handler(ocr=ocr))
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_map(args, self.session)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("ocr=unavailable", text)
+        self.assertIn("ax=on", text)
+        self.assertIn("elements=1", text)
+        self.assertIn("ocr", err.getvalue())
+
     def test_map_ax_app_lookup_for_window_source(self):
         self._make_map_state(source="window", xid=0x123, root_x=10,
                              root_y=20, full_w=800, full_h=600,
@@ -2716,8 +2737,10 @@ class UiSharedPointerTests(unittest.TestCase):
         self._write_map(state, [self._click_map_element()])
         for index in (0, 2):
             args = self._click_map_args(index=index)
-            with self.assertRaises(ui.UIError):
+            with self.assertRaises(ui.UIError) as ctx:
                 ui.cmd_click_map(args, self.session)
+            self.assertIn("out of range", str(ctx.exception))
+            self.assertIn("run ui.py map first", str(ctx.exception))
 
     def test_click_map_parser_defaults(self):
         captured = {}

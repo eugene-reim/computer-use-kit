@@ -122,10 +122,19 @@ def ax_elements(text, state):
 
 
 def ocr_elements(data, state):
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("ocr payload is not an object")
+    lines = data.get("lines", [])
+    if not isinstance(lines, list):
+        raise ValueError("ocr lines is not a list")
     view_w = int(state.get("view_w") or 0)
     view_h = int(state.get("view_h") or 0)
     elements = []
-    for line in (data or {}).get("lines", []):
+    for line in lines:
+        if not isinstance(line, dict):
+            raise ValueError("ocr line is not an object")
         text = line.get("text", "")
         if not text.strip():
             continue
@@ -143,9 +152,12 @@ def ocr_elements(data, state):
 # --- Pillow-only CV candidate pass -----------------------------------------
 # Constants tuned so that a uniform image yields no candidates, a single
 # speckle pixel is ignored, and drawn shapes produce conservative boxes.
-CV_DOWNSCALE = 4          # grayscale downscale factor before edge detection
+CV_DOWNSCALE = 2          # grayscale downscale factor before edge detection;
+# sharp resampling preserves narrow gaps between adjacent controls
 CV_EDGE_THRESHOLD = 32    # minimum edge magnitude kept in the binary mask
-CV_MERGE_GAP = 6          # merge component boxes within this gap (image px)
+CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
+# two boxes that are already valid standalone candidates are never merged so
+# adjacent controls do not chain into one box
 CV_MIN_SIDE = 14          # drop candidates narrower or shorter than this
 CV_MAX_AREA_RATIO = 0.15  # drop candidates covering more of the image area
 CV_MAX_SPAN_RATIO = 0.60  # drop candidates wider/taller than this ratio
@@ -197,8 +209,13 @@ def _gap_between(a, b):
     return gap_x, gap_y
 
 
-def _merge_boxes(boxes, gap):
-    """Merge boxes whose horizontal and vertical gaps are within ``gap``."""
+def _merge_boxes(boxes, gap, width=None, height=None):
+    """Merge fragment boxes whose horizontal and vertical gaps fit ``gap``.
+
+    When ``width`` and ``height`` are given, two boxes that are both valid
+    standalone candidates are kept separate so a row of closely spaced
+    controls does not chain into one oversized box.
+    """
     if len(boxes) < 2:
         return [dict(b) for b in boxes]
     parent = list(range(len(boxes)))
@@ -219,6 +236,10 @@ def _merge_boxes(boxes, gap):
             if ax["x"] + ax["w"] + gap < bx["x"]:
                 continue
             keep.append(j)
+            if width is not None and height is not None and \
+                    _keep_box(bx, width, height) and \
+                    _keep_box(ax, width, height):
+                continue
             gap_x, gap_y = _gap_between(bx, ax)
             if gap_x <= gap and gap_y <= gap:
                 ri, rj = find(i), find(j)
@@ -264,7 +285,7 @@ def cv_candidates(image):
         return []
     sw = max(1, width // CV_DOWNSCALE)
     sh = max(1, height // CV_DOWNSCALE)
-    gray = image.convert("L").resize((sw, sh), Image.BILINEAR)
+    gray = image.convert("L").resize((sw, sh), Image.LANCZOS)
     edges = gray.filter(ImageFilter.FIND_EDGES)
     table = [255 if v >= CV_EDGE_THRESHOLD else 0 for v in range(256)]
     mask = edges.point(table).tobytes()
@@ -283,7 +304,7 @@ def cv_candidates(image):
     # merge hub for unrelated components.
     boxes = [b for b in boxes if not _too_large(b, width, height)]
     while True:
-        merged = _merge_boxes(boxes, CV_MERGE_GAP)
+        merged = _merge_boxes(boxes, CV_MERGE_GAP, width, height)
         if len(merged) == len(boxes):
             boxes = merged
             break
