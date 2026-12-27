@@ -19,6 +19,9 @@ finally block. Use --no-layout-switch to refuse non-US layouts instead.
 Non-ASCII characters are rejected. Requires write access to /dev/uinput.
 
 The script creates the virtual keyboard, sends the keys, then destroys it.
+In a virtual session (COMPUTER_USE_VIRTUAL_SESSION set after
+ensure_session_env) keys are sent through `kwinpointer keys` instead of
+/dev/uinput or the real keyboard-layout D-Bus service.
 """
 import argparse
 import contextlib
@@ -29,8 +32,13 @@ import struct
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from session_env import ensure_session_env
+from vsession_lib import MARKER
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+KWINPOINTER = SCRIPT_DIR / "kwinpointer"
 
 UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
@@ -126,6 +134,10 @@ class UKeyError(Exception):
     pass
 
 
+def using_virtual_session():
+    return bool(os.environ.get(MARKER))
+
+
 def resolve_combo(combo):
     if not combo:
         raise UKeyError('empty key combo')
@@ -199,7 +211,28 @@ class VirtualKeyboard:
             time.sleep(0.01)
 
 
+def send_virtual_combos(combos, delay):
+    if not combos:
+        return
+    delay_ms = max(0, int(round(delay * 1000)))
+    argv = [str(KWINPOINTER), 'keys', '--delay', str(delay_ms)]
+    argv.extend('+'.join(str(code) for code in combo) for combo in combos)
+    try:
+        res = subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise UKeyError('kwinpointer keys failed: %s' % e)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or '').strip()
+        if not msg:
+            msg = 'exit %d' % res.returncode
+        raise UKeyError('kwinpointer keys failed: %s' % msg)
+
+
 def send_combos(combos, delay=0.03):
+    if using_virtual_session():
+        send_virtual_combos(combos, delay)
+        return
     with VirtualKeyboard() as kb:
         for combo in combos:
             kb.tap(combo, delay)
@@ -319,6 +352,10 @@ def type_text(text, delay=0.03, switch_layout=True, restore_layout=False):
     if not combos:
         print('typed 0 chars')
         return
+    if using_virtual_session():
+        send_virtual_combos(combos, delay)
+        print('typed %d chars layout=us restored=False' % len(text))
+        return
     with ensure_us_layout(switch_layout=switch_layout,
                           restore_layout=restore_layout) as info:
         send_combos(combos, delay=delay)
@@ -332,8 +369,11 @@ def type_text(text, delay=0.03, switch_layout=True, restore_layout=False):
 
 def send_combo(combo):
     codes = resolve_combo(combo)
-    with VirtualKeyboard() as kb:
-        kb.tap(codes, delay=0.05)
+    if using_virtual_session():
+        send_virtual_combos([codes], 0.05)
+    else:
+        with VirtualKeyboard() as kb:
+            kb.tap(codes, delay=0.05)
     print('sent', combo, codes)
 
 

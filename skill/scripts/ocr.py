@@ -15,9 +15,9 @@ available language), --psm 11 (sparse text), --min-conf 30.
 Coordinates are in pixels of the source image; cx,cy are the box center.
 
 Default image for find (when --image is omitted): COMPUTER_USE_IMAGE if set,
-else the last ui.py shot recorded for OPENCODE_SESSION_ID in
-/tmp/opencode/computer-use/last-ui-<sha256[:16]>.json, else the newest .jpg
-or .png directly under /tmp/opencode/computer-use/.
+else the last ui.py shot recorded for OPENCODE_SESSION_ID (or default-session
+when unset) in /tmp/opencode/computer-use/last-ui-<sha256[:16]>.json, else the
+newest .jpg or .png directly under /tmp/opencode/computer-use/.
 
 find semantics:
   Case-insensitive exact match first (word exact, or line exact for a multiword
@@ -32,7 +32,6 @@ Exit codes:
   2  usage, missing file/tesseract, or OCR failure
 """
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -40,6 +39,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from session_env import ensure_session_env, session_state_digest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
@@ -532,7 +533,7 @@ def candidate_line_text(c):
 
 
 def session_state_path(session):
-    digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
+    digest = session_state_digest(session)
     return WORK_DIR / ("last-ui-%s.json" % digest)
 
 
@@ -562,19 +563,19 @@ def resolve_find_image(args):
     env_image = os.environ.get("COMPUTER_USE_IMAGE")
     if env_image:
         return Path(env_image), "COMPUTER_USE_IMAGE"
-    session = os.environ.get("OPENCODE_SESSION_ID")
-    if session:
-        state = session_state_path(session)
-        try:
-            data = json.loads(state.read_text())
-        except (OSError, ValueError):
-            data = None
-        if isinstance(data, dict):
-            value = data.get("path")
-            if isinstance(value, str) and value:
-                candidate = Path(value)
-                if candidate.is_file():
-                    return candidate, "session last-ui state"
+    session = (
+        os.environ.get("OPENCODE_SESSION_ID") or "default-session")
+    state = session_state_path(session)
+    try:
+        data = json.loads(state.read_text())
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        value = data.get("path")
+        if isinstance(value, str) and value:
+            candidate = Path(value)
+            if candidate.is_file():
+                return candidate, "session last-ui state"
     newest = newest_image()
     if newest is not None:
         return newest, "newest image in %s" % WORK_DIR
@@ -764,6 +765,7 @@ def main(argv=None):
         argv = sys.argv[1:]
     if argv in (["--version"], ["-V"]):
         return cmd_version()
+    ensure_session_env()
     ap = argparse.ArgumentParser(
         prog="ocr.py",
         description="OCR screenshots with bundled Tesseract (use --version to check runtime)",

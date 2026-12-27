@@ -144,6 +144,241 @@ int main(int argc, char **argv) {
 '''
 
 
+KEY_HARNESS = r'''
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include "fake-input-client-protocol.h"
+
+static char events[512];
+
+static void recordf(const char *fmt, ...) {
+    size_t len = strlen(events);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(events + len, sizeof(events) - len, fmt, ap);
+    va_end(ap);
+}
+
+static struct wl_display *test_connect(const char *name) {
+    (void)name;
+    return (struct wl_display *)1;
+}
+
+static struct wl_registry *test_get_registry(struct wl_display *display) {
+    (void)display;
+    return (struct wl_registry *)1;
+}
+
+static int test_add_listener(struct wl_registry *reg,
+                             const struct wl_registry_listener *listener,
+                             void *data) {
+    listener->global(data, reg, 1,
+                     org_kde_kwin_fake_input_interface.name, 1);
+    return 0;
+}
+
+static void *test_bind(struct wl_registry *reg, uint32_t name,
+                       const struct wl_interface *interface,
+                       uint32_t version) {
+    (void)reg;
+    (void)name;
+    (void)interface;
+    (void)version;
+    return (void *)1;
+}
+
+static void test_authenticate(struct org_kde_kwin_fake_input *fake_input,
+                              const char *app_id, const char *reason) {
+    (void)fake_input;
+    (void)app_id;
+    (void)reason;
+}
+
+static void test_keyboard_key(struct org_kde_kwin_fake_input *fake_input,
+                              uint32_t code, uint32_t state) {
+    (void)fake_input;
+    recordf("K%u%s;", code, state ? "D" : "U");
+}
+
+static int test_roundtrip(struct wl_display *display) {
+    (void)display;
+    recordf("R;");
+    return 0;
+}
+
+static int test_flush(struct wl_display *display) {
+    (void)display;
+    recordf("F;");
+    return 0;
+}
+
+static int test_usleep(useconds_t usec) {
+    recordf("U%u;", (unsigned)usec);
+    return 0;
+}
+
+#define wl_display_connect test_connect
+#define wl_display_get_registry test_get_registry
+#define wl_registry_add_listener test_add_listener
+#define wl_registry_bind test_bind
+#define wl_display_roundtrip test_roundtrip
+#define wl_display_flush test_flush
+#define org_kde_kwin_fake_input_authenticate test_authenticate
+#define org_kde_kwin_fake_input_keyboard_key test_keyboard_key
+#define usleep test_usleep
+#define main kwinpointer_main
+#include "kwinpointer.c"
+#undef main
+#undef usleep
+#undef org_kde_kwin_fake_input_keyboard_key
+#undef org_kde_kwin_fake_input_authenticate
+#undef wl_display_flush
+#undef wl_display_roundtrip
+#undef wl_registry_bind
+#undef wl_registry_add_listener
+#undef wl_display_get_registry
+#undef wl_display_connect
+
+int main(void) {
+    char arg0[] = "--delay";
+    char arg1[] = "25";
+    char arg2[] = "42+30";
+    char arg3[] = "42";
+    char *args[] = {arg0, arg1, arg2, arg3};
+    int rc = do_keys(4, args);
+    fprintf(stderr, "rc=%d events=%s\n", rc, events);
+    return rc;
+}
+'''
+
+
+ACTION_HARNESS = r'''
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include "fake-input-client-protocol.h"
+
+static char events[512];
+
+static void recordf(const char *fmt, ...) {
+    size_t len = strlen(events);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(events + len, sizeof(events) - len, fmt, ap);
+    va_end(ap);
+}
+
+static struct wl_display *test_connect(const char *name) {
+    (void)name;
+    return (struct wl_display *)1;
+}
+
+static struct wl_registry *test_get_registry(struct wl_display *display) {
+    (void)display;
+    return (struct wl_registry *)1;
+}
+
+static int test_add_listener(struct wl_registry *reg,
+                             const struct wl_registry_listener *listener,
+                             void *data) {
+    listener->global(data, reg, 1,
+                     org_kde_kwin_fake_input_interface.name, 1);
+    return 0;
+}
+
+static void *test_bind(struct wl_registry *reg, uint32_t name,
+                       const struct wl_interface *interface,
+                       uint32_t version) {
+    (void)reg;
+    (void)name;
+    (void)interface;
+    (void)version;
+    return (void *)1;
+}
+
+static void test_authenticate(struct org_kde_kwin_fake_input *fake_input,
+                              const char *app_id, const char *reason) {
+    (void)fake_input;
+    (void)app_id;
+    (void)reason;
+}
+
+static void test_motion(struct org_kde_kwin_fake_input *fake_input,
+                        wl_fixed_t dx, wl_fixed_t dy) {
+    (void)fake_input;
+    recordf("M%g,%g;", wl_fixed_to_double(dx), wl_fixed_to_double(dy));
+}
+
+static void test_button(struct org_kde_kwin_fake_input *fake_input,
+                        uint32_t button, uint32_t state) {
+    (void)fake_input;
+    recordf("B%u%s;", button, state ? "D" : "U");
+}
+
+static void test_axis(struct org_kde_kwin_fake_input *fake_input,
+                      uint32_t axis, wl_fixed_t value) {
+    (void)fake_input;
+    recordf("A%u=%.1f;", axis, wl_fixed_to_double(value));
+}
+
+static int test_roundtrip(struct wl_display *display) {
+    (void)display;
+    recordf("R;");
+    return 0;
+}
+
+static int test_flush(struct wl_display *display) {
+    (void)display;
+    recordf("F;");
+    return 0;
+}
+
+static int test_usleep(useconds_t usec) {
+    recordf("U%u;", (unsigned)usec);
+    return 0;
+}
+
+#define wl_display_connect test_connect
+#define wl_display_get_registry test_get_registry
+#define wl_registry_add_listener test_add_listener
+#define wl_registry_bind test_bind
+#define wl_display_roundtrip test_roundtrip
+#define wl_display_flush test_flush
+#define org_kde_kwin_fake_input_authenticate test_authenticate
+#define org_kde_kwin_fake_input_pointer_motion test_motion
+#define org_kde_kwin_fake_input_button test_button
+#define org_kde_kwin_fake_input_axis test_axis
+#define usleep test_usleep
+#define main kwinpointer_main
+#include "kwinpointer.c"
+#undef main
+#undef usleep
+#undef org_kde_kwin_fake_input_axis
+#undef org_kde_kwin_fake_input_button
+#undef org_kde_kwin_fake_input_pointer_motion
+#undef org_kde_kwin_fake_input_authenticate
+#undef wl_display_flush
+#undef wl_display_roundtrip
+#undef wl_registry_bind
+#undef wl_registry_add_listener
+#undef wl_display_get_registry
+#undef wl_display_connect
+
+int main(int argc, char **argv) {
+    int rc = kwinpointer_main(argc, argv);
+    fprintf(stderr, "rc=%d events=%s\n", rc, events);
+    return rc;
+}
+'''
+
+
 class KwinpointerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -203,6 +438,36 @@ class KwinpointerTests(unittest.TestCase):
         if built.returncode != 0:
             raise AssertionError(
                 "ready harness compile failed: %s"
+                % (built.stderr or built.stdout))
+
+        keys_source = tmp_path / "kwinpointer_keys_test.c"
+        cls.keys_harness = tmp_path / "kwinpointer_keys_test"
+        keys_source.write_text(KEY_HARNESS, encoding="ascii")
+        cmd = [
+            cc, "-O2", "-I", str(SCRIPTS), "-o", str(cls.keys_harness),
+            str(keys_source),
+            str(SCRIPTS / "fake-input-protocol.c"),
+        ] + flags
+        built = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=120)
+        if built.returncode != 0:
+            raise AssertionError(
+                "keys harness compile failed: %s"
+                % (built.stderr or built.stdout))
+
+        action_source = tmp_path / "kwinpointer_action_test.c"
+        cls.action_harness = tmp_path / "kwinpointer_action_test"
+        action_source.write_text(ACTION_HARNESS, encoding="ascii")
+        cmd = [
+            cc, "-O2", "-I", str(SCRIPTS), "-o", str(cls.action_harness),
+            str(action_source),
+            str(SCRIPTS / "fake-input-protocol.c"),
+        ] + flags
+        built = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=120)
+        if built.returncode != 0:
+            raise AssertionError(
+                "action harness compile failed: %s"
                 % (built.stderr or built.stdout))
 
     def _run(self, *args):
@@ -324,6 +589,129 @@ class KwinpointerTests(unittest.TestCase):
         )
         self.assertEqual(plain.stdout, "")
         self.assertIn("events=" + expected_events, plain.stderr)
+
+    def test_keys_rejects_bad_arguments_before_wayland(self):
+        for args in (
+            ("keys",),
+            ("keys", "42+"),
+            ("keys", "abc"),
+            ("keys", "0"),
+            ("keys", "--delay", "-1", "42"),
+            ("keys", "--delay", "600001", "42"),
+            ("keys", "42", "--delay"),
+            ("keys", "--delay"),
+            ("keys", "--delay", "--delay", "42"),
+            ("keys", "42", "junk"),
+        ):
+            with self.subTest(args=args):
+                res = self._run(*args)
+                self.assertEqual(
+                    res.returncode, 2,
+                    "args=%r stderr=%r" % (args, res.stderr),
+                )
+                self.assertIn("bad arguments", res.stderr)
+                self.assertNotIn("WAYLAND_DISPLAY", res.stderr)
+
+    def test_keys_without_wayland_fails_with_wayland_error(self):
+        res = self._run("keys", "42")
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("no WAYLAND_DISPLAY", res.stderr)
+
+    def test_keys_harness_emits_press_release_and_delay(self):
+        events = (
+            "R;R;"
+            "K42D;F;R;K30D;F;R;K30U;F;R;K42U;F;R;"
+            "U25000;"
+            "K42D;F;R;K42U;F;R;"
+        )
+        run = subprocess.run(
+            [str(self.keys_harness)], capture_output=True, text=True,
+            timeout=15)
+        self.assertEqual(
+            run.returncode, 0,
+            "keys harness failed: %s%s" % (run.stdout, run.stderr))
+        self.assertIn("rc=0 events=" + events, run.stderr)
+
+    def _action_env(self, virtual):
+        env = os.environ.copy()
+        if virtual:
+            env["COMPUTER_USE_VIRTUAL_SESSION"] = "test-session"
+        else:
+            env.pop("COMPUTER_USE_VIRTUAL_SESSION", None)
+        return env
+
+    def test_click_primes_pointer_before_button(self):
+        expected_events = (
+            "R;R;M0,0;F;R;U30000;"
+            "B272D;F;R;U60000;B272U;F;R;U90000;R;"
+        )
+        run = subprocess.run(
+            [str(self.action_harness), "click", "272"],
+            capture_output=True, text=True, timeout=15,
+            env=self._action_env(True))
+        self.assertEqual(
+            run.returncode, 0,
+            "click action harness failed: %s%s"
+            % (run.stdout, run.stderr))
+        self.assertIn("rc=0 events=" + expected_events, run.stderr)
+
+    def test_scroll_primes_pointer_before_axis(self):
+        expected_events = (
+            "R;R;M0,0;F;R;U30000;"
+            "A0=30.0;F;R;"
+        )
+        run = subprocess.run(
+            [str(self.action_harness), "scroll", "3", "0"],
+            capture_output=True, text=True, timeout=15,
+            env=self._action_env(True))
+        self.assertEqual(
+            run.returncode, 0,
+            "scroll action harness failed: %s%s"
+            % (run.stdout, run.stderr))
+        self.assertIn("rc=0 events=" + expected_events, run.stderr)
+
+    def test_click_and_scroll_do_not_prime_pointer_in_real_mode(self):
+        cases = (
+            (("click", "272"),
+             "R;R;B272D;F;R;U60000;B272U;F;R;U90000;R;"),
+            (("scroll", "3", "0"), "R;R;A0=30.0;F;R;"),
+        )
+        for args, expected_events in cases:
+            with self.subTest(args=args):
+                run = subprocess.run(
+                    [str(self.action_harness)] + list(args),
+                    capture_output=True, text=True, timeout=15,
+                    env=self._action_env(False))
+                self.assertEqual(
+                    run.returncode, 0,
+                    "action harness failed: %s%s"
+                    % (run.stdout, run.stderr))
+                self.assertIn(
+                    "rc=0 events=" + expected_events, run.stderr)
+
+    def test_down_and_up_prime_only_in_virtual_mode(self):
+        cases = (
+            (True, ("down", "272"),
+             "R;R;M0,0;F;R;U30000;B272D;F;R;R;"),
+            (True, ("up", "272"),
+             "R;R;M0,0;F;R;U30000;B272U;F;R;R;"),
+            (False, ("down", "272"),
+             "R;R;B272D;F;R;R;"),
+            (False, ("up", "272"),
+             "R;R;B272U;F;R;R;"),
+        )
+        for virtual, args, expected_events in cases:
+            with self.subTest(virtual=virtual, args=args):
+                run = subprocess.run(
+                    [str(self.action_harness)] + list(args),
+                    capture_output=True, text=True, timeout=15,
+                    env=self._action_env(virtual))
+                self.assertEqual(
+                    run.returncode, 0,
+                    "action harness failed: %s%s"
+                    % (run.stdout, run.stderr))
+                self.assertIn(
+                    "rc=0 events=" + expected_events, run.stderr)
 
     def test_flush_treats_eagain_as_nonfatal(self):
         run = subprocess.run(

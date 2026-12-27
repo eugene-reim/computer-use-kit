@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from PIL import Image
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 
 import element_map  # noqa: E402,F401
+import ocr  # noqa: E402
 import ui  # noqa: E402
 
 
@@ -2821,6 +2824,63 @@ class UiSharedPointerTests(unittest.TestCase):
         self.assertFalse(args.no_shot)
         self.assertFalse(args.shot)
         self.assertFalse(hasattr(args, "x11_silent"))
+
+
+class StateNamespaceTests(unittest.TestCase):
+    def test_ui_and_ocr_state_paths_match_and_are_namespaced_by_marker(self):
+        session = "S 1"
+        digest = hashlib.sha256(b"S 1").hexdigest()[:16]
+        real_path = ui.WORK_DIR / ("last-ui-%s.json" % digest)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ui.state_path(session), real_path)
+            self.assertEqual(ocr.session_state_path(session), real_path)
+        virtual_key = "S 1\0virtual:vid"
+        virtual_digest = hashlib.sha256(
+            virtual_key.encode("utf-8")).hexdigest()[:16]
+        virtual_path = ui.WORK_DIR / ("last-ui-%s.json" % virtual_digest)
+        with mock.patch.dict(
+                os.environ,
+                {"COMPUTER_USE_VIRTUAL_SESSION": "vid"},
+                clear=True):
+            self.assertEqual(ui.state_path(session), virtual_path)
+            self.assertEqual(ocr.session_state_path(session), virtual_path)
+        self.assertNotEqual(virtual_path, real_path)
+
+    def test_map_paths_are_namespaced_by_marker(self):
+        session = "S 1"
+        base = ui.WORK_DIR / "maps"
+        digest = hashlib.sha256(b"S 1").hexdigest()[:16]
+        real_paths = (base / ("map-%s.png" % digest),
+                      base / ("last-map-%s.json" % digest))
+        virtual_key = "S 1\0virtual:vid"
+        virtual_digest = hashlib.sha256(
+            virtual_key.encode("utf-8")).hexdigest()[:16]
+        virtual_paths = (base / ("map-%s.png" % virtual_digest),
+                         base / ("last-map-%s.json" % virtual_digest))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ui.map_paths(session), real_paths)
+        with mock.patch.dict(
+                os.environ,
+                {"COMPUTER_USE_VIRTUAL_SESSION": "vid"},
+                clear=True):
+            self.assertEqual(ui.map_paths(session), virtual_paths)
+        self.assertNotEqual(virtual_paths, real_paths)
+
+    def test_ocr_resolve_find_image_uses_default_session_state(self):
+        digest = hashlib.sha256(b"default-session").hexdigest()[:16]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            image = work / "shot.jpg"
+            image.write_bytes(b"image")
+            state = work / ("last-ui-%s.json" % digest)
+            state.write_text(
+                json.dumps({"path": str(image)}), encoding="utf-8")
+            with mock.patch.object(ocr, "WORK_DIR", work), \
+                    mock.patch.dict(os.environ, {}, clear=True):
+                path, source = ocr.resolve_find_image(
+                    SimpleNamespace(image=None))
+        self.assertEqual(path, image)
+        self.assertEqual(source, "session last-ui state")
 
 
 class UiDaemonCommandTests(unittest.TestCase):

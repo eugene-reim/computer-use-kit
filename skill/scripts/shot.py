@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from PIL import Image, ImageChops
 
-from session_env import ensure_session_env
+from session_env import ensure_session_env, state_namespace_suffix
 
 OUT_DIR = Path('/tmp/opencode/computer-use')
 STATE_DIR = OUT_DIR / 'state'
@@ -874,11 +874,12 @@ def cmd_window(args):
 
 def cmd_changed(args):
     out = Path(args.out) if args.out else OUT_DIR / f'look-{os.getpid()}.jpg'
-    session = getattr(args, 'session', None)
+    session = getattr(args, 'session', None) or default_session()
+    suffix = state_namespace_suffix(session)
     show_overlay = bool(getattr(args, 'show_overlay', False))
     settle = float(getattr(args, 'settle', 0.0) or 0.0)
     if args.xid == 'desktop':
-        state = STATE_DIR / 'desktop.png'
+        state = STATE_DIR / f'desktop{suffix}.png'
 
         def capture_frame():
             im = capture_workspace(
@@ -891,7 +892,7 @@ def cmd_changed(args):
             show_overlay)
         return
     xid = int(args.xid, 0)
-    state = STATE_DIR / f'win-{xid:x}.png'
+    state = STATE_DIR / f'win-{xid:x}{suffix}.png'
 
     def capture_window_frame():
         im, w, h, rx, ry = _capture_window_image(xid)

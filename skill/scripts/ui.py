@@ -59,7 +59,6 @@ exclude the overlay by default. There is no public manual indicator movement
 or click command.
 """
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -74,7 +73,7 @@ from PIL import Image
 
 import cursorctl as cursorctl_lib
 import element_map
-from session_env import ensure_session_env
+from session_env import ensure_session_env, session_state_digest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOOK = SCRIPT_DIR / "look.py"
@@ -129,16 +128,12 @@ def run(args, timeout=30, check=True):
     return res
 
 
-def session_digest(session):
-    return hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
-
-
 def state_path(session):
-    return WORK_DIR / ("last-ui-%s.json" % session_digest(session))
+    return WORK_DIR / ("last-ui-%s.json" % session_state_digest(session))
 
 
 def map_paths(session):
-    digest = session_digest(session)
+    digest = session_state_digest(session)
     base = WORK_DIR / "maps"
     return (base / ("map-%s.png" % digest),
             base / ("last-map-%s.json" % digest))

@@ -10,6 +10,20 @@ verify the result with minimal vision round trips.
 
 ## Features
 
+- Per-agent headless virtual KDE sessions through `skill/scripts/vsession.py`.
+  Virtual sessions are the default for agent-launched GUI work: each OpenCode
+  session can start its own headless `kwin_wayland --virtual --xwayland`
+  session with a private runtime directory, private D-Bus, private AT-SPI bus
+  and private XDG config/cache/state/data directories, launch its apps with
+  `vsession.py run -- ...`, and stop scratch sessions with `vsession.py stop`.
+  Kit helpers target the current session's live virtual session
+  automatically; the real desktop is explicit opt-in with
+  `COMPUTER_USE_TARGET=real`. There is no auto-start and stale/failed state
+  fails closed instead of falling back to the real desktop. A virtual session
+  has no Plasma shell, panel, tray, portals, clipboard, audio or notification
+  sharing; its shared home/filesystem is not a security sandbox. Lifecycle
+  commands are `start`, `status`, `list`, `env`, `run` and `stop` with
+  lock-serialized idempotent state and verified ownership/marker cleanup.
 - Visible per-session labeled overlay indicator: a click-through layer-shell
   soft colored halo, thin ownership ring and compact label pill showing the
   agent name and OpenCode session title, with no duplicate arrow. Each session
@@ -118,15 +132,26 @@ verify the result with minimal vision round trips.
   KWin fake-input shared-pointer path as primary mouse input for `ui.py`
   clicks, scrolls and drags. The optional `--x11-silent` click path uses an
   X11 hit-test and falls back to the shared pointer when no X11 window is hit.
-- Automatic session environment discovery: Python entry points fill missing
+- Automatic session environment and target resolution: Python entry points
+  resolve `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`), then the
+  `COMPUTER_USE_VIRTUAL_SESSION` marker, then a live virtual session for the
+  current session, then the real desktop. Real fallback fills missing
   `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
   `XAUTHORITY` and `XDG_CURRENT_DESKTOP` from the same-UID `plasmashell`
   process environment without overriding existing values.
-- Keyboard input through `ukey.py` using `/dev/uinput`: full key names and
-  modifiers via combos, plus `ukey.py type TEXT` for US-ASCII text with
-  automatic KDE layout detection that switches to English (US) and leaves it
-  active by default (`--restore-layout` restores the previous layout).
-- Environment self-check through `doctor.py`.
+  `COMPUTER_USE_TARGET=real` replaces injected virtual display/runtime/D-Bus
+  and private XDG values with real desktop values and removes the marker.
+  Virtual click/shot/OCR state is namespaced by the marker so it never
+  overwrites real-session state.
+- Keyboard input through `ukey.py`: full key names and modifiers via combos,
+  plus `ukey.py type TEXT` for US-ASCII text. Real mode uses a short-lived
+  `/dev/uinput` keyboard and switches KDE layout to English (US) by default
+  (`--restore-layout` restores the previous layout). Virtual mode sends keys
+  through `kwinpointer keys` using KWin fake-input on the virtual display with
+  its US layout, reports `restored=False`, and never opens `/dev/uinput` or
+  calls the real `org.kde.keyboard` layout service.
+- Environment self-check through `doctor.py`, including a `session_target`
+  line that reports whether it resolved a virtual session or the real target.
 
 ## Tested environment
 
@@ -163,7 +188,10 @@ Runtime dependencies:
 - Optional PyGObject AT-SPI support for `ax.py` and `ui.py find`
 - ImageMagick `import` for X11 window capture fallback
 - `wayland-info`, `gdbus` and a session D-Bus environment for `doctor.py`
-- `/dev/uinput` write access for `ukey.py` (optional)
+- `kwin_wayland --virtual`, `dbus-daemon` and the AT-SPI bus launcher for
+  virtual sessions
+- `/dev/uinput` write access for real-mode `ukey.py` (optional; not used in
+  virtual sessions)
 - Bundled `skill/vendor/tesseract/` runtime; the system supplies `libc`,
   `libstdc++`, `libm`, `libgcc_s`, `libcurl.so.4` and `libleptonica.so.6`
 - A system `tesseract` on `PATH` is an optional fallback when the bundled
@@ -195,6 +223,17 @@ Run commands from `skill/scripts/` or prefix them with that path. Use a
 scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 
 ```sh
+# Per-agent virtual session (default for agent-launched GUI work)
+./vsession.py start
+./vsession.py status
+./vsession.py list
+./vsession.py env
+./vsession.py run -- xmessage "hello"
+./vsession.py stop
+
+# Real desktop is explicit opt-in (user request only)
+COMPUTER_USE_TARGET=real ./ui.py shot
+
 # High-level workflow: capture, map pixels, click, capture diff
 ./ui.py shot
 ./ui.py map
@@ -272,6 +311,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
     |   |-- ax.py
     |   |-- ocr.py
     |   |-- doctor.py
+    |   |-- vsession.py
+    |   |-- vsession_lib.py
     |   |-- xwin.c
     |   |-- kwinpointer.c
     |   |-- ukey.py
@@ -400,16 +441,39 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `click`.
 - `skill/scripts/ocr.py`: OCR helper wrapping the bundled Tesseract runtime
   with `image`, `find` and `--version`. When `--image` is omitted, `find`
-  resolves `COMPUTER_USE_IMAGE`, then the current `OPENCODE_SESSION_ID`
-  `last-ui-<hash>.json` shot path if it exists, then the newest `.jpg`/`.png`
+  resolves `COMPUTER_USE_IMAGE`, then the current session's
+  `last-ui-<hash>.json` shot path (`OPENCODE_SESSION_ID`, or
+  `default-session` when unset) if it exists, then the newest `.jpg`/`.png`
   directly under `/tmp/opencode/computer-use/`; otherwise it exits with an
   actionable error.
 - `skill/scripts/doctor.py`: environment self-check that reports `PASS`,
-  `WARN` and `FAIL` lines and exits nonzero on failures.
+  `WARN` and `FAIL` lines and exits nonzero on failures. It resolves the
+  target through `session_env.py` and first emits `PASS session_target:
+  target=virtual session=<id> state_dir=<path>` when the virtual marker is set
+  or `PASS session_target: target=real` otherwise; `vsession.py` is required.
+- `skill/scripts/vsession.py`: standard-library virtual session lifecycle
+  manager (`start`, `status`, `list`, `env`, `run`, `stop`, internal
+  `_bootstrap`). State lives under
+  `/tmp/opencode/computer-use/vsessions/<safe>-<digest8>/` (mode 0700) with
+  `session.json`, `env.json` (mode 0600), private `run/`, `config/`, `cache/`,
+  `state/`, `data/` and `logs/`; the exported `XDG_RUNTIME_DIR` is a short
+  `/tmp/opencode/v<digest8>` symlink to that session's `run/` directory so
+  socket paths stay within the Unix socket path limit; per-session locks live
+  separately under `.locks/`. Starts private `dbus-daemon` and headless
+  `kwin_wayland --virtual --xwayland`, merges bootstrap display values into
+  `env.json`, validates readiness, and stops only verified owned/recorded and
+  exact `COMPUTER_USE_VIRTUAL_SESSION` marker processes. `start` is idempotent
+  and reuses live sessions; `status` exits 0 only when live; `env` and `run`
+  require a live session; `stop` is idempotent. There is no auto-start and
+  stale/failed state fails closed.
+- `skill/scripts/vsession_lib.py`: shared virtual-session state names, session
+  key/directory/lock helpers, `/proc` ownership and exact marker checks,
+  status/stale classification and `env.json` loading.
 - `skill/scripts/xwin.c`: X11 window metadata, hit-testing, activation and
   silent window-local clicks/keys.
 - `skill/scripts/kwinpointer.c`: KDE fake-input helper to inspect, move,
-  click, wheel-scroll and drag the shared system pointer. `kwinpointer pos`
+  click, wheel-scroll and drag the shared system pointer, plus batched keyboard
+  input. `kwinpointer pos`
   uses XQueryPointer and can be stale over native Wayland surfaces; pointer
   moves, clicks, scrolls, drags and the overlay indicator still work. Scroll
   takes wheel notches; each notch sends 10 axis units on horizontal/vertical
@@ -419,12 +483,22 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   [--ready]` moves the pointer from an explicit start to an end with the same
   smoothstep curve as drag, optionally printing and flushing `ready`
   immediately before motion; the existing `move` command is unchanged.
-- `skill/scripts/session_env.py`: scans same-UID `/proc/*/environ` for
-  `plasmashell` and fills missing KDE session variables in Python entry points
-  without overriding existing values.
-- `skill/scripts/ukey.py`: short-lived `/dev/uinput` virtual keyboard helper
-  for key combos and US-ASCII text typing; `type` switches to US and leaves it
-  active by default, with `--restore-layout` to restore the previous layout.
+  `keys [--delay MS] COMBO...` sends batched fake-input keyboard presses and
+  releases on the current `WAYLAND_DISPLAY`; each combo is `+`-joined positive
+  Linux evdev key codes and `--delay MS` waits between combos.
+- `skill/scripts/session_env.py`: resolves the target at Python entry points
+  with precedence `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`),
+  the virtual marker, auto live virtual session, then real-desktop fallback.
+  Real fallback scans same-UID `/proc/*/environ` for `plasmashell` and fills
+  missing KDE session variables without overriding existing values; real
+  target removes virtual marker/values and private XDG overrides. It also
+  provides state namespace helpers for `ui.py`, `shot.py` and `ocr.py`.
+- `skill/scripts/ukey.py`: keyboard helper for key combos and US-ASCII text
+  typing. Real mode uses a short-lived `/dev/uinput` virtual keyboard and
+  switches to US layout by default (`--restore-layout` restores it). Virtual
+  mode sends batches through `kwinpointer keys` on the virtual display with
+  the virtual US layout, reports `restored=False`, and never uses `/dev/uinput`
+  or the real `org.kde.keyboard` service.
 - `skill/scripts/fake-input.xml` and
   `skill/scripts/wlr-layer-shell-unstable-v1.xml`: protocol definitions with
   their checked-in generated C/H protocol bindings.
@@ -437,12 +511,30 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 
 ## Safety and limitations
 
+- **Virtual sessions are the default for agent-launched GUI work.** Start or
+  verify the current session's virtual session with `vsession.py start` and
+  launch apps with `vsession.py run -- ...`; touch the user's real desktop only
+  when the user explicitly asks about their screen, an already-running real
+  window or another real-session action, using `COMPUTER_USE_TARGET=real` on
+  that command. Never move the real pointer or type into real windows by
+  default. Helpers never auto-start a virtual session, and stale/failed/dead
+  state fails closed with state and log paths rather than falling back to the
+  real desktop. Stop your own scratch sessions with `vsession.py stop`; `list`
+  only finds your own leftovers, and `stop` verifies ownership and the exact
+  `COMPUTER_USE_VIRTUAL_SESSION` marker before signalling. Never touch another
+  session's state, sockets or processes. A virtual session has no Plasma
+  shell/panel/tray/kded/portals/notifications and no clipboard, audio or
+  notification sharing with the real desktop or other virtual sessions; its
+  home directory and filesystem are shared, so it is not a security sandbox.
+  The isolated Wine/Proton prefix rule under `/tmp/opencode/` and the
+  no-Steam/no-real-game rules are unchanged.
 - **Wayland security model.** Wayland clients cannot globally capture or
   inject input. This toolkit relies on KWin ScreenShot2 over D-Bus for desktop
   capture, the layer-shell protocol for the overlay, KWin fake input for the
   shared pointer, XWayland/X11 for X11 window controls, AT-SPI where apps
-  expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
-  synthetic events.
+  expose it and uinput for real-mode keyboard combos (KWin fake-input keyboard
+  via `kwinpointer keys` for virtual sessions). Native Wayland apps may ignore
+  X11 synthetic events.
 - **Real pointer is primary; indicator only; no automatic restore.** The
   overlay indicator draws a soft halo, thin colored ring and label with action
   dynamics and never draws a second arrow or moves the shared system pointer;
@@ -486,11 +578,20 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   automatically restore pointer position or keyboard layout; after scratch
   tests, capture the user's original pointer and layout beforehand and restore
   them manually during cleanup.
-- **Session environment discovery.** Python entry points (`ui.py`, `shot.py`,
-  `look.py`, `cursorctl.py`, `doctor.py`, `ax.py`, `ukey.py`) fill missing
-  display/session variables from the same-UID `plasmashell` environment at
-  `main()` start; existing values win and no `plasmashell` is a no-op. Directly
-  executed C helpers still need the environment in their parent shell.
+- **Session environment and target resolution.** Python entry points (`ui.py`,
+  `shot.py`, `look.py`, `cursorctl.py`, `doctor.py`, `ax.py`, `ukey.py`,
+  `ocr.py`) resolve the target at `main()` start; `vsession.py` manages
+  session state directly rather than through `session_env.py`. Precedence:
+  explicit `COMPUTER_USE_TARGET` (`auto` default, `real`, `virtual`), then the
+  `COMPUTER_USE_VIRTUAL_SESSION` marker, then a live virtual session for the
+  current session, then real-desktop fallback. `COMPUTER_USE_TARGET=real`
+  replaces injected virtual values with the real desktop and removes the
+  marker; stale/failed/dead virtual state fails closed. In real fallback,
+  missing display/session variables come from the same-UID `plasmashell`
+  environment without overriding existing values, and no `plasmashell` is a
+  no-op. Directly executed C helpers still need the environment in their
+  parent shell, for example through `vsession.py run` or `vsession.py env`.
+  Virtual and real click/shot/OCR state are namespaced by the marker.
 - **X11 GTK4 limitation.** GTK4 X11 apps (for example zenity 4.x with
   `GDK_BACKEND=x11`) use XI2 and ignore core synthetic `XSendEvent` button
   events from `xwin click`. Use AT-SPI (`ui.py find` or `ax.py`), the
@@ -527,14 +628,17 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   understanding. OCR boxes are in source-image pixels; convert with the
   printed mapping unless using the last `ui.py shot` image with
   `ui.py click-pixel`. When `--image` is omitted, `ocr.py find` resolves
-  `COMPUTER_USE_IMAGE`, then the current `OPENCODE_SESSION_ID` last
-  `ui.py shot` state path if that file exists, then the newest `.jpg`/`.png`
+  `COMPUTER_USE_IMAGE`, then the current session's (`OPENCODE_SESSION_ID`
+  or `default-session` when unset) last `ui.py shot` state path if that
+  file exists, then the newest `.jpg`/`.png`
   under `/tmp/opencode/computer-use/`; if nothing exists it tells you to pass
   `--image PATH`, set `COMPUTER_USE_IMAGE`, or run `ui.py shot` first. The
   bundled Tesseract is a Linux x86_64 Fedora build with PATH fallback.
-- **uinput permissions.** `ukey.py` needs write access to `/dev/uinput`.
-  Keys go to the currently focused window, so activate the intended window
-  first and verify focus with a screenshot.
+- **uinput permissions.** Real-mode `ukey.py` needs write access to
+  `/dev/uinput`. Virtual-mode `ukey.py` uses `kwinpointer keys` on the virtual
+  display and does not open `/dev/uinput`. Real-mode keys go to the currently
+  focused window, so activate the intended window first and verify focus with
+  a screenshot.
 - **Post-action diffs do not move action state.** `ui.py` prints
   `click-state=unchanged` after post-click, scroll, drag and move diffs; the
   pixel-mapped commands still map against the last explicit `ui.py shot` or
@@ -551,12 +655,15 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   overlay afterward; an already hidden or idle-hidden overlay stays hidden and
   socket errors never fail the capture. `hide`/`quit` cancel the highlight.
   Use `--show-overlay` when testing the overlay or highlight itself.
-- **Keyboard layout during typing.** `ukey.py type` queries
+- **Keyboard layout during typing.** On the real desktop `ukey.py type` queries
   `org.kde.keyboard`, switches to the configured English (US) layout when
   needed and leaves it active by default; `--restore-layout` restores the
   previous layout in a `finally` block. Non-ASCII text is rejected.
   `--no-layout-switch` refuses non-US layouts instead of sending wrong
   characters. Combo mode still sends physical keycodes into the active layout.
+  In a virtual session the virtual compositor's US layout is used via
+  `kwinpointer keys`; `--no-layout-switch` and `--restore-layout` are accepted
+  with `restored=False` and the real layout service is never touched.
 
 ## Development checks
 

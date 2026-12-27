@@ -166,7 +166,8 @@ class LookWrapperTests(unittest.TestCase):
                 self.assertIs(getattr(look, name), getattr(shot, name))
 
     def test_wrapper_delegates_cli_to_shot_main(self):
-        with mock.patch.object(shot, "cmd_desktop") as cmd_desktop:
+        with mock.patch.object(shot, "ensure_session_env"), \
+                mock.patch.object(shot, "cmd_desktop") as cmd_desktop:
             look.main(["desktop", "--json"])
         cmd_desktop.assert_called_once()
         self.assertEqual(cmd_desktop.call_args[0][0].json, True)
