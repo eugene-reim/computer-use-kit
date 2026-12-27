@@ -27,10 +27,11 @@ verify the result with minimal vision round trips.
   only `ui.py` real-pointer actions send internal move/click/scroll/drag
   commands directly to the daemon socket; manual indicator movement or click is
   not exposed on the `cursorctl.py` CLI.
-- `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
-  `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `move-pixel`,
-  `move-at`, `find`, `windows` and `active`. It maps image pixels to root
-  coordinates, keeps per-session state and uses the real shared pointer via
+- `ui.py` high-level workflow: `shot`, `map`, `click-map`, `click-pixel`,
+  `click-at`, `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`,
+  `move-pixel`, `move-at`, `find`, `windows` and `active`. It maps image
+  pixels to root coordinates, keeps per-session state and uses the real shared
+  pointer via
   `kwinpointer` for clicks, scrolls, drags and moves by default, leaving the
   pointer at the action endpoint and moving the overlay indicator there
   without hiding it or restoring the pointer. Clicks and scrolls keep their
@@ -71,6 +72,15 @@ verify the result with minimal vision round trips.
   keep the target topmost with a fresh shot or use `--x11-silent` for X11
   window-targeted clicks. Post-action diff images are verification-only and
   do not replace the explicit shot coordinate state.
+- Element map through `ui.py map` and `ui.py click-map N`: builds a numbered
+  element map from the last shot state without taking a screenshot or
+  modifying the state file, combining actionable AT-SPI elements, OCR text
+  lines and simple Pillow-only CV regions. Writes an annotated PNG and map
+  JSON under `/tmp/opencode/computer-use/maps/` (`map-<hash>.png` and
+  `last-map-<hash>.json`) and prints a summary line, numbered element lines
+  and the `mapping=...` line (`--json` for the map document). `click-map N`
+  clicks an element center through the normal click-pixel pipeline and refuses
+  missing or stale maps with a clear error.
 - Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
   external compositor screenshot tool. Default desktop capture uses the
@@ -164,6 +174,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ```sh
 # High-level workflow: capture, map pixels, click, capture diff
 ./ui.py shot
+./ui.py map
+./ui.py click-map 3
+./ui.py map --app zenity --limit 40 --json
+./ui.py click-map 3 --double --no-shot
 ./ui.py click-pixel 300 160
 ./ui.py click-at 900 500 --x11-silent --no-shot
 ./ui.py scroll-pixel 300 160 --dy 3
@@ -224,6 +238,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
     |-- scripts/
     |   |-- build.sh
     |   |-- ui.py
+    |   |-- element_map.py
     |   |-- shot.py
     |   |-- look.py
     |   |-- cursorctl.py
@@ -273,6 +288,17 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   wheel notches (positive down/right, negative up/left); drag defaults to
   350 ms and accepts `--ms` from 0 to 600000 inclusive. Output prints
   `method=shared-pointer ... pointer_left=x,y` for shared-pointer actions.
+  `map` builds an element map from the last shot state without taking a
+  screenshot or changing state, writing the annotated PNG and map JSON under
+  `/tmp/opencode/computer-use/maps/` (`--out` overrides only the PNG); the
+  `maps/` subdirectory keeps `ocr.py`'s newest-image fallback from picking the
+  annotated overlay. `click-map N` clicks element N center through the
+  click-pixel pipeline and refuses missing or stale maps.
+- `skill/scripts/element_map.py`: pure element-map module using only the
+  standard library and Pillow. Parses AT-SPI and OCR elements, runs the simple
+  edge-based CV candidate pass, merges, deduplicates and orders elements,
+  draws the numbered overlay, formats map text/JSON and snapshots/matches shot
+  state.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
