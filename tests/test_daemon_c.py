@@ -1090,6 +1090,121 @@ static void test_capture_aborts_on_shutdown(void) {
     close(sv[1]);
 }
 
+static void command_reply(const char *cmd, char *out, size_t outsz) {
+    int sv[2];
+    out[0] = '\0';
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
+        fprintf(stderr, "FAIL: command socketpair: %s\n", strerror(errno));
+        failures++;
+        return;
+    }
+    char line[256];
+    snprintf(line, sizeof(line), "%s", cmd);
+    handle_command(sv[0], line);
+    close(sv[0]);
+    sv[0] = -1;
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = read(sv[1], out + total, outsz - 1 - total);
+        if (n > 0) {
+            total += (size_t)n;
+            if (total >= outsz - 1) break;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    out[total] = '\0';
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_overlay_dynamics(void) {
+    CHECK(OVERLAY_W == 320, "overlay width 320");
+    CHECK(OVERLAY_H == 88, "overlay height 88");
+    CHECK(INDICATOR_X == 44, "indicator tip x 44");
+    CHECK(INDICATOR_Y == 44, "indicator tip y 44");
+    CHECK(BUFFER_SCALE == 2, "buffer scale 2");
+
+    char resp[160];
+    click_active = 0;
+    click_kind = 0;
+    hidden = 0;
+    command_reply("click", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok click\n") == 0, "click no-arg replies ok");
+    CHECK(click_active == 1 && click_kind == 0,
+          "click no-arg defaults to left kind");
+
+    command_reply("click right", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok click\n") == 0, "click right replies ok");
+    CHECK(click_active == 1 && click_kind == 1, "click right kind");
+    command_reply("click middle", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok click\n") == 0, "click middle replies ok");
+    CHECK(click_active == 1 && click_kind == 2, "click middle kind");
+
+    click_active = 0;
+    command_reply("click bogus", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "click bogus rejected");
+    CHECK(click_active == 0, "click bogus has no effect");
+
+    double lr = 0, lg = 0, lb = 0;
+    double rr = 0, rg = 0, rb = 0;
+    double mr = 0, mg = 0, mb = 0;
+    click_effect_color(0, &lr, &lg, &lb);
+    click_effect_color(1, &rr, &rg, &rb);
+    click_effect_color(2, &mr, &mg, &mb);
+    CHECK(fabs(lr - color_r) < 1e-9 && fabs(lg - color_g) < 1e-9 &&
+          fabs(lb - color_b) < 1e-9, "left click uses session color");
+    CHECK(rr > rg && rg > rb, "right click amber");
+    CHECK(mb > mr && mg > mr, "middle click cyan");
+
+    scroll_active = 0;
+    command_reply("scroll 2 0", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok scroll\n") == 0, "scroll down replies ok");
+    CHECK(scroll_active == 1, "scroll effect active");
+    CHECK(fabs(scroll_dir_x) < 1e-9 && fabs(scroll_dir_y - 1.0) < 1e-9,
+          "positive dy scrolls down");
+    command_reply("scroll 0 3", resp, sizeof(resp));
+    CHECK(fabs(scroll_dir_x - 1.0) < 1e-9 &&
+          fabs(scroll_dir_y) < 1e-9, "positive dx scrolls right");
+    command_reply("scroll 3 4", resp, sizeof(resp));
+    CHECK(fabs(scroll_dir_x - 0.8) < 1e-9 &&
+          fabs(scroll_dir_y - 0.6) < 1e-9, "diagonal scroll normalized");
+    scroll_active = 0;
+    command_reply("scroll 0 0", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "zero scroll rejected");
+    CHECK(scroll_active == 0, "zero scroll has no effect");
+    command_reply("scroll 2", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "scroll needs dx");
+
+    drag_active = 0;
+    click_active = 0;
+    command_reply("drag-start", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok drag-start\n") == 0, "drag-start replies ok");
+    CHECK(drag_active == 1, "drag visual state active");
+    command_reply("drag-end", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok drag-end\n") == 0, "drag-end replies ok");
+    CHECK(drag_active == 0, "drag visual state cleared");
+    CHECK(click_active == 1 && click_kind == 0, "drag-end final pulse");
+
+    trail_reset();
+    drag_active = 0;
+    trail_push(10, 10, 1000);
+    trail_push(20, 10, 1016);
+    trail_push(30, 10, 1032);
+    CHECK(trail_count == 3, "trail records recent points");
+    CHECK(trail_prune(1040) == 3, "fresh trail points kept");
+    CHECK(trail_prune(1032 + TRAIL_MS) == 0, "trail expires after ttl");
+    trail_reset();
+    for (int i = 0; i < TRAIL_MAX + 20; i++) {
+        trail_push((double)i, 5.0, 2000 + (uint64_t)i * 10);
+    }
+    CHECK(trail_count == TRAIL_MAX, "trail bounded");
+    CHECK(trail[trail_count - 1].x == (double)(TRAIL_MAX + 19),
+          "trail keeps newest point");
+    trail_reset();
+}
+
 int main(void) {
     setenv("DBUS_SESSION_BUS_ADDRESS",
            "unix:path=/tmp/opencode/no-such-session-bus", 1);
@@ -1103,6 +1218,8 @@ int main(void) {
     g_cond_init(&fake_cond);
     g_atomic_int_set(&shutdown_flag, 0);
     test_metadata();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_overlay_dynamics();
     g_atomic_int_set(&shutdown_flag, 0);
     test_worker_nonblocking();
     g_atomic_int_set(&shutdown_flag, 0);

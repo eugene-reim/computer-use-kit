@@ -11,20 +11,29 @@ verify the result with minimal vision round trips.
 ## Features
 
 - Visible per-session labeled overlay indicator: a click-through layer-shell
-  ownership ring and pill showing the agent name and OpenCode session title,
-  with no duplicate arrow. Each session gets its own colored indicator, Unix
-  socket and daemon state.
+  soft colored halo, thin ownership ring and compact label pill showing the
+  agent name and OpenCode session title, with no duplicate arrow. Each session
+  gets its own colored indicator, Unix socket and daemon state. User-facing
+  dynamics show a fading movement trail, button-specific click rings (left,
+  right, middle), directional scroll chevrons and a dashed drag state with a
+  final pulse. Screenshots hide the overlay by default, so these effects are
+  user-facing feedback only.
 - `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
   `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `find`, `windows` and
   `active`. It maps image pixels to root coordinates, keeps per-session state
   and uses the real shared pointer via `kwinpointer` for clicks, scrolls and
   drags by default, leaving the pointer at the action endpoint and moving the
   overlay indicator there without hiding it or restoring the pointer.
-  `--x11-silent` selects the optional X11 hit-test/`xwin click` path. With a
-  window source, shared-pointer clicks use mapped root coordinates and hit
-  topmost content; keep the target topmost with a fresh shot or use
-  `--x11-silent` for X11 window-targeted clicks. Post-action diff images are
-  verification-only and do not replace the explicit shot coordinate state.
+  Clicks pass the actual button kind to the overlay pulse; scrolls move the
+  indicator and play directional chevrons; drags run `kwinpointer drag` in
+  the background while the overlay animates from start to end in drag state,
+  then finish with a pulse. Overlay updates are best-effort and warn instead
+  of failing an action that already moved the pointer. `--x11-silent` selects
+  the optional X11 hit-test/`xwin click` path. With a window source,
+  shared-pointer clicks use mapped root coordinates and hit topmost content;
+  keep the target topmost with a fresh shot or use `--x11-silent` for X11
+  window-targeted clicks. Post-action diff images are verification-only and
+  do not replace the explicit shot coordinate state.
 - Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
   external compositor screenshot tool. Default desktop capture uses the
@@ -151,9 +160,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./ocr.py find "Save"
 ./ocr.py find "Save" --image /path/printed/by/look-or-ui.jpg
 
-# Overlay ownership indicator control
+# Overlay indicator control
 ./cursorctl.py status
 ./cursorctl.py move 1200 700 160
+./cursorctl.py click right
+./cursorctl.py scroll 2 0
+./cursorctl.py drag-start
+./cursorctl.py drag-end
 ./cursorctl.py clickat 0x2e0000c 105 12 140
 ./cursorctl.py quit
 
@@ -225,12 +238,18 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   helpers from `shot.py` and delegates its CLI to `shot.main()` for existing
   `ui.py`, `doctor.py` and documented commands.
 - `skill/scripts/cursorctl.py`: client for the per-session overlay indicator
-  daemon. Commands include `status`, `show`, `hide`, `move`, `click`,
-  `clickat`, `label` and `quit`; commands position the ownership indicator.
-- `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Draws a
-  thin colored ownership ring with dark outline and a label pill (no second
-  arrow) plus a click pulse. It also handles the `capture` command with Gio
-  D-Bus KWin ScreenShot2 and `hide-caller-windows=true`. `build.sh` links
+  daemon. Commands include `status`, `show`, `hide`, `move`,
+  `click [left|right|middle]`, `clickat`, `scroll DY [DX]`, `drag-start`,
+  `drag-end`, `label` and `quit`; commands position the indicator and trigger
+  its action dynamics.
+- `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
+  320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
+  soft radial halo plus a thin colored ring and compact dark label pill (no
+  second arrow). It animates a fading tapered movement trail,
+  button-specific click rings (left session color, right amber, middle cyan),
+  directional scroll chevrons, and a dashed/bracketed drag state with a
+  stronger trail and final pulse. It also handles the `capture` command with
+  Gio D-Bus KWin ScreenShot2 and `hide-caller-windows=true`. `build.sh` links
   `gio-2.0` and compiles it to `skill/scripts/xwaylandvideobridge`. The binary
   must keep that basename; see safety notes.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper with `apps`, `list` and
@@ -278,8 +297,9 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
   synthetic events.
 - **Real pointer is primary; no automatic restore.** The separate overlay
-  indicator draws a colored ownership ring and label and never draws a second
-  arrow or moves the shared system pointer. `ui.py` click, scroll and drag use
+  indicator draws a soft halo, thin colored ring and label with action
+  dynamics and never draws a second arrow or moves the shared system pointer;
+  screenshots still exclude it by default. `ui.py` click, scroll and drag use
   the real shared pointer through KWin fake input, leave it at the action
   endpoint, and move the overlay indicator there without hiding the overlay or
   restoring the pointer; output prints `pointer_left=x,y`. `--x11-silent` is an

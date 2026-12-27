@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """Control the separate click-through agent overlay indicator.
 
-The overlay is a compact colored ownership ring centered on the pointer or
-indicator point plus a dark label pill showing the agent name and the OpenCode
-session title (or an explicit label override). It draws no second arrow and
-never moves the shared system pointer.
+The overlay draws a soft colored halo with a thin ownership ring around the
+pointer point plus a compact dark label pill showing the agent name and the
+OpenCode session title (or an explicit label override). It also shows
+user-facing action dynamics: a fading movement trail, per-button click rings
+(left, right, middle), directional scroll chevrons, and a dashed drag state with
+a final pulse. It draws no second arrow and never moves the shared system
+pointer. Screenshots hide the overlay by default, so these effects are
+user-facing feedback only.
 
 Usage:
   cursorctl.py status
   cursorctl.py show
   cursorctl.py hide
   cursorctl.py move X Y [ms]
-  cursorctl.py click
+  cursorctl.py click [left|right|middle]
   cursorctl.py clickat XID LX LY [ms]
+  cursorctl.py scroll DY [DX]
+  cursorctl.py drag-start
+  cursorctl.py drag-end
   cursorctl.py label TEXT
   cursorctl.py quit
   [--session ID] [--agent NAME] [--label TEXT] [--idle SECONDS]
@@ -30,6 +37,7 @@ import argparse
 import colorsys
 import ctypes
 import hashlib
+import math
 import os
 import re
 import socket
@@ -258,10 +266,45 @@ def cmd_move(args, session, agent, color, sock):
     print("move %s %s ms=%d" % (args.x, args.y, ms))
 
 
+def number_text(value):
+    value = float(value)
+    if value.is_integer():
+        return str(int(value))
+    return "%g" % value
+
+
 def cmd_click(args, session, agent, color, sock):
     ensure_for(args, session, agent, color, sock)
-    check_ok(send_cmd(sock, "click"))
-    print("click")
+    kind = getattr(args, "kind", None)
+    cmd = "click" if not kind else "click %s" % kind
+    check_ok(send_cmd(sock, cmd))
+    print(cmd)
+
+
+def cmd_scroll(args, session, agent, color, sock):
+    dy = float(args.dy)
+    dx = float(getattr(args, "dx", 0.0))
+    if not math.isfinite(dy) or not math.isfinite(dx):
+        raise CursorError("scroll deltas must be finite numbers")
+    if dy == 0.0 and dx == 0.0:
+        raise CursorError("scroll requires a nonzero DY or DX")
+    dy_text = number_text(dy)
+    dx_text = number_text(dx)
+    ensure_for(args, session, agent, color, sock)
+    check_ok(send_cmd(sock, "scroll %s %s" % (dy_text, dx_text)))
+    print("scroll dy=%s dx=%s" % (dy_text, dx_text))
+
+
+def cmd_drag_start(args, session, agent, color, sock):
+    ensure_for(args, session, agent, color, sock)
+    check_ok(send_cmd(sock, "drag-start"))
+    print("drag-start")
+
+
+def cmd_drag_end(args, session, agent, color, sock):
+    ensure_for(args, session, agent, color, sock)
+    check_ok(send_cmd(sock, "drag-end"))
+    print("drag-end")
 
 
 def cmd_label(args, session, agent, color, sock):
@@ -403,12 +446,22 @@ def main():
     p.add_argument("ms", nargs="?", type=int, default=DEFAULT_MOVE_MS)
     p = sub.add_parser("click")
     add_common(p)
+    p.add_argument("kind", nargs="?", default=None,
+                   choices=("left", "right", "middle"))
     p = sub.add_parser("clickat")
     add_common(p)
     p.add_argument("xid")
     p.add_argument("lx", type=int)
     p.add_argument("ly", type=int)
     p.add_argument("ms", nargs="?", type=int, default=DEFAULT_MOVE_MS)
+    p = sub.add_parser("scroll")
+    add_common(p)
+    p.add_argument("dy", type=float)
+    p.add_argument("dx", nargs="?", type=float, default=0.0)
+    p = sub.add_parser("drag-start")
+    add_common(p)
+    p = sub.add_parser("drag-end")
+    add_common(p)
     p = sub.add_parser("label")
     add_common(p)
     p.add_argument("text")
@@ -457,6 +510,9 @@ def main():
         "move": cmd_move,
         "click": cmd_click,
         "clickat": cmd_clickat,
+        "scroll": cmd_scroll,
+        "drag-start": cmd_drag_start,
+        "drag-end": cmd_drag_end,
         "label": cmd_label,
         "quit": cmd_quit,
     }

@@ -16,6 +16,11 @@ Commands:
   ui.py windows
   ui.py active
 All commands accept --session ID before or after the command.
+
+Overlay indicator effects are user-facing feedback only: clicks play
+button-specific pulses, scrolls play directional chevrons, drags animate the
+dashed drag state alongside the background kwinpointer process, and moving
+leaves a fading trail. Screenshots exclude the overlay by default.
 """
 import argparse
 import hashlib
@@ -206,18 +211,37 @@ def cursorctl(session, *args, timeout=15, check=True):
                timeout=timeout, check=check)
 
 
-def overlay_move_pulse(session, x, y):
-    cursorctl(session, "move", str(int(x)), str(int(y)), "120")
-    cursorctl(session, "click")
+def _warn_overlay(overlay_error):
+    print("ui.py: warning: overlay update failed: %s" % overlay_error,
+          file=sys.stderr)
 
 
-def _shared_pointer_action(session, endpoint_x, endpoint_y, action):
-    action()
+def _overlay_best_effort(fn):
     try:
-        overlay_move_pulse(session, endpoint_x, endpoint_y)
+        fn()
     except UIError as overlay_error:
-        print("ui.py: warning: overlay update failed: %s" % overlay_error,
-              file=sys.stderr)
+        _warn_overlay(overlay_error)
+
+
+def overlay_move_pulse(session, x, y, kind=None):
+    cursorctl(session, "move", str(int(x)), str(int(y)), "120")
+    if kind is None:
+        cursorctl(session, "click")
+    else:
+        cursorctl(session, "click", kind)
+
+
+def overlay_scroll(session, x, y, dy, dx):
+    cursorctl(session, "move", str(int(x)), str(int(y)), "120")
+    cursorctl(session, "scroll", number_text(dy), number_text(dx))
+
+
+def _shared_pointer_action(session, endpoint_x, endpoint_y, action,
+                           overlay=None):
+    action()
+    if overlay is None:
+        overlay = lambda: overlay_move_pulse(session, endpoint_x, endpoint_y)
+    _overlay_best_effort(overlay)
 
 
 def number_text(value):
@@ -257,7 +281,9 @@ def shared_pointer_click(session, x, y, button, count):
         else:
             run([KWINPOINTER, "click", str(code)], timeout=10)
 
-    _shared_pointer_action(session, x, y, action)
+    _shared_pointer_action(
+        session, x, y, action,
+        lambda: overlay_move_pulse(session, x, y, button))
 
 
 def shared_pointer_scroll(session, x, y, dy, dx):
@@ -270,18 +296,78 @@ def shared_pointer_scroll(session, x, y, dy, dx):
         run([KWINPOINTER, "scroll", number_text(dy), number_text(dx)],
             timeout=10)
 
-    _shared_pointer_action(session, x, y, action)
+    _shared_pointer_action(
+        session, x, y, action,
+        lambda: overlay_scroll(session, x, y, dy, dx))
+
+
+def _wait_drag_process(proc, ms):
+    timeout = max(10.0, ms / 1000.0 + 10.0)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        raise UIError("timeout after %ss: kwinpointer" % timeout)
+    except OSError as e:
+        raise UIError("cannot run kwinpointer: %s" % e)
+    if proc.returncode != 0:
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        msg = (err or out or "").strip() or ("exit %d" % proc.returncode)
+        raise UIError("kwinpointer failed: %s" % msg)
 
 
 def shared_pointer_drag(session, x1, y1, x2, y2, ms):
     ms = check_drag_ms(ms)
-
-    def action():
-        run([KWINPOINTER, "drag", str(int(x1)), str(int(y1)),
-             str(int(x2)), str(int(y2)), str(ms)],
-            timeout=max(10, int(ms / 1000.0) + 10))
-
-    _shared_pointer_action(session, x2, y2, action)
+    cmd = [
+        str(KWINPOINTER), "drag", str(int(x1)), str(int(y1)),
+        str(int(x2)), str(int(y2)), str(ms),
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        raise UIError("cannot run kwinpointer: %s" % e)
+    overlay_started = False
+    try:
+        try:
+            cursorctl(session, "move", str(int(x1)), str(int(y1)), "0")
+            cursorctl(session, "drag-start")
+            overlay_started = True
+        except UIError as overlay_error:
+            _warn_overlay(overlay_error)
+        if overlay_started:
+            try:
+                cursorctl(session, "move", str(int(x2)), str(int(y2)),
+                          str(ms))
+            except UIError as overlay_error:
+                _warn_overlay(overlay_error)
+        _wait_drag_process(proc, ms)
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+        raise
+    if overlay_started:
+        try:
+            cursorctl(session, "drag-end")
+        except UIError as overlay_error:
+            _warn_overlay(overlay_error)
 
 
 def hittest(x, y):
@@ -392,7 +478,8 @@ def do_shot_after(args):
 
 
 def _x11_window_click(session, xid, lx, ly, sx, sy, button, count):
-    overlay_move_pulse(session, sx, sy)
+    _overlay_best_effort(
+        lambda: overlay_move_pulse(session, sx, sy, button))
     run([XWIN, "click", str(xid), str(lx), str(ly),
          "button=%d" % BUTTON_X[button], "count=%d" % count], timeout=10)
     print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
@@ -403,7 +490,8 @@ def _x11_hit_click(session, sx, sy, button, count):
     hit = hittest(sx, sy)
     if not hit:
         return False
-    overlay_move_pulse(session, sx, sy)
+    _overlay_best_effort(
+        lambda: overlay_move_pulse(session, sx, sy, button))
     run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
          str(hit["local_y"]), "button=%d" % BUTTON_X[button],
          "count=%d" % count], timeout=10)
