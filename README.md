@@ -32,14 +32,17 @@ verify the result with minimal vision round trips.
   Clicks pass the actual button kind to the overlay pulse and scrolls play
   directional chevrons; both snap the indicator immediately to the action
   target. Drags place the indicator at the start in drag state before
-  spawning `kwinpointer drag` in the background, then follow the endpoint with
-  a direct daemon-socket smoothstep move synchronized to kwinpointer's press
-  delay and duration, and finish with a pulse; failed or timed-out drags
-  cancel the overlay drag state. Overlay updates are best-effort and warn instead
-  of failing an action that already moved the pointer. `ui.py` sends indicator
-  protocol commands directly over the daemon socket, auto-starting the daemon
-  through `cursorctl.py status` only when needed; there is no separate overlay
-  cursor path. `--x11-silent` selects
+  spawning `kwinpointer drag --ready` in the background, wait for its readiness
+  line after the button press, then follow the endpoint with a direct
+  daemon-socket smoothstep move for the full drag duration, and finish with a
+  pulse; failed or timed-out drags cancel the overlay drag state, and a failed
+  drag-end cleanup uses best-effort drag-cancel. Overlay updates are
+  best-effort and warn instead of failing an action that already moved the
+  pointer. `ui.py` sends indicator protocol commands directly over the daemon
+  socket, auto-starting the daemon through `cursorctl.py status` only for the
+  placement move at action start; effect and drag lifecycle/cleanup commands
+  never auto-start a daemon, and there is no separate overlay cursor path.
+  `--x11-silent` selects
   the optional X11 hit-test/`xwin click` path. With a window source,
   shared-pointer clicks use mapped root coordinates and hit topmost content;
   keep the target topmost with a fresh shot or use `--x11-silent` for X11
@@ -251,7 +254,7 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `move`, `click [left|right|middle]`, `scroll DY [DX]` and `drag-start` /
   `drag-end` / `drag-cancel` commands for `ui.py` real-pointer actions; they
   are not public CLI commands. `ui.py` sends those commands directly to the
-  socket and auto-starts the daemon via `status` when needed.
+  socket; only the placement move auto-starts the daemon via `status`.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
   320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
   soft radial halo plus a thin colored ring and compact dark label pill (no

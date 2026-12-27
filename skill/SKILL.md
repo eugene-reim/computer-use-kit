@@ -84,13 +84,15 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   600000 inclusive). They use the same real shared-pointer path, leave the
   pointer at the drag end point, and run the default stable-state post-shot
   unless `--no-shot` is passed. The indicator moves to the start in
-  the dashed drag state before the background `kwinpointer` drag spawns, then
-  follows the end point with a direct daemon-socket smoothstep move accounting
-  for kwinpointer's press delay while the drag runs, and plays a final pulse
-  after the drag process exits cleanly. Spawn failure, process failure or
-  timeout cancels the overlay drag state; a failed overlay start never leaves
-  a stuck drag indicator. These indicator effects are internal daemon-socket
-  protocol commands; there is no manual cursorctl command for them.
+  the dashed drag state before the background `kwinpointer drag --ready`
+  spawns, waits for kwinpointer's readiness line after the button press, then
+  follows the end point with a direct daemon-socket smoothstep move for the
+  full `--ms` duration while the drag runs, and plays a final pulse after the
+  drag process exits cleanly. Spawn failure, process failure or timeout
+  cancels the overlay drag state; a failed overlay start never leaves a stuck
+  drag indicator, and a failed drag-end cleanup uses best-effort drag-cancel.
+  These indicator effects are internal daemon-socket protocol commands; there
+  is no manual cursorctl command for them.
   Output prints method, start/end points, duration and `pointer_left=x,y`.
   No pointer restore or overlay hide/show happens.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
@@ -103,10 +105,13 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   `ui.py active` prints the active real X11 window or `active=none
 fallback=desktop`.
 - All commands accept `--session ID` (default `OPENCODE_SESSION_ID`).
-  Indicator updates talk directly to that session's daemon Unix socket,
-  auto-starting the daemon through `cursorctl.py status` when needed; write
-  actions never touch another session's overlay. Overlay warnings are
-  best-effort and never fail an action that already moved the real pointer.
+  Indicator updates talk directly to that session's daemon Unix socket. The
+  daemon is auto-started through `cursorctl.py status` only for the placement
+  move at the start of an action; effect, drag lifecycle and cleanup commands
+  never auto-start a daemon, so a daemon that died mid-action cannot spawn a
+  fresh indicator at its fallback point. Write actions never touch another
+  session's overlay. Overlay warnings are best-effort and never fail an action
+  that already moved the real pointer.
   The visual dynamics are user-facing feedback only: desktop screenshots and
   `capture` still exclude the overlay by default (`--show-overlay` includes
   it). The overlay is an indicator only, never a second cursor: do not move or
@@ -229,12 +234,15 @@ given.
   down/right, negative up/left; zero axes are skipped) and converts each notch
   to 10 KDE fake-input axis units (axis 0 vertical, axis 1 horizontal);
   10 units is one wheel notch in this KDE Plasma 6.8.4 session (verified with
-  Tk XWayland and GTK3 native Wayland scratch views). `drag X1 Y1 X2 Y2 [ms]`
-  performs a left-button drag (button 272) with smooth absolute motion
+  Tk XWayland and GTK3 native Wayland scratch views).
+  `drag X1 Y1 X2 Y2 [ms] [--ready]` performs a left-button drag (button 272)
+  with smooth absolute motion
   (`ms` from 0 to 600000 inclusive, default 350 ms) and releases the button
-  on completion, interruption or error. It is the primary shared-pointer
-  input for `ui.py` click, scroll and drag; the overlay ring marks the point
-  without drawing a second cursor.
+  on completion, interruption or error. With `--ready` it prints and flushes
+  `ready` after moving to the start, pressing the button and completing the
+  roundtrip, immediately before the motion loop; without the flag it prints
+  nothing. It is the primary shared-pointer input for `ui.py` click, scroll
+  and drag; the overlay ring marks the point without drawing a second cursor.
 
 ## Input routes, in order
 
@@ -386,8 +394,13 @@ root_y + crop_y + py/scale)`.
 
 Combine an action and the following capture in one shell command when no
 decision is needed between them, for example
-`ui.py click-pixel 105 12 --no-shot && sleep 0.3 && shot.py changed
-0x2e0000c`, then read only the printed path. Do not read a full image again
+`ui.py shot && ui.py click-pixel PX PY --no-shot && sleep 0.3 && shot.py
+changed 0x2e0000c` with `PX PY` taken from that fresh `ui.py shot` view, or
+`ui.py click-at ROOT_X ROOT_Y --no-shot && sleep 0.3 && shot.py changed
+0x2e0000c` with explicit root coordinates. `click-pixel` maps its pixel
+arguments through the last `ui.py shot` state and is not window-local; both
+actions use the real shared pointer and leave it at the action point. Then
+read only the printed path. Do not read a full image again
 when `changed=no`. If a dialog opened, list windows and capture the new small
 window directly. Use `shot.py desktop --show-overlay` (or the `look.py`
 wrapper) when checking that the overlay label is above both native Wayland and

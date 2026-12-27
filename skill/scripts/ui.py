@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -48,7 +49,7 @@ WORK_DIR = Path("/tmp/opencode/computer-use")
 BUTTON_X = {"left": 1, "middle": 2, "right": 3}
 BUTTON_KWIN = {"left": 272, "right": 273, "middle": 274}
 MAX_DRAG_MS = 600000
-DRAG_PRESS_DELAY_MS = 30
+DRAG_READY_TIMEOUT = 5.0
 META_RE = re.compile(
     r"path=(\S+)\s+root=\((-?\d+),(-?\d+)\)\s+full=(\d+)x(\d+)\s+"
     r"crop=\((-?\d+),(-?\d+),(\d+),(\d+)\)\s+view=(\d+)x(\d+)\s+"
@@ -227,44 +228,61 @@ def _overlay_best_effort(fn):
         _warn_overlay(overlay_error)
 
 
-def _daemon_cmd(session, command, timeout=1.0):
-    sock = cursorctl_lib.socket_path(session)
-    try:
-        resp = cursorctl_lib.send_cmd(sock, command, timeout=timeout)
-    except cursorctl_lib.CursorError:
-        cursorctl(session, "status")
-        try:
-            resp = cursorctl_lib.send_cmd(sock, command, timeout=timeout)
-        except cursorctl_lib.CursorError as e:
-            raise UIError(str(e))
+def _daemon_reply(resp):
     if not resp.startswith("ok"):
         raise UIError("daemon error: %s" % (resp or "no response"))
     return resp
 
 
-def _daemon_move(session, x, y, ms, timeout=1.0):
-    return _daemon_cmd(
-        session, "move %d %d %d" % (int(x), int(y), int(ms)),
-        timeout=timeout)
+def _daemon_send_once(sock, command, timeout=1.0):
+    try:
+        resp = cursorctl_lib.send_cmd(sock, command, timeout=timeout)
+    except cursorctl_lib.CursorError as e:
+        raise UIError(str(e))
+    return _daemon_reply(resp)
+
+
+def _daemon_cmd_raw(session, command, timeout=1.0):
+    """Send one indicator command without starting or retrying the daemon."""
+    sock = cursorctl_lib.socket_path(session)
+    return _daemon_send_once(sock, command, timeout=timeout)
+
+
+def _daemon_cmd(session, command, timeout=1.0):
+    """Placement command: auto-start the daemon once if unreachable."""
+    sock = cursorctl_lib.socket_path(session)
+    try:
+        resp = cursorctl_lib.send_cmd(sock, command, timeout=timeout)
+    except cursorctl_lib.CursorError:
+        cursorctl(session, "status")
+        return _daemon_send_once(sock, command, timeout)
+    return _daemon_reply(resp)
+
+
+def _daemon_move(session, x, y, ms, timeout=1.0, auto_start=False):
+    command = "move %d %d %d" % (int(x), int(y), int(ms))
+    if auto_start:
+        return _daemon_cmd(session, command, timeout=timeout)
+    return _daemon_cmd_raw(session, command, timeout=timeout)
 
 
 def _daemon_click(session, kind=None):
     command = "click" if kind is None else "click %s" % kind
-    return _daemon_cmd(session, command)
+    return _daemon_cmd_raw(session, command)
 
 
 def _daemon_scroll(session, dy, dx):
-    return _daemon_cmd(
+    return _daemon_cmd_raw(
         session, "scroll %s %s" % (number_text(dy), number_text(dx)))
 
 
 def overlay_move_pulse(session, x, y, kind=None):
-    _daemon_move(session, x, y, 0)
+    _daemon_move(session, x, y, 0, auto_start=True)
     _daemon_click(session, kind)
 
 
 def overlay_scroll(session, x, y, dy, dx):
-    _daemon_move(session, x, y, 0)
+    _daemon_move(session, x, y, 0, auto_start=True)
     _daemon_scroll(session, dy, dx)
 
 
@@ -357,26 +375,52 @@ def _wait_drag_process(proc, timeout):
         raise UIError("kwinpointer failed: %s" % msg)
 
 
+def _read_drag_ready(proc, timeout):
+    stream = getattr(proc, "stdout", None)
+    if stream is None:
+        return False
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise UIError(
+                "timeout after %ss waiting for kwinpointer ready" % timeout)
+        try:
+            readable, _, _ = select.select([stream], [], [], remaining)
+        except (OSError, ValueError) as e:
+            raise UIError("cannot read kwinpointer ready: %s" % e)
+        if not readable:
+            raise UIError(
+                "timeout after %ss waiting for kwinpointer ready" % timeout)
+        line = stream.readline()
+        if line == "":
+            return False
+        if line.strip() == "ready":
+            return True
+        raise UIError(
+            "unexpected kwinpointer ready output: %s" % line.strip())
+
+
 def shared_pointer_drag(session, x1, y1, x2, y2, ms):
     ms = check_drag_ms(ms)
     cmd = [
         str(KWINPOINTER), "drag", str(int(x1)), str(int(y1)),
-        str(int(x2)), str(int(y2)), str(ms),
+        str(int(x2)), str(int(y2)), str(ms), "--ready",
     ]
     proc = None
     overlay_started = False
     overlay_dirty = False
     try:
         try:
-            _daemon_move(session, x1, y1, 0)
+            _daemon_move(session, x1, y1, 0, auto_start=True)
             overlay_dirty = True
-            _daemon_cmd(session, "drag-start")
+            _daemon_cmd_raw(session, "drag-start")
             overlay_started = True
         except UIError as overlay_error:
             _warn_overlay(overlay_error)
             if overlay_dirty and not overlay_started:
                 _overlay_best_effort(
-                    lambda: _daemon_cmd(session, "drag-cancel"))
+                    lambda: _daemon_cmd_raw(session, "drag-cancel"))
                 overlay_dirty = False
         try:
             proc = subprocess.Popen(
@@ -390,19 +434,13 @@ def shared_pointer_drag(session, x1, y1, x2, y2, ms):
         if early is not None and early != 0:
             remaining = total_timeout - (time.monotonic() - drag_started)
             _wait_drag_process(proc, max(0.1, remaining))
+        if not _read_drag_ready(proc, DRAG_READY_TIMEOUT):
+            remaining = total_timeout - (time.monotonic() - drag_started)
+            _wait_drag_process(proc, max(0.1, remaining))
+            raise UIError("kwinpointer exited before ready")
         if overlay_started:
-            elapsed_ms = int(round(
-                (time.monotonic() - drag_started) * 1000.0))
-            wait_ms = DRAG_PRESS_DELAY_MS - elapsed_ms
-            if wait_ms > 0:
-                time.sleep(wait_ms / 1000.0)
-            elapsed_ms = int(round(
-                (time.monotonic() - drag_started) * 1000.0))
-            remaining_ms = ms - max(0, elapsed_ms - DRAG_PRESS_DELAY_MS)
-            if remaining_ms < 0:
-                remaining_ms = 0
             try:
-                _daemon_move(session, x2, y2, remaining_ms)
+                _daemon_move(session, x2, y2, ms)
             except UIError as overlay_error:
                 _warn_overlay(overlay_error)
         remaining = total_timeout - (time.monotonic() - drag_started)
@@ -419,13 +457,15 @@ def shared_pointer_drag(session, x1, y1, x2, y2, ms):
                 pass
         if overlay_dirty or overlay_started:
             _overlay_best_effort(
-                lambda: _daemon_cmd(session, "drag-cancel"))
+                lambda: _daemon_cmd_raw(session, "drag-cancel"))
         raise
     if overlay_started:
         try:
-            _daemon_cmd(session, "drag-end")
+            _daemon_cmd_raw(session, "drag-end")
         except UIError as overlay_error:
             _warn_overlay(overlay_error)
+            _overlay_best_effort(
+                lambda: _daemon_cmd_raw(session, "drag-cancel"))
 
 
 def hittest(x, y):
