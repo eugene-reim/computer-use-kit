@@ -74,7 +74,7 @@ from PIL import Image
 
 import cursorctl as cursorctl_lib
 import element_map
-from session_env import ensure_session_env
+from session_env import ensure_session_env, session_state_digest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOOK = SCRIPT_DIR / "look.py"
@@ -134,7 +134,7 @@ def session_digest(session):
 
 
 def state_path(session):
-    return WORK_DIR / ("last-ui-%s.json" % session_digest(session))
+    return WORK_DIR / ("last-ui-%s.json" % session_state_digest(session))
 
 
 def map_paths(session):

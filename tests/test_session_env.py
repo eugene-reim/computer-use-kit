@@ -1,4 +1,7 @@
+import contextlib
 import hashlib
+import io
+import json
 import os
 import sys
 import tempfile
@@ -9,7 +12,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 
-from session_env import ensure_session_env, session_environ
+import session_env
+from session_env import (
+    SessionEnvError,
+    apply_session_env,
+    ensure_session_env,
+    session_environ,
+)
 
 try:
     import gi
@@ -21,9 +30,11 @@ except (ImportError, ValueError):
 
 import cursorctl
 import doctor
+import ocr
 import shot
 import ui
 import ukey
+import vsession_lib
 
 
 class StopMain(Exception):
@@ -148,7 +159,9 @@ class EnsureSessionEnvTests(FakeProcTestCase):
         )
         env = {"DISPLAY": ":existing"}
 
-        returned = ensure_session_env(env, proc_root=self.proc, uid=self.uid)
+        state_root = self.proc / "vsessions"
+        returned = ensure_session_env(
+            env, proc_root=self.proc, uid=self.uid, state_root=state_root)
 
         self.assertIs(returned, env)
         self.assertEqual(env["DISPLAY"], ":existing")
@@ -159,13 +172,20 @@ class EnsureSessionEnvTests(FakeProcTestCase):
         self.add_pid(100, "bash", b"DISPLAY=:1\0")
         env = {"DISPLAY": ":existing"}
 
-        returned = ensure_session_env(env, proc_root=self.proc, uid=self.uid)
+        state_root = self.proc / "vsessions"
+        returned = ensure_session_env(
+            env, proc_root=self.proc, uid=self.uid, state_root=state_root)
 
         self.assertIs(returned, env)
         self.assertEqual(env, {"DISPLAY": ":existing"})
 
     def test_default_environment_is_os_environ(self):
-        returned = ensure_session_env(proc_root=self.proc)
+        state_root = self.proc / "vsessions"
+        with mock.patch.dict(
+                os.environ, {"OPENCODE_SESSION_ID": "isolated"},
+                clear=True):
+            returned = ensure_session_env(
+                proc_root=self.proc, uid=self.uid, state_root=state_root)
         self.assertIs(returned, os.environ)
 
     def test_cursorctl_socket_paths_read_xdg_runtime_dir_at_call_time(self):
@@ -184,6 +204,354 @@ class EnsureSessionEnvTests(FakeProcTestCase):
             ):
                 discovered_path = cursorctl.socket_path(session)
             self.assertEqual(discovered_path.parent, Path(tmp) / "computer-use")
+
+
+class VirtualSessionEnvTests(FakeProcTestCase):
+    def setUp(self):
+        super().setUp()
+        self.state_root = self.proc / "vsessions"
+
+    def add_proc(self, pid, comm="kwin_wayland", starttime="12345",
+                 cmdline=None, environ=None):
+        path = self.add_pid(pid, comm, environ=environ)
+        fields = ["S", "1"] + ["0"] * 17 + [str(starttime)]
+        (path / "stat").write_text(
+            "%d (%s) %s\n" % (pid, comm, " ".join(fields)),
+            encoding="utf-8")
+        if cmdline is None:
+            cmdline = [comm, "--virtual"]
+        (path / "cmdline").write_bytes(
+            b"\0".join(item.encode("utf-8") for item in cmdline) + b"\0")
+        return path
+
+    def add_plasmashell(self):
+        self.add_pid(
+            100,
+            "plasmashell",
+            b"DISPLAY=:1\0"
+            b"WAYLAND_DISPLAY=wayland-real\0"
+            b"XDG_RUNTIME_DIR=/run/user/1000\0"
+            b"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\0"
+            b"XAUTHORITY=/home/real/.Xauthority\0"
+            b"XDG_CURRENT_DESKTOP=KDE\0",
+        )
+
+    def virtual_env_data(self, session):
+        directory = vsession_lib.session_dir(session, self.state_root)
+        return {
+            "WAYLAND_DISPLAY": "wayland-0",
+            "DISPLAY": ":91",
+            "XAUTHORITY": str(directory / "run" / "xauth"),
+            "XDG_RUNTIME_DIR": str(directory / "run"),
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=%s" % (
+                directory / "run" / "bus"),
+            "AT_SPI_BUS_ADDRESS": "unix:path=%s" % (
+                directory / "run" / "atspi"),
+            "XDG_CONFIG_HOME": str(directory / "config"),
+            "XDG_CACHE_HOME": str(directory / "cache"),
+            "XDG_STATE_HOME": str(directory / "state"),
+            "XDG_DATA_HOME": str(directory / "data"),
+            "XDG_CURRENT_DESKTOP": "KDE",
+            "XDG_SESSION_TYPE": "wayland",
+            vsession_lib.MARKER: session,
+        }
+
+    def write_session(self, session, state="running", env_data=None,
+                      write_env=True, kwin_pid=300, start_time="12345",
+                      create_kwin=True):
+        directory = vsession_lib.session_dir(session, self.state_root)
+        (directory / "logs").mkdir(parents=True, exist_ok=True)
+        if create_kwin:
+            self.add_proc(
+                kwin_pid, comm="kwin_wayland", starttime=start_time,
+                cmdline=["kwin_wayland", "--virtual"])
+        record = {
+            "version": 1,
+            "session": session,
+            "state": state,
+            "width": 1280,
+            "height": 800,
+            "created": 1,
+            "paths": {
+                "dir": str(directory),
+                "logs": str(directory / "logs"),
+                "kwin_log": str(directory / "logs" / "kwin.log"),
+            },
+            "processes": [],
+            "ready": {},
+        }
+        if state == "running":
+            record["processes"] = [{
+                "role": "kwin",
+                "pid": kwin_pid,
+                "start_time": start_time,
+                "cmd": "kwin_wayland",
+            }]
+        (directory / "session.json").write_text(
+            json.dumps(record), encoding="utf-8")
+        if write_env:
+            if env_data is None:
+                env_data = self.virtual_env_data(session)
+            (directory / "env.json").write_text(
+                json.dumps(env_data), encoding="utf-8")
+        return directory
+
+    def write_corrupt(self, session):
+        directory = vsession_lib.session_dir(session, self.state_root)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "session.json").write_text("{broken", encoding="utf-8")
+        return directory
+
+    def test_auto_uses_live_virtual_session_and_overrides_inherited_real_values(self):
+        session = "S 1"
+        self.add_plasmashell()
+        self.write_session(session)
+        env = {
+            "OPENCODE_SESSION_ID": session,
+            "WAYLAND_DISPLAY": "wayland-real",
+            "DISPLAY": ":1",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "XAUTHORITY": "/home/real/.Xauthority",
+            "KEEP": "yes",
+        }
+
+        returned = apply_session_env(
+            env, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+
+        self.assertIs(returned, env)
+        expected = self.virtual_env_data(session)
+        for key, value in expected.items():
+            self.assertEqual(env[key], value, key)
+        self.assertEqual(env["KEEP"], "yes")
+        self.assertNotEqual(env["WAYLAND_DISPLAY"], "wayland-real")
+        self.assertNotEqual(env["DISPLAY"], ":1")
+
+    def test_auto_stale_failed_corrupt_state_fails_closed_without_real_fallback(self):
+        self.add_plasmashell()
+        cases = [
+            ("failed", lambda s: self.write_session(s, state="failed")),
+            ("starting", lambda s: self.write_session(s, state="starting")),
+            ("stale", lambda s: self.write_session(
+                s, state="running", kwin_pid=999, create_kwin=False)),
+            ("corrupt", self.write_corrupt),
+        ]
+        for status, make in cases:
+            with self.subTest(status=status):
+                session = "case-" + status
+                directory = make(session)
+                env = {
+                    "OPENCODE_SESSION_ID": session,
+                    "DISPLAY": ":keeper",
+                }
+                with self.assertRaises(SessionEnvError) as cm:
+                    apply_session_env(
+                        env, proc_root=self.proc, uid=self.uid,
+                        state_root=self.state_root)
+                self.assertEqual(
+                    env, {"OPENCODE_SESSION_ID": session,
+                          "DISPLAY": ":keeper"})
+                self.assertNotIn("WAYLAND_DISPLAY", env)
+                self.assertNotIn(vsession_lib.MARKER, env)
+                message = str(cm.exception)
+                self.assertIn(str(directory), message)
+                self.assertIn(str(directory / "logs" / "kwin.log"), message)
+
+    def test_auto_absent_state_keeps_existing_real_setdefault_behavior(self):
+        self.add_plasmashell()
+        env = {"OPENCODE_SESSION_ID": "absent-session",
+               "DISPLAY": ":existing"}
+
+        returned = apply_session_env(
+            env, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+
+        self.assertIs(returned, env)
+        self.assertEqual(env["DISPLAY"], ":existing")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-real")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+        self.assertEqual(
+            env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+        self.assertNotIn(vsession_lib.MARKER, env)
+
+    def test_target_real_overrides_marker_and_clears_virtual_sockets(self):
+        session = "stale-virtual"
+        self.add_plasmashell()
+        self.write_session(
+            session, state="running", kwin_pid=999, create_kwin=False)
+        virtual = self.virtual_env_data(session)
+        env = dict(virtual)
+        env["COMPUTER_USE_TARGET"] = "real"
+        env["OPENCODE_SESSION_ID"] = "outer-session"
+        env["DISPLAY"] = ":outer"
+
+        returned = apply_session_env(
+            env, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+
+        self.assertIs(returned, env)
+        self.assertNotIn(vsession_lib.MARKER, env)
+        self.assertEqual(env["DISPLAY"], ":outer")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-real")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+        self.assertEqual(
+            env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+        self.assertEqual(env["XAUTHORITY"], "/home/real/.Xauthority")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME", "XDG_DATA_HOME"):
+            self.assertNotIn(key, env)
+
+        env_matching = dict(virtual)
+        env_matching["COMPUTER_USE_TARGET"] = "real"
+        apply_session_env(
+            env_matching, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+        self.assertEqual(env_matching["DISPLAY"], ":1")
+        self.assertNotIn(vsession_lib.MARKER, env_matching)
+
+    def test_target_real_without_readable_env_still_clears_virtual_values(self):
+        session = "unreadable-env"
+        self.add_plasmashell()
+        directory = self.write_session(
+            session, state="failed", write_env=False)
+        virtual = self.virtual_env_data(session)
+        env = dict(virtual)
+        env["COMPUTER_USE_TARGET"] = "real"
+        env["KEEP"] = "yes"
+
+        apply_session_env(
+            env, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+
+        self.assertNotIn(vsession_lib.MARKER, env)
+        self.assertEqual(env["KEEP"], "yes")
+        self.assertEqual(env["DISPLAY"], ":1")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-real")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+        self.assertEqual(
+            env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+        self.assertNotEqual(env["XDG_RUNTIME_DIR"], virtual["XDG_RUNTIME_DIR"])
+        for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME", "XDG_DATA_HOME",
+                    "AT_SPI_BUS_ADDRESS"):
+            self.assertNotIn(key, env)
+        self.assertTrue(directory.is_dir())
+
+    def test_target_real_without_marker_preserves_explicit_values(self):
+        session = "live-ignored"
+        self.add_plasmashell()
+        self.write_session(session)
+        env = {
+            "COMPUTER_USE_TARGET": "real",
+            "OPENCODE_SESSION_ID": session,
+            "DISPLAY": ":existing",
+            "WAYLAND_DISPLAY": "wayland-existing",
+            "XDG_CONFIG_HOME": "/custom/config",
+        }
+
+        apply_session_env(
+            env, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+
+        self.assertEqual(env["DISPLAY"], ":existing")
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-existing")
+        self.assertEqual(env["XDG_CONFIG_HOME"], "/custom/config")
+        self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+        self.assertEqual(
+            env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+        self.assertNotIn(vsession_lib.MARKER, env)
+
+    def test_target_virtual_uses_marker_then_current_session(self):
+        marker_session = "marker-session"
+        current_session = "current-session"
+        self.write_session(marker_session)
+        self.write_session(current_session)
+        env = {
+            "COMPUTER_USE_TARGET": "virtual",
+            "OPENCODE_SESSION_ID": "other-session",
+            vsession_lib.MARKER: marker_session,
+            "DISPLAY": ":inherited",
+        }
+
+        apply_session_env(
+            env, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+
+        self.assertEqual(env[vsession_lib.MARKER], marker_session)
+        self.assertEqual(env["DISPLAY"], ":91")
+        self.assertEqual(
+            env["WAYLAND_DISPLAY"],
+            self.virtual_env_data(marker_session)["WAYLAND_DISPLAY"])
+
+        env_current = {
+            "COMPUTER_USE_TARGET": "virtual",
+            "OPENCODE_SESSION_ID": current_session,
+            "DISPLAY": ":inherited",
+        }
+        apply_session_env(
+            env_current, proc_root=self.proc, uid=self.uid,
+            state_root=self.state_root)
+        self.assertEqual(env_current[vsession_lib.MARKER], current_session)
+        self.assertEqual(env_current["DISPLAY"], ":91")
+
+    def test_target_virtual_and_marker_missing_or_invalid_target_raise(self):
+        self.add_plasmashell()
+        env = {"COMPUTER_USE_TARGET": "bogus",
+               "OPENCODE_SESSION_ID": "target-test"}
+        with self.assertRaises(SessionEnvError) as cm:
+            apply_session_env(
+                env, proc_root=self.proc, uid=self.uid,
+                state_root=self.state_root)
+        self.assertIn("COMPUTER_USE_TARGET", str(cm.exception))
+        self.assertIn("bogus", str(cm.exception))
+        self.assertEqual(env["COMPUTER_USE_TARGET"], "bogus")
+
+        env_virtual = {
+            "COMPUTER_USE_TARGET": "virtual",
+            "OPENCODE_SESSION_ID": "missing-virtual",
+        }
+        with self.assertRaises(SessionEnvError) as cm:
+            apply_session_env(
+                env_virtual, proc_root=self.proc, uid=self.uid,
+                state_root=self.state_root)
+        message = str(cm.exception)
+        self.assertIn("missing-virtual", message)
+        self.assertIn("absent", message)
+        self.assertIn(
+            str(vsession_lib.session_dir("missing-virtual", self.state_root)),
+            message)
+        self.assertEqual(
+            env_virtual,
+            {"COMPUTER_USE_TARGET": "virtual",
+             "OPENCODE_SESSION_ID": "missing-virtual"})
+
+        env_marker = {
+            vsession_lib.MARKER: "missing-marker",
+            "OPENCODE_SESSION_ID": "current-session",
+        }
+        with self.assertRaises(SessionEnvError) as cm:
+            apply_session_env(
+                env_marker, proc_root=self.proc, uid=self.uid,
+                state_root=self.state_root)
+        message = str(cm.exception)
+        self.assertIn("missing-marker", message)
+        self.assertIn(
+            str(vsession_lib.session_dir("missing-marker", self.state_root)),
+            message)
+
+    def test_ensure_session_env_prints_error_and_exits_on_failure(self):
+        env = {"COMPUTER_USE_TARGET": "bogus"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                ensure_session_env(
+                    env, proc_root=self.proc, uid=self.uid,
+                    state_root=self.state_root)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertTrue(err.getvalue().startswith("session_env: error: "))
+        self.assertIn("COMPUTER_USE_TARGET", err.getvalue())
 
 
 class EntryPointIntegrationTests(unittest.TestCase):
@@ -214,6 +582,15 @@ class EntryPointIntegrationTests(unittest.TestCase):
 
     def test_ukey_main_calls_ensure_session_env(self):
         self._assert_called_at_main_start(ukey, lambda: ukey.main([]))
+
+    def test_ocr_main_calls_ensure_session_env(self):
+        self._assert_called_at_main_start(ocr, lambda: ocr.main([]))
+
+    def test_ocr_version_skips_ensure_session_env(self):
+        with mock.patch.object(ocr, "ensure_session_env") as ensure, \
+                mock.patch.object(ocr, "cmd_version", return_value=0):
+            self.assertEqual(ocr.main(["--version"]), 0)
+        ensure.assert_not_called()
 
 
 if __name__ == "__main__":

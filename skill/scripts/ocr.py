@@ -32,7 +32,6 @@ Exit codes:
   2  usage, missing file/tesseract, or OCR failure
 """
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -40,6 +39,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from session_env import ensure_session_env, session_state_digest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
@@ -532,7 +533,7 @@ def candidate_line_text(c):
 
 
 def session_state_path(session):
-    digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:16]
+    digest = session_state_digest(session)
     return WORK_DIR / ("last-ui-%s.json" % digest)
 
 
@@ -764,6 +765,7 @@ def main(argv=None):
         argv = sys.argv[1:]
     if argv in (["--version"], ["-V"]):
         return cmd_version()
+    ensure_session_env()
     ap = argparse.ArgumentParser(
         prog="ocr.py",
         description="OCR screenshots with bundled Tesseract (use --version to check runtime)",

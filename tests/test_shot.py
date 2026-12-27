@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -499,6 +500,7 @@ class ShotCliTests(unittest.TestCase):
         self.patches = [
             mock.patch.object(shot, "OUT_DIR", self.out_dir),
             mock.patch.object(shot, "STATE_DIR", self.state_dir),
+            mock.patch.object(shot, "ensure_session_env"),
         ]
         for patch in self.patches:
             patch.start()
@@ -807,6 +809,79 @@ class ShotCliTests(unittest.TestCase):
         with mock.patch.object(shot, "capture_workspace", side_effect=fake_capture):
             run_main(["changed", "desktop", "--out", str(out)])
         return state
+
+    def test_changed_baseline_namespaced_under_marker_and_real_default(self):
+        a = Image.new("RGB", (100, 100), (0, 0, 0))
+        session = "S 1"
+        real_state = self.state_dir / "desktop.png"
+        suffix = "-" + hashlib.sha256(
+            ("S 1\0virtual:vid").encode("utf-8")).hexdigest()[:8]
+        virtual_state = self.state_dir / ("desktop%s.png" % suffix)
+        out1 = self.out_dir / "real.jpg"
+        out2 = self.out_dir / "virtual.jpg"
+        out3 = self.out_dir / "real2.jpg"
+
+        with mock.patch.dict(
+                os.environ, {"OPENCODE_SESSION_ID": session}, clear=True):
+            with mock.patch.object(
+                    shot, "capture_workspace", return_value=a):
+                first = run_main(["changed", "desktop", "--out", str(out1)])
+        self.assertIn("changed=first", first)
+        self.assertTrue(real_state.is_file())
+        self.assertFalse(virtual_state.exists())
+
+        with mock.patch.dict(
+                os.environ,
+                {"OPENCODE_SESSION_ID": session,
+                 "COMPUTER_USE_VIRTUAL_SESSION": "vid"},
+                clear=True):
+            with mock.patch.object(
+                    shot, "capture_workspace", return_value=a):
+                virtual_first = run_main([
+                    "changed", "desktop", "--out", str(out2)])
+        self.assertIn("changed=first", virtual_first)
+        self.assertTrue(virtual_state.is_file())
+
+        with mock.patch.dict(
+                os.environ, {"OPENCODE_SESSION_ID": session}, clear=True):
+            with mock.patch.object(
+                    shot, "capture_workspace", return_value=a):
+                real_again = run_main(["changed", "desktop", "--out", str(out3)])
+        self.assertIn("changed=no", real_again)
+        self.assertEqual(real_state, self.state_dir / "desktop.png")
+
+    def test_changed_window_baseline_namespaced_under_marker(self):
+        a = Image.new("RGB", (100, 100), (0, 0, 0))
+        session = "S 1"
+        suffix = "-" + hashlib.sha256(
+            ("S 1\0virtual:vid").encode("utf-8")).hexdigest()[:8]
+        real_state = self.state_dir / "win-123.png"
+        virtual_state = self.state_dir / ("win-123%s.png" % suffix)
+        out1 = self.out_dir / "win-real.jpg"
+        out2 = self.out_dir / "win-virtual.jpg"
+
+        with mock.patch.dict(
+                os.environ, {"OPENCODE_SESSION_ID": session}, clear=True):
+            with mock.patch.object(
+                    shot, "_capture_window_image",
+                    return_value=(a, 100, 100, 0, 0)):
+                real_first = run_main([
+                    "changed", "0x123", "--out", str(out1)])
+        self.assertIn("changed=first", real_first)
+        self.assertTrue(real_state.is_file())
+
+        with mock.patch.dict(
+                os.environ,
+                {"OPENCODE_SESSION_ID": session,
+                 "COMPUTER_USE_VIRTUAL_SESSION": "vid"},
+                clear=True):
+            with mock.patch.object(
+                    shot, "_capture_window_image",
+                    return_value=(a, 100, 100, 0, 0)):
+                virtual_first = run_main([
+                    "changed", "0x123", "--out", str(out2)])
+        self.assertIn("changed=first", virtual_first)
+        self.assertTrue(virtual_state.is_file())
 
     def test_wait_change_timeout_marks_timeout(self):
         a = Image.new("RGB", (100, 100), (0, 0, 0))
