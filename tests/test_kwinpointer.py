@@ -126,8 +126,18 @@ static int test_usleep(useconds_t usec) {
 #undef wl_display_roundtrip
 
 int main(int argc, char **argv) {
-    int ready = argc > 1 && strcmp(argv[1], "--ready") == 0;
-    int rc = do_drag(0, 0, 10, 20, 0, ready);
+    int ready = 0;
+    int move_path = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--ready") == 0) ready = 1;
+        else if (strcmp(argv[i], "move-path") == 0) move_path = 1;
+    }
+    int rc;
+    if (move_path) {
+        rc = do_move_path(0, 0, 10, 20, 0, ready);
+    } else {
+        rc = do_drag(0, 0, 10, 20, 0, ready);
+    }
     fprintf(stderr, "rc=%d events=%s\n", rc, events);
     return rc;
 }
@@ -256,6 +266,64 @@ class KwinpointerTests(unittest.TestCase):
                 )
                 self.assertNotIn("bad arguments", res.stderr)
                 self.assertIn("no WAYLAND_DISPLAY", res.stderr)
+
+    def test_move_path_rejects_invalid_ms_and_extra_arguments(self):
+        for args in (
+            ("move-path", "0", "0", "1", "1", "10", "junk"),
+            ("move-path", "0", "0", "1", "1", "10", "--ready", "junk"),
+            ("move-path", "0", "0", "1", "1", "--ready", "--ready"),
+            ("move-path", "0", "0", "1", "1", "600001"),
+            ("move-path", "0", "0", "1", "1", "-1"),
+            ("move-path", "0", "0", "1"),
+        ):
+            with self.subTest(args=args):
+                res = self._run(*args)
+                self.assertEqual(
+                    res.returncode, 2,
+                    "args=%r stderr=%r" % (args, res.stderr),
+                )
+                self.assertIn("bad arguments", res.stderr)
+                self.assertNotIn("WAYLAND_DISPLAY", res.stderr)
+
+    def test_move_path_accepts_ready_flag_without_connecting(self):
+        for args in (
+            ("move-path", "0", "0", "1", "1"),
+            ("move-path", "0", "0", "1", "1", "--ready"),
+            ("move-path", "0", "0", "1", "1", "10", "--ready"),
+            ("move-path", "0", "0", "1", "1", "--ready", "10"),
+        ):
+            with self.subTest(args=args):
+                res = self._run(*args)
+                self.assertEqual(
+                    res.returncode, 1,
+                    "args=%r stderr=%r" % (args, res.stderr),
+                )
+                self.assertNotIn("bad arguments", res.stderr)
+                self.assertIn("no WAYLAND_DISPLAY", res.stderr)
+
+    def test_move_path_ready_prints_without_button_events(self):
+        expected_events = "MFRMFMFR"
+        ready = subprocess.run(
+            [str(self.ready_harness), "move-path", "--ready"],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(
+            ready.returncode, 0,
+            "move-path ready harness failed: %s%s"
+            % (ready.stdout, ready.stderr),
+        )
+        self.assertEqual(ready.stdout, "ready\n")
+        self.assertIn("events=" + expected_events, ready.stderr)
+
+        plain = subprocess.run(
+            [str(self.ready_harness), "move-path"],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(
+            plain.returncode, 0,
+            "move-path plain harness failed: %s%s"
+            % (plain.stdout, plain.stderr),
+        )
+        self.assertEqual(plain.stdout, "")
+        self.assertIn("events=" + expected_events, plain.stderr)
 
     def test_flush_treats_eagain_as_nonfatal(self):
         run = subprocess.run(

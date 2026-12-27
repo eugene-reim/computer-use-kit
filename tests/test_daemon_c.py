@@ -1256,6 +1256,7 @@ static void test_hidden_start_and_move_show(void) {
     char resp[160];
     anim_active = 0;
     hidden = 1;
+    positioned = 0;
     cur_x = 500.0;
     cur_y = 300.0;
     trail_reset();
@@ -1279,6 +1280,46 @@ static void test_hidden_start_and_move_show(void) {
     CHECK(hidden == 0, "explicit show reveals daemon");
     hidden = 1;
     anim_active = 0;
+    positioned = 0;
+    trail_reset();
+    cur_x = 500.0;
+    cur_y = 300.0;
+}
+
+static void test_hidden_after_idle_move(void) {
+    char resp[160];
+    anim_active = 0;
+    hidden = 1;
+    idle_hidden = 1;
+    positioned = 1;
+    cur_x = 820.0;
+    cur_y = 460.0;
+    trail_reset();
+    command_reply("move 1000 600 200", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move\n") == 0, "idle-hidden move replies ok");
+    CHECK(hidden == 0, "idle-hidden move reveals daemon");
+    CHECK(idle_hidden == 0, "idle-hidden move clears idle flag");
+    CHECK(anim_active == 1, "idle-hidden move animates");
+    CHECK(fabs(anim_from_x - 820.0) < 1e-9 &&
+          fabs(anim_from_y - 460.0) < 1e-9,
+          "idle-hidden move starts from last known position");
+    CHECK(fabs(anim_to_x - 1000.0) < 1e-9 &&
+          fabs(anim_to_y - 600.0) < 1e-9,
+          "idle-hidden move targets new point");
+    anim_active = 0;
+    hidden = 1;
+    idle_hidden = 1;
+    cur_x = 820.0;
+    cur_y = 460.0;
+    trail_reset();
+    command_reply("move 1000 600 0", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move\n") == 0, "idle-hidden ms=0 reply ok");
+    CHECK(fabs(cur_x - 1000.0) < 1e-9 && fabs(cur_y - 600.0) < 1e-9,
+          "idle-hidden ms=0 move snaps to target");
+    CHECK(anim_active == 0, "idle-hidden ms=0 move does not animate");
+    positioned = 0;
+    idle_hidden = 0;
+    hidden = 1;
     trail_reset();
     cur_x = 500.0;
     cur_y = 300.0;
@@ -1458,6 +1499,8 @@ int main(void) {
     g_cond_init(&fake_cond);
     g_atomic_int_set(&shutdown_flag, 0);
     test_hidden_start_and_move_show();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_hidden_after_idle_move();
     g_atomic_int_set(&shutdown_flag, 0);
     test_move_easing();
     g_atomic_int_set(&shutdown_flag, 0);

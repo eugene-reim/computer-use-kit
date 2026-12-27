@@ -183,12 +183,57 @@ cleanup:
     return rc;
 }
 
+static int do_move_path(double x1, double y1, double x2, double y2, int ms,
+                        int ready) {
+    int rc = 0;
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    if (move_abs(x1, y1) != 0 || wl_display_roundtrip(wdisplay) < 0) {
+        return 1;
+    }
+    if (interrupted) return 130;
+    if (ready) {
+        printf("ready\n");
+        fflush(stdout);
+    }
+    int steps = 1;
+    if (ms > 0) {
+        steps = (ms + 15) / 16;
+        if (steps < 2) steps = 2;
+        if (steps > 250) steps = 250;
+    }
+    for (int i = 1; i <= steps; i++) {
+        if (interrupted) {
+            rc = 130;
+            goto cleanup;
+        }
+        double t = (double)i / (double)steps;
+        double e = t * t * (3.0 - 2.0 * t);
+        if (move_abs(x1 + (x2 - x1) * e, y1 + (y2 - y1) * e) != 0) {
+            rc = 1;
+            goto cleanup;
+        }
+        if (ms > 0) usleep((useconds_t)(ms * 1000 / steps));
+    }
+    if (move_abs(x2, y2) != 0) {
+        rc = 1;
+        goto cleanup;
+    }
+    if (wl_display_roundtrip(wdisplay) < 0) {
+        rc = 1;
+        goto cleanup;
+    }
+cleanup:
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr,
             "usage: kwinpointer pos | move X Y [ms] | click [button] | double [button] | down [button] | up [button]\n"
             "       kwinpointer scroll VERTICAL [HORIZONTAL]  (wheel notches, positive down/right)\n"
-            "       kwinpointer drag X1 Y1 X2 Y2 [ms] [--ready]  (left-button drag)\n");
+            "       kwinpointer drag X1 Y1 X2 Y2 [ms] [--ready]  (left-button drag)\n"
+            "       kwinpointer move-path X1 Y1 X2 Y2 [ms] [--ready]  (smoothstep move)\n");
         return 2;
     }
     if (strcmp(argv[1], "pos") == 0) {
@@ -242,6 +287,37 @@ int main(int argc, char **argv) {
         }
         if (connect_wayland() != 0) return 1;
         return do_drag(x1, y1, x2, y2, ms, ready);
+    }
+    if (strcmp(argv[1], "move-path") == 0) {
+        if (argc < 6 || argc > 8) {
+            fprintf(stderr, "kwinpointer: bad arguments\n");
+            return 2;
+        }
+        double x1, y1, x2, y2;
+        int ms = 350;
+        int ms_set = 0;
+        int ready = 0;
+        if (!parse_double(argv[2], &x1) || !parse_double(argv[3], &y1) ||
+            !parse_double(argv[4], &x2) || !parse_double(argv[5], &y2)) {
+            fprintf(stderr, "kwinpointer: bad arguments\n");
+            return 2;
+        }
+        for (int i = 6; i < argc; i++) {
+            if (strcmp(argv[i], "--ready") == 0) {
+                if (ready) {
+                    fprintf(stderr, "kwinpointer: bad arguments\n");
+                    return 2;
+                }
+                ready = 1;
+            } else if (!ms_set && parse_nonneg_int(argv[i], &ms)) {
+                ms_set = 1;
+            } else {
+                fprintf(stderr, "kwinpointer: bad arguments\n");
+                return 2;
+            }
+        }
+        if (connect_wayland() != 0) return 1;
+        return do_move_path(x1, y1, x2, y2, ms, ready);
     }
     if (connect_wayland() != 0) return 1;
 

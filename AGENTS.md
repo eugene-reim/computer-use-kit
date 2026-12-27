@@ -46,19 +46,24 @@ alone when the UI change must also be verified with a screenshot.
 
 - Never launch Spectacle. Use `shot.py` (KWin ScreenShot2) for capture;
   `look.py` is a compatible wrapper for existing commands.
-- `ui.py` click, scroll and drag use the real shared pointer, leave it at the
-  action endpoint, and move the overlay ownership indicator there; they do not
-  restore the pointer or hide the overlay. The overlay is strictly an
+- `ui.py` click, scroll, drag and move use the real shared pointer, leave it
+  at the action endpoint, and move the overlay ownership indicator there; they
+  do not restore the pointer or hide the overlay. The overlay is strictly an
   indicator, never a second cursor: only `ui.py` real-pointer actions may move
   or trigger indicator effects, sending internal commands directly to the
   daemon socket. Manual indicator movement or click is forbidden for agents,
   demos and verification; there is no public CLI command for it. The overlay
-  daemon starts hidden and draws nothing at its fallback point; click/scroll
-  placement snaps immediately to the target and drags synchronize the
-  indicator before and during the background kwinpointer process with
-  smoothstep motion. Use `ui.py` real-pointer actions only for verification
-  and demos. Move the pointer only deliberately for the task, never race the
-  user's mouse, and use the optional `--x11-silent` path only when requested.
+  daemon starts hidden and draws nothing at its fallback point; the first move
+  snaps to its target, a later move after an idle hide animates from the last
+  known position, clicks/scrolls auto-glide the pointer and indicator before
+  acting when the start position is known (snapping when unknown or tiny),
+  and drags synchronize the indicator before and during the background
+  kwinpointer process with smoothstep motion. Consecutive click/scroll/move
+  commands keep the same simple CLI and output; glide failure falls back to an
+  instant move plus the action with a warning. Use `ui.py` real-pointer
+  actions only for verification and demos. Move the pointer only deliberately
+  for the task, never race the user's mouse, and use the optional
+  `--x11-silent` path only when requested.
   `cursorctl.py` is lifecycle/identity only (`status`, `show`, `hide`,
   `label`, `quit`). `ukey.py type` leaves the US layout active by
   default; use `--restore-layout` only when restoration is wanted.
@@ -79,14 +84,18 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/SKILL.md`: operational instructions, routes, traps and helper
   examples.
 - `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping;
-  real shared-pointer click, scroll and drag by default with `pointer_left`
-  output, optional `--x11-silent` X11 click path, best-effort overlay updates
-  through direct daemon-socket commands (auto-starting via `cursorctl status`
-  only for the placement move; instant click/scroll placement plus
-  button-specific pulse and chevrons, synchronized background-drag animation
-  using kwinpointer's readiness marker and a direct daemon-socket endpoint move
-  for the full duration) and stable post-shot diffs; no automatic pointer
-  restore and no manual indicator movement path.
+  real shared-pointer click, scroll, drag and move (`move-at`/`move-pixel`)
+  by default with `pointer_left` output, optional `--x11-silent` X11 click
+  path, best-effort overlay updates through direct daemon-socket commands
+  (auto-starting via `cursorctl status` only for the placement move). Clicks
+  and scrolls auto-glide pointer and indicator to the target before acting
+  when raw daemon state gives a known start (adaptive 120 to 260 ms smoothstep,
+  snap for tiny distance or unknown start; glide failure warns and falls back
+  to instant move plus action), then play button-specific pulse or scroll
+  chevrons. `move-path --ready` plus a direct daemon-socket move for the full
+  duration keeps click/scroll/move glide and background-drag animation
+  synchronized using kwinpointer's readiness marker; stable post-shot diffs;
+  no automatic pointer restore and no manual indicator movement path.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -106,8 +115,9 @@ alone when the UI change must also be verified with a screenshot.
   thin colored ring and compact label pill (no second arrow), movement trail,
   button-specific click rings, directional scroll chevrons, dashed drag state
   with final pulse and GIO D-Bus `capture`, starts hidden (configure does not
-  draw at the default point, first move snaps to target) with smoothstep move
-  easing matching kwinpointer drags, compiled to
+  draw at the default point, first move snaps to target; later move after idle
+  hide animates from last known position) with smoothstep move easing matching
+  kwinpointer drags and move-path, compiled to
   `skill/scripts/xwaylandvideobridge`. Keep the output basename
   `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter depend on
   it. Do not rename it. Existing protocol commands stay backward compatible.
@@ -119,9 +129,11 @@ alone when the UI change must also be verified with a screenshot.
   keyboard helpers. `kwinpointer` is the primary shared-pointer input for
   `ui.py`, supports `scroll VERTICAL [HORIZONTAL]` in wheel notches (10
   fake-input axis units per notch, positive down/right, negative up/left) and
-  left-button `drag X1 Y1 X2 Y2 [ms] [--ready]` (default 350 ms, range 0 to
-  600000); `--ready` prints and flushes `ready` after the press roundtrip just
-  before motion.
+  left-button `drag X1 Y1 X2 Y2 [ms] [--ready]` and
+  `move-path X1 Y1 X2 Y2 [ms] [--ready]` (default 350 ms, range 0 to 600000);
+  `--ready` prints and flushes `ready` after the press roundtrip for drag or
+  after the explicit start move for move-path, just before motion. Existing
+  `move` stays unchanged.
   `ukey.py type` leaves US layout active by default; `--restore-layout`
   restores the previous layout.
 - `skill/scripts/build.sh`: helper build script.
