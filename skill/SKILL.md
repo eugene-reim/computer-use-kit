@@ -36,12 +36,20 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   desktop through KWin ScreenShot2 (never Spectacle).
 - `ui.py click-pixel PX PY [--button left|right|middle] [--double]
 [--x11-silent] [--no-shot] [--shot]` reads the last shot state and clicks
-  the mapped root point with the real shared pointer by default: `kwinpointer`
-  moves the pointer there, sends the click or double click (button codes
-  272/273/274), then moves the overlay indicator to the point and plays a
-  button-specific pulse (left uses the session color, right is warm amber,
-  middle is cyan). The pointer is left at the target; the overlay is not
-  hidden and the pointer is not restored. `--x11-silent` selects the optional X11 path
+  the mapped root point with the real shared pointer by default. When the
+  indicator daemon reports a known current position, the shared-pointer path
+  first glides the real pointer and indicator smoothly to the target with an
+  adaptive quick duration (120 to 260 ms, snapping for tiny distances or when
+  no start position is known), using `kwinpointer move-path ... --ready` and a
+  direct daemon-socket `move` for the full duration so the smoothstep motion
+  and fading trail stay synchronized. A failed or timed-out glide cleans up
+  and falls back to an instant pointer move plus the action, with a warning
+  on stderr. `kwinpointer` then sends the click or double click (button codes
+  272/273/274), and the overlay plays a button-specific pulse at the point
+  (left uses the session color, right is warm amber, middle is cyan). The
+  pointer is left at the target; the overlay is not hidden and the pointer is
+  not restored. The model-facing command and output stay unchanged; the glide
+  is internal user-facing feedback. `--x11-silent` selects the optional X11 path
   instead: for a window source it sends `xwin click` to that window at mapped
   local coordinates; for a desktop source it hit-tests the topmost visible
   X11 InputOutput window under the mapped root point (filtering tiny/helper
@@ -70,13 +78,14 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   must be nonzero; positive `dy` scrolls down, positive `dx` scrolls right,
   negative values scroll up/left (for example `scroll-pixel 300 200 --dy 3`,
   `scroll-at 900 500 --dy -2 --dx 0`). They always use the real shared
-  pointer: `kwinpointer move` to the point, `kwinpointer scroll`, leave the
-  pointer at the point, then send internal daemon-socket indicator commands
-  directly for an instant move to the same root coordinates and directional
-  scroll chevrons.
-  No pointer restore or overlay hide/show happens. Default post-shot is the
-  stable-state flow; `--no-shot` skips it. Output prints method, root point,
-  deltas and `pointer_left=x,y`.
+  pointer. Like clicks, shared-pointer scrolls first glide the pointer and
+  indicator smoothly to the target when the daemon knows the current position
+  (adaptive 120 to 260 ms; snap when the distance is tiny or no start state is
+  known), with an instant move fallback if the glide fails, then
+  `kwinpointer scroll` at the target and directional scroll chevrons on the
+  indicator. No pointer restore or overlay hide/show happens. Default
+  post-shot is the stable-state flow; `--no-shot` skips it. Output prints
+  method, root point, deltas and `pointer_left=x,y`.
 - `ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]` and
   `ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]` perform a
   left-button drag between mapped pixels or root coordinates using smooth
@@ -94,6 +103,23 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   These indicator effects are internal daemon-socket protocol commands; there
   is no manual cursorctl command for them.
   Output prints method, start/end points, duration and `pointer_left=x,y`.
+  No pointer restore or overlay hide/show happens.
+- `ui.py move-pixel PX PY [--ms N] [--no-shot] [--shot]` and
+  `ui.py move-at X Y [--ms N] [--no-shot] [--shot]` move the real shared
+  pointer point to point from the mapped or root coordinates to the target
+  without clicking (default 350 ms; `--ms` must be between 0 and 600000
+  inclusive). When `--ms` is positive and the internal daemon `state` query
+  returns a known start position, they launch `kwinpointer move-path SX SY X Y
+  MS --ready` in the background, wait for its readiness line, then send the
+  raw daemon-socket `move X Y MS` command directly for the full duration so
+  the indicator smoothstep motion and fading trail match the real pointer.
+  `--ms 0` or no known daemon state snaps both the pointer and the indicator
+  directly to the target (auto-starting the daemon at most once for that
+  placement move). Pointer move-path failure or timeout cleans up and skips
+  the overlay motion; an overlay warning is best-effort and never fails a
+  pointer move that succeeded. The pointer stays at the endpoint, the default
+  stable-state post-shot runs unless `--no-shot` is passed, and output prints
+  `move method=shared-pointer start=x,y end=x,y ms=N pointer_left=x,y`.
   No pointer restore or overlay hide/show happens.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
 [--shot]` uses AT-SPI through `ax.py click`, so accessible apps need no

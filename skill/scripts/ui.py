@@ -12,6 +12,8 @@ Commands:
   ui.py scroll-at X Y --dy N [--dx N] [--no-shot] [--shot]
   ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]
   ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]
+  ui.py move-pixel PX PY [--ms N] [--no-shot] [--shot]
+  ui.py move-at X Y [--ms N] [--no-shot] [--shot]
   ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains] [--shot]
   ui.py windows
   ui.py active
@@ -21,8 +23,11 @@ Overlay indicator effects are user-facing feedback only and are sent directly
 to the session daemon Unix socket by real pointer actions: clicks play
 button-specific pulses, scrolls play directional chevrons, drags animate the
 dashed drag state alongside the background kwinpointer process, and moving
-leaves a fading trail. Screenshots exclude the overlay by default. There is no
-public manual indicator movement or click command.
+leaves a fading trail. Clicks and scrolls glide the real pointer and indicator
+smoothly before acting when the daemon knows the current start position, then
+fall back to an instant snap if the glide fails. Screenshots exclude the
+overlay by default. There is no public manual indicator movement or click
+command.
 """
 import argparse
 import hashlib
@@ -50,6 +55,12 @@ BUTTON_X = {"left": 1, "middle": 2, "right": 3}
 BUTTON_KWIN = {"left": 272, "right": 273, "middle": 274}
 MAX_DRAG_MS = 600000
 DRAG_READY_TIMEOUT = 5.0
+MAX_MOVE_MS = 600000
+MOVE_READY_TIMEOUT = 5.0
+GLIDE_MIN_MS = 120
+GLIDE_MAX_MS = 260
+GLIDE_FULL_DISTANCE = 700.0
+GLIDE_SNAP_DISTANCE = 4.0
 META_RE = re.compile(
     r"path=(\S+)\s+root=\((-?\d+),(-?\d+)\)\s+full=(\d+)x(\d+)\s+"
     r"crop=\((-?\d+),(-?\d+),(\d+),(\d+)\)\s+view=(\d+)x(\d+)\s+"
@@ -286,6 +297,28 @@ def overlay_scroll(session, x, y, dy, dx):
     _daemon_scroll(session, dy, dx)
 
 
+def _daemon_state(session, timeout=1.0):
+    """Read the indicator position raw without starting the daemon."""
+    sock = cursorctl_lib.socket_path(session)
+    try:
+        resp = cursorctl_lib.send_cmd(sock, "state", timeout=timeout)
+    except cursorctl_lib.CursorError as e:
+        raise UIError(str(e))
+    if not resp or resp.startswith("err"):
+        raise UIError("daemon error: %s" % (resp or "no response"))
+    fields = {}
+    for tok in resp.split()[1:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            fields[k] = v
+    try:
+        x = int(round(float(fields["x"])))
+        y = int(round(float(fields["y"])))
+    except (KeyError, ValueError):
+        raise UIError("invalid daemon state: %s" % resp)
+    return x, y
+
+
 def _shared_pointer_action(session, endpoint_x, endpoint_y, action,
                            overlay=None):
     action()
@@ -318,11 +351,34 @@ def check_drag_ms(ms):
     return ms
 
 
+def check_move_ms(ms):
+    ms = int(ms)
+    if ms < 0 or ms > MAX_MOVE_MS:
+        raise UIError("--ms must be between 0 and %d" % MAX_MOVE_MS)
+    return ms
+
+
+def glide_duration(sx, sy, tx, ty):
+    distance = math.hypot(float(tx) - float(sx), float(ty) - float(sy))
+    if distance <= GLIDE_SNAP_DISTANCE:
+        return 0
+    scale = min(distance / GLIDE_FULL_DISTANCE, 1.0)
+    return int(round(GLIDE_MIN_MS + (GLIDE_MAX_MS - GLIDE_MIN_MS) * scale))
+
+
+def _instant_pointer_move(x, y):
+    run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"], timeout=10)
+
+
 def shared_pointer_click(session, x, y, button, count):
+    tx = int(x)
+    ty = int(y)
+    glided = _glide_before_action(session, tx, ty)
+
     def action():
-        run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"],
-            timeout=10)
-        time.sleep(0.18)
+        if not glided:
+            _instant_pointer_move(tx, ty)
+            time.sleep(0.18)
         code = BUTTON_KWIN[button]
         if count >= 2:
             run([KWINPOINTER, "click", str(code)], timeout=10)
@@ -332,23 +388,26 @@ def shared_pointer_click(session, x, y, button, count):
             run([KWINPOINTER, "click", str(code)], timeout=10)
 
     _shared_pointer_action(
-        session, x, y, action,
-        lambda: overlay_move_pulse(session, x, y, button))
+        session, tx, ty, action,
+        lambda: overlay_move_pulse(session, tx, ty, button))
 
 
 def shared_pointer_scroll(session, x, y, dy, dx):
     dy, dx = check_scroll_deltas(dy, dx)
+    tx = int(x)
+    ty = int(y)
+    glided = _glide_before_action(session, tx, ty)
 
     def action():
-        run([KWINPOINTER, "move", str(int(x)), str(int(y)), "0"],
-            timeout=10)
-        time.sleep(0.18)
+        if not glided:
+            _instant_pointer_move(tx, ty)
+            time.sleep(0.18)
         run([KWINPOINTER, "scroll", number_text(dy), number_text(dx)],
             timeout=10)
 
     _shared_pointer_action(
-        session, x, y, action,
-        lambda: overlay_scroll(session, x, y, dy, dx))
+        session, tx, ty, action,
+        lambda: overlay_scroll(session, tx, ty, dy, dx))
 
 
 def _wait_drag_process(proc, timeout):
@@ -400,6 +459,89 @@ def _read_drag_ready(proc, timeout):
         raise UIError(
             "unexpected kwinpointer ready output: %s" % line.strip())
 
+
+def _run_move_path(session, sx, sy, tx, ty, ms):
+    cmd = [
+        str(KWINPOINTER), "move-path", str(int(sx)), str(int(sy)),
+        str(int(tx)), str(int(ty)), str(int(ms)), "--ready",
+    ]
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+        except OSError as e:
+            raise UIError("cannot run kwinpointer: %s" % e)
+        started = time.monotonic()
+        total_timeout = max(10.0, ms / 1000.0 + 10.0)
+        early = proc.poll()
+        if early is not None and early != 0:
+            remaining = total_timeout - (time.monotonic() - started)
+            _wait_drag_process(proc, max(0.1, remaining))
+        if not _read_drag_ready(proc, MOVE_READY_TIMEOUT):
+            remaining = total_timeout - (time.monotonic() - started)
+            _wait_drag_process(proc, max(0.1, remaining))
+            raise UIError("kwinpointer exited before ready")
+        try:
+            _daemon_move(session, tx, ty, ms)
+        except UIError as overlay_error:
+            _warn_overlay(overlay_error)
+        remaining = total_timeout - (time.monotonic() - started)
+        _wait_drag_process(proc, max(0.1, remaining))
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+        raise
+
+def _glide_before_action(session, tx, ty):
+    """Glide real pointer and indicator to target before an action.
+
+    Returns True when the pointer reached the target via move-path. Returns
+    False when the caller must perform an instant pointer move instead.
+    """
+    try:
+        start = _daemon_state(session)
+    except UIError:
+        return False
+    sx, sy = start
+    ms = glide_duration(sx, sy, tx, ty)
+    if ms <= 0:
+        return False
+    try:
+        _run_move_path(session, sx, sy, tx, ty, ms)
+    except UIError as glide_error:
+        print(
+            "ui.py: warning: pointer glide failed; using instant move: %s"
+            % glide_error, file=sys.stderr)
+        return False
+    return True
+
+def shared_pointer_move(session, x, y, ms):
+    ms = check_move_ms(ms)
+    tx = int(round(x))
+    ty = int(round(y))
+    start = None
+    if ms > 0:
+        try:
+            start = _daemon_state(session)
+        except UIError:
+            start = None
+    if ms <= 0 or start is None:
+        _instant_pointer_move(tx, ty)
+        _overlay_best_effort(
+            lambda: _daemon_move(session, tx, ty, 0, auto_start=True))
+        return tx, ty, 0
+    sx, sy = start
+    _run_move_path(session, sx, sy, tx, ty, ms)
+    return sx, sy, ms
 
 def shared_pointer_drag(session, x1, y1, x2, y2, ms):
     ms = check_drag_ms(ms)
@@ -737,6 +879,40 @@ def cmd_drag_at(args, session):
     return 0
 
 
+def cmd_move_pixel(args, session):
+    ms = check_move_ms(args.ms)
+    state = load_state(session)
+    if not state:
+        raise UIError("no previous shot for this session; run ui.py shot first")
+    _, _, tx, ty = compute_pixel(state, args.px, args.py)
+    source = "window" if (
+        state.get("source") == "window" and state.get("xid")) else "desktop"
+    xid = int(state["xid"]) if source == "window" else None
+    pre_active = active_xid() if do_shot_after(args) else None
+    sx, sy, move_ms = shared_pointer_move(session, tx, ty, ms)
+    print("move method=shared-pointer start=%d,%d end=%d,%d ms=%d "
+          "pointer_left=%d,%d"
+          % (sx, sy, tx, ty, move_ms, tx, ty))
+    _post_shot_for_state(args, session, state, source, xid, pre_active)
+    return 0
+
+def cmd_move_at(args, session):
+    ms = check_move_ms(args.ms)
+    tx = int(round(args.x))
+    ty = int(round(args.y))
+    state = load_state(session)
+    source = "window" if (
+        state and state.get("source") == "window" and state.get("xid")
+    ) else "desktop"
+    xid = int(state["xid"]) if source == "window" else None
+    pre_active = active_xid() if do_shot_after(args) else None
+    sx, sy, move_ms = shared_pointer_move(session, tx, ty, ms)
+    print("move method=shared-pointer start=%d,%d end=%d,%d ms=%d "
+          "pointer_left=%d,%d"
+          % (sx, sy, tx, ty, move_ms, tx, ty))
+    _post_shot_for_state(args, session, state, source, xid, pre_active)
+    return 0
+
 def cmd_find(args, session):
     cmd = [AX, "click", args.text]
     if args.app:
@@ -838,7 +1014,7 @@ def add_click_opts(p):
 def main():
     ensure_session_env()
     ap = argparse.ArgumentParser(
-        description="High-level UI screenshot, click, scroll and drag helper.")
+        description="High-level UI screenshot, click, scroll, drag and move helper.")
     ap.add_argument("--session", default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -901,6 +1077,22 @@ def main():
     p.add_argument("--ms", type=int, default=350)
     add_shot_opts(p)
     p.set_defaults(func=cmd_drag_at)
+
+    p = sub.add_parser("move-pixel")
+    add_session(p)
+    p.add_argument("px", type=float)
+    p.add_argument("py", type=float)
+    p.add_argument("--ms", type=int, default=350)
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_move_pixel)
+
+    p = sub.add_parser("move-at")
+    add_session(p)
+    p.add_argument("x", type=float)
+    p.add_argument("y", type=float)
+    p.add_argument("--ms", type=int, default=350)
+    add_shot_opts(p)
+    p.set_defaults(func=cmd_move_at)
 
     p = sub.add_parser("find")
     add_session(p)

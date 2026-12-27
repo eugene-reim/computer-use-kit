@@ -17,26 +17,36 @@ verify the result with minimal vision round trips.
   dynamics show a fading movement trail, button-specific click rings (left,
   right, middle), directional scroll chevrons and a dashed drag state with a
   final pulse. The daemon starts hidden and draws nothing at its fallback
-  position until an explicit show or action; first move snaps to its target.
-  Screenshots hide the overlay by default, so these effects are user-facing
+  position until an explicit show or action; the first move snaps to its
+  target, while a later move after an idle hide animates from the last known
+  position. Screenshots hide the overlay by default, so these effects are user-facing
   feedback only. The overlay is strictly an indicator, never a second cursor:
   only `ui.py` real-pointer actions send internal move/click/scroll/drag
   commands directly to the daemon socket; manual indicator movement or click is
   not exposed on the `cursorctl.py` CLI.
 - `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
-  `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `find`, `windows` and
-  `active`. It maps image pixels to root coordinates, keeps per-session state
-  and uses the real shared pointer via `kwinpointer` for clicks, scrolls and
-  drags by default, leaving the pointer at the action endpoint and moving the
-  overlay indicator there without hiding it or restoring the pointer.
-  Clicks pass the actual button kind to the overlay pulse and scrolls play
-  directional chevrons; both snap the indicator immediately to the action
-  target. Drags place the indicator at the start in drag state before
+  `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `move-pixel`,
+  `move-at`, `find`, `windows` and `active`. It maps image pixels to root
+  coordinates, keeps per-session state and uses the real shared pointer via
+  `kwinpointer` for clicks, scrolls, drags and moves by default, leaving the
+  pointer at the action endpoint and moving the overlay indicator there
+  without hiding it or restoring the pointer. Clicks and scrolls keep their
+  simple model-facing CLI and output, but when the daemon reports a known
+  current position they first glide the real pointer and indicator smoothly to
+  the target with an adaptive 120 to 260 ms smoothstep move (snap for tiny
+  distances or unknown start state), using `kwinpointer move-path --ready`
+  plus a direct daemon-socket move for full-duration synchronized trail, then
+  perform the click or scroll and show the button pulse or directional
+  chevrons. A failed or timed-out glide cleans up and falls back to an instant
+  pointer move plus the action with a warning. Drags place the indicator at the start in drag state before
   spawning `kwinpointer drag --ready` in the background, wait for its readiness
   line after the button press, then follow the endpoint with a direct
   daemon-socket smoothstep move for the full drag duration, and finish with a
   pulse; failed or timed-out drags cancel the overlay drag state, and a failed
-  drag-end cleanup uses best-effort drag-cancel. Overlay updates are
+  drag-end cleanup uses best-effort drag-cancel. `move-pixel` and `move-at`
+  perform point-to-point real pointer moves (default 350 ms, `--ms` 0 to
+  600000) with the same synchronized `move-path --ready` motion and indicator
+  trail, snapping both when `--ms 0` or no daemon state is known. Overlay updates are
   best-effort and warn instead of failing an action that already moved the
   pointer. `ui.py` sends indicator protocol commands directly over the daemon
   socket, auto-starting the daemon through `cursorctl.py status` only for the
@@ -147,6 +157,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./ui.py scroll-at 900 500 --dy -2 --dx 1 --no-shot
 ./ui.py drag-pixel 300 160 500 260 --ms 400
 ./ui.py drag-at 900 500 1100 620 --no-shot
+./ui.py move-pixel 300 160 500 260 --ms 400
+./ui.py move-at 900 500 --no-shot
 ./ui.py find "OK" --app zenity
 ./ui.py windows
 ./ui.py active
@@ -225,15 +237,22 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/ui.py`: primary stateful workflow. Keeps per-session state in
   `/tmp/opencode/computer-use/last-ui-<hash>.json`, maps view pixels to root
   coordinates, and uses the real shared pointer through `kwinpointer` for
-  click, scroll and drag by default. The pointer is left at the action
+  click, scroll, drag and move by default. The pointer is left at the action
   endpoint and the overlay ownership indicator moves there without hiding the
-  overlay or restoring the pointer. The optional `--x11-silent` click path
-  uses X11 hit-testing/`xwin` and falls back to the shared pointer when no X11
-  window is hit. Window-state shared-pointer clicks hit topmost content at
-  mapped root coordinates; keep the target topmost with a fresh shot or use
-  `--x11-silent` for X11 window-targeted clicks. Scroll values are wheel
-  notches (positive down/right, negative up/left); drag defaults to 350 ms and
-  accepts `--ms` from 0 to 600000 inclusive. Output prints
+  overlay or restoring the pointer. Shared-pointer clicks and scrolls read the
+  raw daemon state and, when a start position is known, glide both pointer and
+  indicator with an adaptive 120 to 260 ms smoothstep move before acting,
+  falling back to an instant move on glide failure; `move-at` and `move-pixel`
+  expose explicit synchronized point-to-point moves (default 350 ms, `--ms` 0
+  to 600000, snapping when zero or unknown start). The internal path launches
+  `kwinpointer move-path ... --ready`, waits for readiness, then sends the
+  direct daemon-socket move for the full duration. The optional `--x11-silent`
+  click path uses X11 hit-testing/`xwin` and falls back to the shared pointer
+  when no X11 window is hit. Window-state shared-pointer clicks hit topmost
+  content at mapped root coordinates; keep the target topmost with a fresh
+  shot or use `--x11-silent` for X11 window-targeted clicks. Scroll values are
+  wheel notches (positive down/right, negative up/left); drag defaults to
+  350 ms and accepts `--ms` from 0 to 600000 inclusive. Output prints
   `method=shared-pointer ... pointer_left=x,y` for shared-pointer actions.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
@@ -262,9 +281,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   button-specific click rings (left session color, right amber, middle cyan),
   directional scroll chevrons, and a dashed/bracketed drag state with a
   stronger trail and final pulse. It starts hidden without drawing at the
-  default `500,300` point; a first move from hidden snaps to its target, move
-  easing is smoothstep matching `kwinpointer` drags, and configure does not
-  render before an explicit action. It also handles the `capture` command with
+  default `500,300` point; a first move from hidden snaps to its target, a
+  later move after an idle hide animates from the last known position, move
+  easing is smoothstep matching `kwinpointer` drags and moves, and configure
+  does not render before an explicit action. It also handles the `capture` command with
   Gio D-Bus KWin ScreenShot2 and `hide-caller-windows=true`. `build.sh` links
   `gio-2.0` and compiles it to `skill/scripts/xwaylandvideobridge`. The binary
   must keep that basename; see safety notes.
@@ -287,7 +307,10 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   takes wheel notches; each notch sends 10 axis units on horizontal/vertical
   axes (the calibrated unit for this tested KDE session; positive down/right,
   negative up/left, zero axes skipped). Drag uses left button 272 with smooth
-  absolute motion and safe button release.
+  absolute motion and safe button release. `move-path X1 Y1 X2 Y2 [ms]
+  [--ready]` moves the pointer from an explicit start to an end with the same
+  smoothstep curve as drag, optionally printing and flushing `ready`
+  immediately before motion; the existing `move` command is unchanged.
 - `skill/scripts/session_env.py`: scans same-UID `/proc/*/environ` for
   `plasmashell` and fills missing KDE session variables in Python entry points
   without overriding existing values.
@@ -321,10 +344,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   coordinates as the real pointer action. Manual indicator movement/click is
   forbidden for agents, demos and verification; `cursorctl.py` is lifecycle and
   identity only (`status`, `show`, `hide`, `label`, `quit`), and verification
-  or demos must use `ui.py` real-pointer actions only. `ui.py` click, scroll
-  and drag use the real shared pointer through KWin fake input, leave it at the
-  action endpoint, and move the overlay indicator there without hiding the
-  overlay or restoring the pointer; output prints `pointer_left=x,y`.
+  or demos must use `ui.py` real-pointer actions only. `ui.py` click, scroll,
+  drag and move use the real shared pointer through KWin fake input, leave it
+  at the action endpoint, and move the overlay indicator there without hiding
+  the overlay or restoring the pointer; output prints `pointer_left=x,y`.
+  Automatic smooth glide before clicks and scrolls is internal user-facing
+  feedback only; the model-facing command and output stay unchanged, and
+  failed glides fall back transparently to an instant pointer move.
   `--x11-silent` is an
   optional click path using X11 hit-testing/`xwin` with shared-pointer fallback
   when no X11 window is hit. Window-state shared-pointer clicks use mapped root
@@ -335,7 +361,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   `kwinpointer` scroll values are wheel notches (positive down/right, negative
   up/left); the calibrated unit is 10
   fake-input axis units per notch on the tested KDE Plasma 6.8.4 session. Drag
-  `--ms` must be between 0 and 600000 inclusive (default 350). Move the pointer
+  `--ms` must be between 0 and 600000 inclusive (default 350), and the same
+  range applies to `move-at`/`move-pixel`. Move the pointer
   only deliberately for the task, do not race the user's own mouse, and do not
   click destructive controls without approval. `ui.py` and `ukey.py type` do not
   automatically restore pointer position or keyboard layout; after scratch

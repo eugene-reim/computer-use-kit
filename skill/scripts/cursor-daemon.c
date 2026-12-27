@@ -17,7 +17,8 @@
  * smoothstep easing to match kwinpointer drag motion. Controlled over a Unix
  * socket with newline commands:
  *   move X Y [ms]    animate indicator to root coordinates (default 140 ms);
- *                    from hidden, a move snaps directly to the target
+ *                    first move from hidden snaps to target; after an idle
+ *                    hide, a positioned indicator animates from its last point
  *   click [left|right|middle]
  *                    play a button-specific expanding ring pulse (default left)
  *   scroll DY DX     play directional chevrons (notches, positive down/right)
@@ -100,8 +101,10 @@ static struct zwlr_layer_surface_v1 *layer_surface;
 
 static int configured;
 /* Start hidden so nothing is drawn at the default 500,300 point before
- * the first explicit show or action targets the real pointer. */
+ * the first explicit show or action targets the real pointer. positioned
+ * records whether a move has ever placed the indicator on a known point. */
 static int hidden = 1;
+static int positioned;
 static gint shutdown_flag = 0;
 static int listen_fd = -1;
 static char socket_path[256];
@@ -662,9 +665,10 @@ static void start_move(double x, double y, int ms) {
 
 static void move_indicator(double x, double y, int ms) {
     int was_hidden = hidden;
-    if (was_hidden && ms > 0) ms = 0;
+    if (was_hidden && (!positioned || ms <= 0)) ms = 0;
     hidden = 0;
     idle_hidden = 0;
+    positioned = 1;
     start_move(x, y, ms);
     pending_draw = 1;
     if (configured && (was_hidden || ms <= 0)) draw_frame();
