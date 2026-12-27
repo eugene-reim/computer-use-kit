@@ -14,7 +14,10 @@ Commands:
   ui.py drag-at X1 Y1 X2 Y2 [--ms N] [--no-shot] [--shot]
   ui.py move-pixel PX PY [--ms N] [--no-shot] [--shot]
   ui.py move-at X Y [--ms N] [--no-shot] [--shot]
-  ui.py map [--app NAME] [--limit N] [--cv-max N] [--no-ocr] [--no-ax] [--no-cv] [--out PATH] [--json]
+  ui.py map [--app NAME] [--limit N] [--cv-max N] [--no-ocr] [--no-ax]
+            [--no-cv] [--out PATH] [--json]
+  ui.py click-map N [--button left|right|middle] [--double] [--no-shot]
+            [--shot]
   ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains] [--shot]
   ui.py windows
   ui.py active

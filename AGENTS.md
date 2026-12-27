@@ -108,7 +108,15 @@ alone when the UI change must also be verified with a screenshot.
   the daemon's last known indicator/pointer point and can jump after external
   pointer moves or overlay-only `find`/`--x11-silent` actions; `--ms 0` snaps.
   Stable post-shot diffs; no automatic pointer restore and no manual indicator
-  movement path.
+  movement path. `map` builds an element map from the last shot state without
+  taking a screenshot or modifying state (writes `maps/map-<hash>.png` and
+  `maps/last-map-<hash>.json`; `--out` overrides only the PNG) and
+  `click-map N` clicks element N center through the click-pixel pipeline,
+  refusing missing or stale maps with a UIError asking to rerun `ui.py map`.
+- `skill/scripts/element_map.py`: pure element-map module (standard library
+  and Pillow only): AT-SPI/OCR parsing, simple edge-based CV candidate pass,
+  merge/order/limit, numbered overlay drawing, text/JSON formatting and shot
+  state snapshot/match helpers.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.

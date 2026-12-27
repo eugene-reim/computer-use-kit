@@ -4,8 +4,8 @@
 | --- | --- |
 | `AGENTS.md` | Shared project rules, safety constraints and workflow router |
 | `skill/SKILL.md` | Operational computer-use playbook and helper reference |
-| `skill/scripts/` | Runtime helpers (primary `shot.py`, compatible `look.py` wrapper, `ui.py`, `cursorctl.py`, `doctor.py`, OCR/input helpers), compiled protocol bindings and daemon source |
-| `tests/` | Unit tests and harness surface tests |
+| `skill/scripts/` | Runtime helpers (primary `shot.py`, compatible `look.py` wrapper, `ui.py`, `element_map.py` pure map module, `cursorctl.py`, `doctor.py`, OCR/input helpers), compiled protocol bindings and daemon source |
+| `tests/` | Unit tests (including `test_element_map.py` for the pure element map) and harness surface tests |
 | `scripts/check.py` | Canonical local verification command |
 | `.opencode/commands/` | OpenCode commands: `/start`, `/handoff`, `/check`, `/review` |
 | `.opencode/agents/` | Project agents: primary `orchestrator`; subagents `implementer`, `reviewer`, `verifier` |

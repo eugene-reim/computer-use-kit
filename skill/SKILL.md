@@ -82,6 +82,30 @@ mapping=... source=window|desktop xid=...`). By default it captures the
 - `ui.py click-at X Y [same click options]` clicks root coordinates with the
   same shared-pointer default, optional `--x11-silent` hit-test path and
   default post-shot.
+- `ui.py map [--app NAME] [--limit N] [--cv-max N] [--no-ocr] [--no-ax]
+  [--no-cv] [--out PATH] [--json]` builds an element map from the last
+  `ui.py shot` state without taking a screenshot or modifying the state file.
+  It combines actionable AT-SPI elements (`ax`), OCR text lines (`ocr`) and
+  simple Pillow CV regions (`cv`), merges and numbers them in reading order,
+  and writes the annotated PNG and the map JSON under
+  `/tmp/opencode/computer-use/maps/` (`map-<hash>.png` and
+  `last-map-<hash>.json`; `--out PATH` overrides only the PNG path, so the
+  `maps/` subdirectory keeps `ocr.py`'s newest-image fallback away from the
+  annotated overlay). It prints a summary line (`overlay=... map=...
+  elements=N truncated=N ax=... ax_skipped=N ax_unlocated=N ocr=... cv=...`),
+  numbered element lines
+  (`[i] src=... kind=... label="..." px=...,... root=...,... box=...,...`)
+  and the `mapping=...` line; `--json` prints the map document instead.
+  `--limit` defaults to 60 and `--cv-max` to 20. A disabled source shows `off`
+  and a source that fails or times out shows `unavailable` with a warning on
+  stderr while the remaining sources continue. After `ui.py shot`, run
+  `ui.py map`, read the annotated PNG plus the numbered table, and act with
+  `ui.py click-map N` or `ui.py click-pixel PX PY`.
+- `ui.py click-map N [--button left|right|middle] [--double] [--no-shot]
+  [--shot]` clicks the center of element N from the last map through the
+  normal `click-pixel` pointer, mapping, indicator and post-shot pipeline. It
+  refuses missing or stale maps and out-of-range N with a `UIError` asking to
+  rerun `ui.py map`; run `ui.py map` again after any new `ui.py shot`.
 - `ui.py scroll-pixel PX PY --dy N [--dx N] [--no-shot] [--shot]` and
   `ui.py scroll-at X Y --dy N [--dx N] [--no-shot] [--shot]` send wheel
   notches at mapped pixels or root coordinates. At least one of `--dy`/`--dx`
@@ -602,6 +626,10 @@ removes any stale `cursor-daemon` binary.
 ```
 # primary high-level workflow (state, mapping, click, diff in one helper)
 ui.py shot
+ui.py map
+ui.py map --app zenity --limit 40 --json
+ui.py click-map 3
+ui.py click-map 3 --double --no-shot
 ui.py click-pixel 300 160
 ui.py click-pixel 300 160 --double --no-shot
 ui.py click-at 900 500 --button left
