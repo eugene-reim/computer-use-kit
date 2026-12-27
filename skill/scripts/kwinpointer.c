@@ -94,6 +94,23 @@ static int move_abs(double x, double y) {
     return flush_display();
 }
 
+/*
+ * Establish pointer focus in the action connection before sending button or
+ * axis events. In a headless virtual KWin session there may be no other
+ * pointer device, so disconnecting the previous kwinpointer process removes
+ * the seat pointer capability and makes XWayland release its wl_pointer.
+ * Re-adding the capability and sending a zero-delta motion lets the focused
+ * client bind a new wl_pointer; the short settle matches drag's pre-press
+ * delay so button/axis events are not dropped before that bind arrives.
+ */
+static int prime_pointer_before_action(void) {
+    org_kde_kwin_fake_input_pointer_motion(fake_input, 0, 0);
+    if (flush_display() != 0) return 1;
+    if (wl_display_roundtrip(wdisplay) < 0) return 1;
+    usleep(30000);
+    return 0;
+}
+
 static int axis_event(uint32_t axis, double value) {
     org_kde_kwin_fake_input_axis(
         fake_input, axis, wl_fixed_from_double(value));
@@ -378,6 +395,7 @@ int main(int argc, char **argv) {
         }
         if (vertical == 0.0 && horizontal == 0.0) return 0;
         if (connect_wayland() != 0) return 1;
+        if (prime_pointer_before_action() != 0) return 1;
         return do_scroll(vertical, horizontal) == 0 ? 0 : 1;
     }
     if (strcmp(argv[1], "drag") == 0) {
@@ -466,6 +484,7 @@ int main(int argc, char **argv) {
             wl_display_roundtrip(wdisplay);
         }
     } else if ((strcmp(argv[1], "click") == 0) || (strcmp(argv[1], "double") == 0)) {
+        if (prime_pointer_before_action() != 0) return 1;
         int button = argc >= 3 ? atoi(argv[2]) : 272;
         int count = strcmp(argv[1], "double") == 0 ? 2 : 1;
         for (int i = 0; i < count; i++) {
