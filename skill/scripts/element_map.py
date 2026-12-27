@@ -158,14 +158,11 @@ CV_DOWNSCALE = 1          # grayscale downscale factor before edge detection;
 # (LANCZOS ringing) that bridge gaps or add inner edge rings
 CV_EDGE_THRESHOLD = 32    # minimum edge magnitude kept in the binary mask
 CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
-# two merge groups that already contain valid standalone candidates are never
-# merged so adjacent controls do not chain into one box; a valid control may
-# still absorb nearby invalid fragments
+# also the maximum sparse neck width cut between dense candidate sides
 CV_MIN_SIDE = 14          # drop candidates narrower or shorter than this
 CV_BRIDGE_SIDE_DIV = 5    # a dense mask space vertical/horizontal side spans
-# at least 1/5 of the component height/width; narrow sparse gaps (up to
-# CV_MERGE_GAP columns/rows) between such sides are cut as bridge fragments
-# even when rounded corners keep the control's edges from forming one long run
+# at least 1/5 of the region's thickest profile; narrow sparse necks (up to
+# CV_MERGE_GAP columns/rows) between such sides are split into separate pieces
 CV_MAX_AREA_RATIO = 0.15  # drop candidates covering more of the image area
 CV_MAX_SPAN_RATIO = 0.60  # drop candidates wider/taller than this ratio
 CV_DEDUPE_OVERLAP = 0.80  # drop duplicate candidates covering this much of
@@ -173,75 +170,115 @@ CV_DEDUPE_OVERLAP = 0.80  # drop duplicate candidates covering this much of
 CV_DEDUPE_AREA_RATIO = 0.25  # minimum smaller/larger area ratio for duplicates
 
 
-def _label_components(mask, sw, sh, owners=None):
-    """Label 8-connected components of a binary mask (one byte per pixel).
+def _find_enclosed_regions(mask, sw, sh):
+    """Find enclosed non-mask regions via scanline runs and union-find.
 
-    Returns ``(labels, comps)`` where ``labels`` maps pixel index to component
-    id and each comp is ``(min_x, min_y, max_x, max_y, count, owner)``.
-    ``owner`` is ``owners[start]`` when provided, else None.
+    The mask has its one-pixel image frame cleared, so the background touches
+    the border while control interiors and other holes do not. Returns a list
+    of ``(ox, oy, bw, bh, count, runs)`` where ``runs`` are global
+    ``(start_x, end_x, y)`` half-open ranges belonging to the region.
     """
-    labels = array("i", [0]) * (sw * sh)
-    comps = []
-    next_label = 1
-    for start in range(sw * sh):
-        if not mask[start] or labels[start]:
+    parent = []
+    meta = []
+    runs_by_row = []
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for y in range(sh):
+        row = mask[y * sw:(y + 1) * sw]
+        cur = []
+        pos = row.find(b"\x00")
+        while pos != -1:
+            end = row.find(b"\x01", pos)
+            if end == -1:
+                end = sw
+            idx = len(parent)
+            parent.append(idx)
+            border = (pos == 0 or end == sw or y == 0 or y == sh - 1)
+            meta.append((pos, end, y, border))
+            cur.append((pos, end, idx))
+            pos = row.find(b"\x00", end)
+        if y > 0:
+            prev = runs_by_row[y - 1]
+            for a, b, idx in cur:
+                for pa, pb, pidx in prev:
+                    if a < pb and pa < b:
+                        ri, rj = find(idx), find(pidx)
+                        if ri != rj:
+                            if ri < rj:
+                                parent[rj] = ri
+                            else:
+                                parent[ri] = rj
+        runs_by_row.append(cur)
+
+    groups = {}
+    for i in range(len(parent)):
+        root = find(i)
+        a, b, y, border = meta[i]
+        group = groups.get(root)
+        if group is None:
+            group = [border, a, b, y, y, b - a, []]
+            groups[root] = group
+        else:
+            group[0] = group[0] or border
+            if a < group[1]:
+                group[1] = a
+            if b > group[2]:
+                group[2] = b
+            if y < group[3]:
+                group[3] = y
+            if y > group[4]:
+                group[4] = y
+            group[5] += b - a
+        if not border:
+            group[6].append((a, b, y))
+
+    regions = []
+    for group in groups.values():
+        border, a, b, y0, y1, count, runs = group
+        if border:
             continue
-        label = next_label
-        next_label += 1
-        labels[start] = label
-        owner = owners[start] if owners is not None else None
-        stack = [start]
-        min_x = max_x = start % sw
-        min_y = max_y = start // sw
-        count = 0
-        while stack:
-            idx = stack.pop()
-            count += 1
-            cx = idx % sw
-            cy = idx // sw
-            if cx < min_x:
-                min_x = cx
-            elif cx > max_x:
-                max_x = cx
-            if cy < min_y:
-                min_y = cy
-            elif cy > max_y:
-                max_y = cy
-            y0 = cy - 1 if cy > 0 else 0
-            y1 = cy + 1 if cy + 1 < sh else sh - 1
-            x0 = cx - 1 if cx > 0 else 0
-            x1 = cx + 1 if cx + 1 < sw else sw - 1
-            for ny in range(y0, y1 + 1):
-                row = ny * sw
-                for nx in range(x0, x1 + 1):
-                    nidx = row + nx
-                    if mask[nidx] and not labels[nidx]:
-                        labels[nidx] = label
-                        stack.append(nidx)
-        comps.append((min_x, min_y, max_x, max_y, count, owner))
-    return labels, comps
+        regions.append((a, y0, b - a, y1 - y0 + 1, count, runs))
+    return regions
 
 
-def _edge_components(mask, sw, sh):
-    """Return 8-connected component boxes as 5-tuples."""
-    _labels, comps = _label_components(mask, sw, sh)
-    return [comp[:5] for comp in comps]
+def _counts_from_runs(runs, ox, oy, bw, bh):
+    """Return column and row pixel counts for a region from its runs."""
+    diff = [0] * (bw + 1)
+    rows = [0] * bh
+    for a, b, y in runs:
+        la = a - ox
+        lb = b - ox
+        ly = y - oy
+        diff[la] += 1
+        diff[lb] -= 1
+        rows[ly] += lb - la
+    cols = []
+    running = 0
+    for x in range(bw):
+        running += diff[x]
+        cols.append(running)
+    return cols, rows
 
 
-def _comp_to_box(comp, width, height):
-    min_x, min_y, max_x, max_y, count = comp
-    x = min_x * CV_DOWNSCALE
-    y = min_y * CV_DOWNSCALE
-    x2 = min(width, (max_x + 1) * CV_DOWNSCALE)
-    y2 = min(height, (max_y + 1) * CV_DOWNSCALE)
-    if x2 <= x or y2 <= y:
-        return None
-    return {"x": x, "y": y, "w": x2 - x, "h": y2 - y, "edges": count}
+def _extract_region(runs, ox, oy, bw, bh):
+    """Materialize a region into a local mask-space byte array."""
+    region = bytearray(bw * bh)
+    for a, b, y in runs:
+        start = (y - oy) * bw + (a - ox)
+        end = (y - oy) * bw + (b - ox)
+        region[start:end] = b"\x01" * (end - start)
+    return region
 
 
-def _bridge_cuts(counts, span_len):
-    """Return gap columns/rows between dense sides that are bridge cuts."""
-    threshold = max(3, span_len // CV_BRIDGE_SIDE_DIV)
+def _neck_cuts(counts):
+    """Return sparse cut positions between dense sides of a profile."""
+    peak = max(counts) if counts else 0
+    threshold = max(3, peak // CV_BRIDGE_SIDE_DIV)
     dense = [i for i, n in enumerate(counts) if n >= threshold]
     cuts = []
     for a, b in zip(dense, dense[1:]):
@@ -250,42 +287,103 @@ def _bridge_cuts(counts, span_len):
     return cuts
 
 
-def _split_bridge_component(mask, bw, bh, ox, oy, width, height):
-    """Split one mask-space component at narrow dense-side connector gaps.
-
-    Returns global mask-space component tuples ``(min_x, min_y, max_x, max_y,
-    count)``. A cut is accepted only when it yields at least two valid
-    standalone pieces, so plain rounded/curved controls without a bridge keep
-    their single component.
-    """
-    col_counts = [0] * bw
-    row_counts = [0] * bh
-    min_x, min_y = bw, bh
-    max_x = max_y = -1
-    count = 0
-    for y in range(bh):
-        row = y * bw
-        for x in range(bw):
-            if not mask[row + x]:
-                continue
+def _label_region(region, bw, bh):
+    """Label 4-connected components of a local binary region."""
+    labels = [0] * (bw * bh)
+    comps = []
+    next_label = 1
+    for start in range(bw * bh):
+        if not region[start] or labels[start]:
+            continue
+        labels[start] = next_label
+        stack = [start]
+        min_x = max_x = start % bw
+        min_y = max_y = start // bw
+        count = 0
+        while stack:
+            idx = stack.pop()
             count += 1
-            col_counts[x] += 1
-            row_counts[y] += 1
-            if x < min_x:
-                min_x = x
-            if x > max_x:
-                max_x = x
-            if y < min_y:
-                min_y = y
-            if y > max_y:
-                max_y = y
-    if count == 0:
-        return []
+            cx = idx % bw
+            cy = idx // bw
+            if cx < min_x:
+                min_x = cx
+            elif cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            elif cy > max_y:
+                max_y = cy
+            if cx > 0:
+                nidx = idx - 1
+                if region[nidx] and not labels[nidx]:
+                    labels[nidx] = next_label
+                    stack.append(nidx)
+            if cx + 1 < bw:
+                nidx = idx + 1
+                if region[nidx] and not labels[nidx]:
+                    labels[nidx] = next_label
+                    stack.append(nidx)
+            if cy > 0:
+                nidx = idx - bw
+                if region[nidx] and not labels[nidx]:
+                    labels[nidx] = next_label
+                    stack.append(nidx)
+            if cy + 1 < bh:
+                nidx = idx + bw
+                if region[nidx] and not labels[nidx]:
+                    labels[nidx] = next_label
+                    stack.append(nidx)
+        comps.append((min_x, min_y, max_x, max_y, count))
+        next_label += 1
+    return labels, comps
+
+
+def _mask_box(x, y, w, h, width, height):
+    """Map a mask-space box to image pixels."""
+    x0 = x * CV_DOWNSCALE
+    y0 = y * CV_DOWNSCALE
+    x1 = min(width, (x + w) * CV_DOWNSCALE)
+    y1 = min(height, (y + h) * CV_DOWNSCALE)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+
+
+def _valid_piece(x0, y0, x1, y1, count, width, height):
+    """Return a candidate box when the mask-space piece is valid."""
+    box = _mask_box(
+        x0, y0, x1 - x0 + 1, y1 - y0 + 1, width, height)
+    if box is None:
+        return None
+    box["edges"] = count
+    if not _keep_box(box, width, height):
+        return None
+    return box
+
+
+def _split_region(region, bw, bh, ox, oy, width, height):
+    """Split a region at narrow necks into valid pieces.
+
+    A cut is accepted only when it yields at least two valid standalone
+    pieces, so a single control with a thin corner or edge profile stays one
+    piece while two controls joined by a narrow bridge separate.
+    """
     for is_col in (True, False):
         if is_col:
-            cuts = _bridge_cuts(col_counts, bh)
+            counts = [0] * bw
+            for y in range(bh):
+                row = y * bw
+                for x in range(bw):
+                    if region[row + x]:
+                        counts[x] += 1
         else:
-            cuts = _bridge_cuts(row_counts, bw)
+            counts = [0] * bh
+            for y in range(bh):
+                row = y * bw
+                for x in range(bw):
+                    if region[row + x]:
+                        counts[y] += 1
+        cuts = _neck_cuts(counts)
         if not cuts:
             continue
         cut_set = set(cuts)
@@ -297,36 +395,35 @@ def _split_bridge_component(mask, bw, bh, ox, oy, width, height):
             for x in range(bw):
                 if is_col and x in cut_set:
                     continue
-                if mask[row + x]:
+                if region[row + x]:
                     piece_mask[row + x] = 1
-        piece_labels, piece_comps = _label_components(
-            bytes(piece_mask), bw, bh)
+        labels, comps = _label_region(piece_mask, bw, bh)
         valid = []
-        for comp_id, comp in enumerate(piece_comps, 1):
-            gcomp = (ox + comp[0], oy + comp[1],
-                     ox + comp[2], oy + comp[3], comp[4])
-            box = _comp_to_box(gcomp, width, height)
-            if box is not None and _keep_box(box, width, height):
-                valid.append((gcomp, comp, comp_id))
+        for comp_id, comp in enumerate(comps, 1):
+            cx0, cy0, cx1, cy1, count = comp
+            box = _valid_piece(
+                ox + cx0, oy + cy0, ox + cx1, oy + cy1,
+                count, width, height)
+            if box is not None:
+                valid.append((comp, comp_id))
         if len(valid) < 2:
             continue
         result = []
-        for gcomp, comp, comp_id in valid:
-            lx0, ly0, lx1, ly1 = comp[0], comp[1], comp[2], comp[3]
-            pw = lx1 - lx0 + 1
-            ph = ly1 - ly0 + 1
+        for comp, comp_id in valid:
+            cx0, cy0, cx1, cy1, _count = comp
+            pw = cx1 - cx0 + 1
+            ph = cy1 - cy0 + 1
             sub = bytearray(pw * ph)
             for yy in range(ph):
                 srow = yy * pw
-                prow = (ly0 + yy) * bw + lx0
+                prow = (cy0 + yy) * bw + cx0
                 for xx in range(pw):
-                    if piece_labels[prow + xx] == comp_id:
+                    if labels[prow + xx] == comp_id:
                         sub[srow + xx] = 1
-            result.extend(_split_bridge_component(
-                bytes(sub), pw, ph,
-                ox + lx0, oy + ly0, width, height))
+            result.extend(_split_region(
+                sub, pw, ph, ox + cx0, oy + cy0, width, height))
         return result
-    return [(ox + min_x, oy + min_y, ox + max_x, oy + max_y, count)]
+    return [(ox, oy, bw, bh, region.count(1))]
 
 
 def _gap_between(a, b):
@@ -450,43 +547,38 @@ def cv_candidates(image):
     if CV_DOWNSCALE != 1:
         gray = gray.resize((sw, sh), Image.BOX)
     edges = gray.filter(ImageFilter.FIND_EDGES)
-    table = [255 if v >= CV_EDGE_THRESHOLD else 0 for v in range(256)]
-    mask = edges.point(table).tobytes()
-    raw_labels, raw_comps = _label_components(mask, sw, sh)
+    table = [1 if v >= CV_EDGE_THRESHOLD else 0 for v in range(256)]
+    mask = bytearray(edges.point(table).tobytes())
+    # Clear the one-pixel image frame so the outer background connects to
+    # the border and only genuinely enclosed regions count as candidates.
+    if sw > 0 and sh > 0:
+        for x in range(sw):
+            mask[x] = 0
+            mask[(sh - 1) * sw + x] = 0
+        for y in range(sh):
+            mask[y * sw] = 0
+            mask[y * sw + sw - 1] = 0
+    mask = bytes(mask)
+    min_mask_side = max(
+        1, (CV_MIN_SIDE + CV_DOWNSCALE - 1) // CV_DOWNSCALE)
     boxes = []
-    for comp_id, comp in enumerate(raw_comps, 1):
-        raw_box = _comp_to_box(comp[:5], width, height)
-        if raw_box is None:
+    for ox, oy, bw, bh, count, runs in _find_enclosed_regions(
+            mask, sw, sh):
+        if bw < min_mask_side or bh < min_mask_side:
             continue
-        if _too_large(raw_box, width, height):
-            boxes.append(raw_box)
-            continue
-        x0, y0, x1, y1 = comp[0], comp[1], comp[2], comp[3]
-        lw = x1 - x0 + 1
-        lh = y1 - y0 + 1
-        local = bytearray(lw * lh)
-        for y in range(y0, y1 + 1):
-            row = y * sw
-            lrow = (y - y0) * lw
-            for x in range(x0, x1 + 1):
-                if raw_labels[row + x] == comp_id:
-                    local[lrow + (x - x0)] = 1
-        for piece in _split_bridge_component(
-                bytes(local), lw, lh, x0, y0, width, height):
-            box = _comp_to_box(piece, width, height)
+        cols, rows = _counts_from_runs(runs, ox, oy, bw, bh)
+        if _neck_cuts(cols) or _neck_cuts(rows):
+            region = _extract_region(runs, ox, oy, bw, bh)
+            pieces = _split_region(
+                region, bw, bh, ox, oy, width, height)
+        else:
+            pieces = [(ox, oy, bw, bh, count)]
+        for x0, y0, pw, ph, pcount in pieces:
+            box = _valid_piece(
+                x0, y0, x0 + pw - 1, y0 + ph - 1,
+                pcount, width, height)
             if box is not None:
                 boxes.append(box)
-    # Over-limit components (such as the full-frame edge ring a uniform
-    # image produces) are dropped before merging so they cannot act as a
-    # merge hub for unrelated components.
-    boxes = [b for b in boxes if not _too_large(b, width, height)]
-    while True:
-        merged = _merge_boxes(boxes, CV_MERGE_GAP, width, height)
-        if len(merged) == len(boxes):
-            boxes = merged
-            break
-        boxes = merged
-    boxes = [b for b in boxes if _keep_box(b, width, height)]
     boxes = _dedupe_boxes(boxes)
     boxes.sort(key=lambda b: (-b["edges"], -(b["w"] * b["h"]),
                               b["y"], b["x"]))
