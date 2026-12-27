@@ -20,9 +20,11 @@ verify the result with minimal vision round trips.
   and uses the real shared pointer via `kwinpointer` for clicks, scrolls and
   drags by default, leaving the pointer at the action endpoint and moving the
   overlay indicator there without hiding it or restoring the pointer.
-  `--x11-silent` selects the optional X11 hit-test/`xwin click` path. Post-action
-  diff images are verification-only and do not replace the explicit shot
-  coordinate state.
+  `--x11-silent` selects the optional X11 hit-test/`xwin click` path. With a
+  window source, shared-pointer clicks use mapped root coordinates and hit
+  topmost content; keep the target topmost with a fresh shot or use
+  `--x11-silent` for X11 window-targeted clicks. Post-action diff images are
+  verification-only and do not replace the explicit shot coordinate state.
 - Fast KWin ScreenShot2 vision through `shot.py`: desktop and X11 window
   captures, detail crops and changed-region diffs without launching an
   external compositor screenshot tool. Default desktop capture uses the
@@ -203,10 +205,12 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   endpoint and the overlay ownership indicator moves there without hiding the
   overlay or restoring the pointer. The optional `--x11-silent` click path
   uses X11 hit-testing/`xwin` and falls back to the shared pointer when no X11
-  window is hit. Scroll values are wheel notches (positive down/right, negative
-  up/left); drag defaults to 350 ms and accepts `--ms` from 0 to 600000
-  inclusive. Output prints `method=shared-pointer ... pointer_left=x,y` for
-  shared-pointer actions.
+  window is hit. Window-state shared-pointer clicks hit topmost content at
+  mapped root coordinates; keep the target topmost with a fresh shot or use
+  `--x11-silent` for X11 window-targeted clicks. Scroll values are wheel
+  notches (positive down/right, negative up/left); drag defaults to 350 ms and
+  accepts `--ms` from 0 to 600000 inclusive. Output prints
+  `method=shared-pointer ... pointer_left=x,y` for shared-pointer actions.
 - `skill/scripts/shot.py`: primary screenshot CLI and library. Provides
   KWin ScreenShot2 desktop and X11 window capture, crops, changed-region
   diffs, JSON, `--settle`, `--wait-change`, `--regions` and `--show-overlay`.
@@ -242,11 +246,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/xwin.c`: X11 window metadata, hit-testing, activation and
   silent window-local clicks/keys.
 - `skill/scripts/kwinpointer.c`: KDE fake-input helper to inspect, move,
-  click, wheel-scroll and drag the shared system pointer. Scroll takes wheel
-  notches; each notch sends 10 axis units on horizontal/vertical axes (the
-  calibrated unit for this tested KDE session; positive down/right, negative
-  up/left, zero axes skipped). Drag uses left button 272 with smooth absolute
-  motion and safe button release.
+  click, wheel-scroll and drag the shared system pointer. `kwinpointer pos`
+  uses XQueryPointer and can be stale over native Wayland surfaces; pointer
+  moves, clicks, scrolls, drags and the overlay indicator still work. Scroll
+  takes wheel notches; each notch sends 10 axis units on horizontal/vertical
+  axes (the calibrated unit for this tested KDE session; positive down/right,
+  negative up/left, zero axes skipped). Drag uses left button 272 with smooth
+  absolute motion and safe button release.
 - `skill/scripts/session_env.py`: scans same-UID `/proc/*/environ` for
   `plasmashell` and fills missing KDE session variables in Python entry points
   without overriding existing values.
@@ -278,8 +284,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   endpoint, and move the overlay indicator there without hiding the overlay or
   restoring the pointer; output prints `pointer_left=x,y`. `--x11-silent` is an
   optional click path using X11 hit-testing/`xwin` with shared-pointer fallback
-  when no X11 window is hit. Direct `kwinpointer` scroll values are wheel
-  notches (positive down/right, negative up/left); the calibrated unit is 10
+  when no X11 window is hit. Window-state shared-pointer clicks use mapped root
+  coordinates and hit topmost content; keep the target topmost with a fresh
+  shot or use `--x11-silent` for X11 window-targeted clicks. `kwinpointer pos`
+  uses XQueryPointer and can be stale over native Wayland surfaces; the actual
+  pointer moves, actions and overlay indicator still work. Direct
+  `kwinpointer` scroll values are wheel notches (positive down/right, negative
+  up/left); the calibrated unit is 10
   fake-input axis units per notch on the tested KDE Plasma 6.8.4 session. Drag
   `--ms` must be between 0 and 600000 inclusive (default 350). Move the pointer
   only deliberately for the task, do not race the user's own mouse, and do not

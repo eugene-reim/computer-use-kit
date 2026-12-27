@@ -286,7 +286,7 @@ class UiSharedPointerTests(unittest.TestCase):
             self._cursor("click"),
         ])
 
-    def test_shared_pointer_scroll_failure_updates_overlay_without_restore(self):
+    def test_shared_pointer_scroll_failure_skips_overlay(self):
         def handler(cmd_s):
             if Path(cmd_s[0]).name == "kwinpointer" and \
                     cmd_s[1] == "scroll":
@@ -295,13 +295,12 @@ class UiSharedPointerTests(unittest.TestCase):
 
         commands, fake_run = self._fake_run(handler)
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            with self.assertRaises(ui.UIError):
+            with self.assertRaises(ui.UIError) as cm:
                 ui.shared_pointer_scroll(self.session, 900, 500, 2, 0)
+        self.assertIn("scroll failed", str(cm.exception))
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "900", "500", "0"]),
             ("kwinpointer", ["scroll", "2", "0"]),
-            self._cursor("move", "900", "500", "120"),
-            self._cursor("click"),
         ])
 
     def test_shared_pointer_drag_order_and_overlay(self):
@@ -315,7 +314,7 @@ class UiSharedPointerTests(unittest.TestCase):
             self._cursor("click"),
         ])
 
-    def test_shared_pointer_drag_failure_updates_overlay_at_end(self):
+    def test_shared_pointer_drag_failure_skips_overlay(self):
         def handler(cmd_s):
             if Path(cmd_s[0]).name == "kwinpointer" and \
                     cmd_s[1] == "drag":
@@ -324,13 +323,12 @@ class UiSharedPointerTests(unittest.TestCase):
 
         commands, fake_run = self._fake_run(handler)
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            with self.assertRaises(ui.UIError):
+            with self.assertRaises(ui.UIError) as cm:
                 ui.shared_pointer_drag(
                     self.session, 100, 120, 400, 420, 350)
+        self.assertIn("drag failed", str(cm.exception))
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["drag", "100", "120", "400", "420", "350"]),
-            self._cursor("move", "400", "420", "120"),
-            self._cursor("click"),
         ])
 
     def test_shared_pointer_click_order_and_overlay(self):
@@ -356,7 +354,7 @@ class UiSharedPointerTests(unittest.TestCase):
             self._cursor("click"),
         ])
 
-    def test_shared_pointer_click_failure_updates_overlay_without_restore(self):
+    def test_shared_pointer_click_failure_skips_overlay(self):
         def handler(cmd_s):
             if Path(cmd_s[0]).name == "kwinpointer" and \
                     cmd_s[1] == "click":
@@ -365,14 +363,129 @@ class UiSharedPointerTests(unittest.TestCase):
 
         commands, fake_run = self._fake_run(handler)
         with mock.patch.object(ui, "run", side_effect=fake_run):
-            with self.assertRaises(ui.UIError):
+            with self.assertRaises(ui.UIError) as cm:
                 ui.shared_pointer_click(self.session, 300, 200, "left", 1)
+        self.assertIn("click failed", str(cm.exception))
         self.assertEqual(self._seq(commands), [
             ("kwinpointer", ["move", "300", "200", "0"]),
             ("kwinpointer", ["click", "272"]),
-            self._cursor("move", "300", "200", "120"),
-            self._cursor("click"),
         ])
+
+    def test_click_overlay_failure_keeps_result_and_post_shot(self):
+        state = self._make_state()
+        args = argparse.Namespace(
+            x=300.0, y=200.0, button="left", double=False,
+            no_shot=False, shot=False, x11_silent=False)
+
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "cursorctl.py" and \
+                    cmd_s[3] == "click":
+                raise ui.UIError("overlay click failed")
+            return None
+
+        commands, fake_run = self._fake_run(handler)
+        post = mock.Mock(return_value=state)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                mock.patch.object(ui, "post_shot", post), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_click_at(args, self.session)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("click method=shared-pointer", text)
+        self.assertIn("root=300,200", text)
+        self.assertIn("pointer_left=300,200", text)
+        self.assertIn("overlay update failed", err.getvalue())
+        self.assertIn("overlay click failed", err.getvalue())
+        post.assert_called_once_with(
+            self.session, state, "desktop", None, None)
+        self.assertIn(("kwinpointer", ["move", "300", "200", "0"]),
+                      self._seq(commands))
+        self.assertIn(("kwinpointer", ["click", "272"]),
+                      self._seq(commands))
+        self.assertIn(self._cursor("move", "300", "200", "120"),
+                      self._seq(commands))
+        self.assertIn(self._cursor("click"), self._seq(commands))
+
+    def test_scroll_overlay_failure_keeps_result_and_post_shot(self):
+        state = self._make_state()
+        args = argparse.Namespace(
+            x=300.0, y=200.0, dy=3.0, dx=0.0,
+            no_shot=False, shot=False)
+
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "cursorctl.py" and \
+                    cmd_s[3] == "move":
+                raise ui.UIError("overlay move failed")
+            return None
+
+        commands, fake_run = self._fake_run(handler)
+        post = mock.Mock(return_value=state)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                mock.patch.object(ui, "post_shot", post), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_scroll_at(args, self.session)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("scroll method=shared-pointer", text)
+        self.assertIn("root=300,200", text)
+        self.assertIn("pointer_left=300,200", text)
+        self.assertIn("overlay update failed", err.getvalue())
+        self.assertIn("overlay move failed", err.getvalue())
+        post.assert_called_once_with(
+            self.session, state, "desktop", None, None)
+        self.assertIn(("kwinpointer", ["move", "300", "200", "0"]),
+                      self._seq(commands))
+        self.assertIn(("kwinpointer", ["scroll", "3", "0"]),
+                      self._seq(commands))
+        self.assertIn(self._cursor("move", "300", "200", "120"),
+                      self._seq(commands))
+        self.assertNotIn(self._cursor("click"), self._seq(commands))
+
+    def test_drag_overlay_failure_keeps_result_and_post_shot(self):
+        state = self._make_state()
+        args = argparse.Namespace(
+            x1=10.0, y1=20.0, x2=30.0, y2=40.0, ms=300,
+            no_shot=False, shot=False)
+
+        def handler(cmd_s):
+            if Path(cmd_s[0]).name == "cursorctl.py":
+                raise ui.UIError("overlay unavailable")
+            return None
+
+        commands, fake_run = self._fake_run(handler)
+        post = mock.Mock(return_value=state)
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.object(ui, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "active_xid", return_value=None), \
+                mock.patch.object(ui, "post_shot", post), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = ui.cmd_drag_at(args, self.session)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("drag method=shared-pointer", text)
+        self.assertIn("start=10,20", text)
+        self.assertIn("end=30,40", text)
+        self.assertIn("pointer_left=30,40", text)
+        self.assertIn("overlay update failed", err.getvalue())
+        self.assertIn("overlay unavailable", err.getvalue())
+        post.assert_called_once_with(
+            self.session, state, "desktop", None, None)
+        self.assertIn(
+            ("kwinpointer", ["drag", "10", "20", "30", "40", "300"]),
+            self._seq(commands))
+        self.assertIn(self._cursor("move", "30", "40", "120"),
+                      self._seq(commands))
+        self.assertNotIn(self._cursor("click"), self._seq(commands))
 
     def test_scroll_pixel_maps_through_state(self):
         self._make_state(root_x=100, root_y=200, full_w=1000, full_h=800,

@@ -47,7 +47,10 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   windows and `xwaylandvideobridge`/recording bridge) and uses `xwin click`
   when one is found, falling back to the shared pointer when no X11 window is
   hit. The overlay indicator stays separate from the shared pointer and
-  marks the action point.
+  marks the action point. With a window source, the default shared-pointer
+  path clicks the mapped root coordinates, which hits the topmost content
+  there; keep the target window topmost and take a fresh `ui.py shot`, or use
+  `--x11-silent` to target an X11 window directly.
 - Default post-click capture uses the compatible `look.py changed` wrapper
   (backed by `shot.py`) for the window or desktop (`--no-shot` disables it).
   The diff output is verification-only: it prints `click-state=unchanged` and
@@ -251,7 +254,8 @@ given.
      pid file.
      For native Wayland surfaces where XSendEvent cannot reach the window, use
      keyboard input or `kwinpointer` (which moves the shared pointer); the
-     optional `ui.py click --x11-silent` path handles X11 clicks.
+     optional `ui.py click-pixel --x11-silent` and `ui.py click-at --x11-silent`
+     paths handle X11 clicks.
      `cursorctl.py` accepts `--session` and `--agent`; by default the agent and
      session title come from the read-only OpenCode database lookup and the
      color from the session hash. Coordinates such as `X,Y` are root layout
@@ -259,17 +263,20 @@ given.
 4. **Shared pointer via KDE fake input (`scripts/kwinpointer`).** This is the
    primary mouse-input route used by `ui.py` click, scroll and drag. Use it
    directly when needed, including native Wayland surfaces that ignore
-   XSendEvent. `kwinpointer pos` is read-only; `move`, `click`, `double`,
-   `down`, `up`, `scroll` and `drag` move, click, scroll or drag with the
-   shared real Wayland pointer. `scroll` values are wheel notches (positive
-   down/right, negative up/left); `drag` uses the left button with smooth
-   motion in the given milliseconds (default 350). Move first, confirm with
-   `shot.py` (or the `look.py` wrapper), then click; never race the user's
-   mouse. `ui.py` leaves the pointer at the action endpoint and updates the
-   overlay indicator there; no automatic pointer restore happens.
+   XSendEvent. `kwinpointer pos` is read-only but uses XQueryPointer and can
+   report stale coordinates over native Wayland surfaces; `move`, `click`,
+   `double`, `down`, `up`, `scroll` and `drag` still move, click, scroll or
+   drag with the shared real Wayland pointer, and the overlay indicator tracks
+   actions. `scroll` values are wheel notches (positive down/right, negative
+   up/left); `drag` uses the left button with smooth motion in the given
+   milliseconds (default 350). Move first, confirm with `shot.py` (or the
+   `look.py` wrapper), then click; never race the user's mouse. `ui.py` leaves
+   the pointer at the action endpoint and updates the overlay indicator there;
+   no automatic pointer restore happens.
 5. **Direct XSendEvent fallback (`scripts/xwin`).** Use for window metadata,
-   events or the optional `ui.py click --x11-silent` path when `kwinpointer`
-   is not wanted: `xwin click <xid>
+   events or the optional `ui.py click-pixel --x11-silent` /
+   `ui.py click-at --x11-silent` paths when `kwinpointer` is not wanted:
+   `xwin click <xid>
 X Y [button=1] [count=1]`, `type`, `key`, `selectall`, `altkey`, `active`,
    `hittest X Y`. Coordinates are window-local; click targets the deepest
    visible child window under that point, and `button`/`count` support double
@@ -606,7 +613,9 @@ clicking a text field or clearing it can clear the list selection.
   then uses a scaled full view. State is keyed by XID, so restarting an app
   starts a fresh baseline.
 - `kwinpointer` moves the shared system cursor. If the user moves the mouse at
-  the same time, re-check `kwinpointer pos` before clicking; do not race.
+  the same time, do not race. `kwinpointer pos` uses XQueryPointer and can be
+  stale over native Wayland surfaces; the pointer itself still moves and real
+  actions plus the overlay indicator still work.
 - `shot.py`/`look.py` metadata mapping uses image pixels in the saved view,
   not native window pixels when `scale != 1`; convert before calling
   `cursorctl.py move`, `cursorctl.py clickat` or `xwin`.
@@ -632,10 +641,12 @@ clicking a text field or clearing it can clear the list selection.
 - `cursorctl.py` auto-starts one daemon per session socket. Use `--session` to
   target another session; use `quit` to remove that session's socket and stop
   its daemon. Stale sockets are removed by the daemon on startup.
-- `kwinpointer pos` is the read-only check for the shared system pointer; the
-  overlay indicator does not change those coordinates. `ui.py` click, scroll
-  and drag use the real shared pointer, leave it at the action endpoint and
-  move the overlay indicator there without hiding it or restoring the pointer.
+- `kwinpointer pos` is the read-only XQueryPointer check for the shared system
+  pointer and can be stale over native Wayland surfaces; the actual pointer
+  still moves and real actions work. The overlay indicator does not change
+  pointer coordinates. `ui.py` click, scroll and drag use the real shared
+  pointer, leave it at the action endpoint and move the overlay indicator
+  there without hiding it or restoring the pointer.
   Output prints `pointer_left=x,y`. Scroll/drag notches map to 10 fake-input
   axis units per notch on this tested KDE Plasma 6.8.4 session; positive values
   scroll down/right and negative up/left.
@@ -649,6 +660,10 @@ clicking a text field or clearing it can clear the list selection.
   extents can still be valid relative to the window), so `ui.py find` skips
   overlay placement when extents look invalid but still performs the AT-SPI
   action; the shared pointer is not moved by AT-SPI actions.
+- Window-state `ui.py click-pixel` with the shared pointer clicks the mapped
+  root point, which hits topmost content there. Keep the target window topmost
+  and take a fresh `ui.py shot`, or use `--x11-silent` for X11
+  window-targeted clicks.
 - `ui.py shot` state is keyed per session under `/tmp/opencode/computer-use/`
   and is updated by explicit shots and new-window captures. Post-click diff
   output prints `click-state=unchanged` and does not replace the coordinate
