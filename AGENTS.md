@@ -48,13 +48,19 @@ alone when the UI change must also be verified with a screenshot.
   `look.py` is a compatible wrapper for existing commands.
 - `ui.py` click, scroll and drag use the real shared pointer, leave it at the
   action endpoint, and move the overlay ownership indicator there; they do not
-  restore the pointer or hide the overlay. The overlay daemon starts hidden
-  and draws nothing at its fallback point; click/scroll placement snaps
-  immediately to the target and drags synchronize the indicator before and
-  during the background kwinpointer process with smoothstep motion. Move the
-  pointer only deliberately
-  for the task, never race the user's mouse, and use the optional `--x11-silent`
-  path only when requested. `ukey.py type` leaves the US layout active by
+  restore the pointer or hide the overlay. The overlay is strictly an
+  indicator, never a second cursor: only `ui.py` real-pointer actions may move
+  or trigger indicator effects, sending internal commands directly to the
+  daemon socket. Manual indicator movement or click is forbidden for agents,
+  demos and verification; there is no public CLI command for it. The overlay
+  daemon starts hidden and draws nothing at its fallback point; click/scroll
+  placement snaps immediately to the target and drags synchronize the
+  indicator before and during the background kwinpointer process with
+  smoothstep motion. Use `ui.py` real-pointer actions only for verification
+  and demos. Move the pointer only deliberately for the task, never race the
+  user's mouse, and use the optional `--x11-silent` path only when requested.
+  `cursorctl.py` is lifecycle/identity only (`status`, `show`, `hide`,
+  `label`, `quit`). `ukey.py type` leaves the US layout active by
   default; use `--restore-layout` only when restoration is wanted.
 - Keep overlays hidden or cleanly stopped after scratch tests. For scratch
   tests, capture the user's original pointer position and keyboard layout
@@ -75,10 +81,11 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping;
   real shared-pointer click, scroll and drag by default with `pointer_left`
   output, optional `--x11-silent` X11 click path, best-effort overlay updates
-  (instant click/scroll placement plus button-specific pulse and chevrons,
-  synchronized background-drag animation with direct daemon-socket endpoint
-  move and press-delay accounting) and stable post-shot diffs; no automatic
-  pointer restore.
+  through direct daemon-socket commands (auto-starting via `cursorctl status`
+  when needed; instant click/scroll placement plus button-specific pulse and
+  chevrons, synchronized background-drag animation with direct daemon-socket
+  endpoint move and press-delay accounting) and stable post-shot diffs; no
+  automatic pointer restore and no manual indicator movement path.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -88,10 +95,11 @@ alone when the UI change must also be verified with a screenshot.
   excludes the overlay without hiding it; `--show-overlay` includes it.
 - `skill/scripts/look.py`: compatibility wrapper re-exporting `shot.py`
   helpers and delegating its CLI to `shot.main()`.
-- `skill/scripts/cursorctl.py`: per-session overlay indicator client.
-  Commands include `click [left|right|middle]`, `scroll DY [DX]`,
-  `drag-start`, `drag-end` and `drag-cancel` alongside `move`, `show`, `hide`,
-  `status`, `clickat`, `label` and `quit`.
+- `skill/scripts/cursorctl.py`: per-session overlay indicator lifecycle and
+  identity client. Public CLI commands are `status`, `show`, `hide`, `label`
+  and `quit` only. The daemon Unix protocol keeps internal `move`, `click`,
+  `scroll` and `drag-*` commands for `ui.py` real-pointer actions, but they are
+  not exposed on the CLI; there is no manual indicator cursor path.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
   320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
   thin colored ring and compact label pill (no second arrow), movement trail,

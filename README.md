@@ -19,7 +19,10 @@ verify the result with minimal vision round trips.
   final pulse. The daemon starts hidden and draws nothing at its fallback
   position until an explicit show or action; first move snaps to its target.
   Screenshots hide the overlay by default, so these effects are user-facing
-  feedback only.
+  feedback only. The overlay is strictly an indicator, never a second cursor:
+  only `ui.py` real-pointer actions send internal move/click/scroll/drag
+  commands directly to the daemon socket; manual indicator movement or click is
+  not exposed on the `cursorctl.py` CLI.
 - `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
   `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `find`, `windows` and
   `active`. It maps image pixels to root coordinates, keeps per-session state
@@ -33,7 +36,10 @@ verify the result with minimal vision round trips.
   a direct daemon-socket smoothstep move synchronized to kwinpointer's press
   delay and duration, and finish with a pulse; failed or timed-out drags
   cancel the overlay drag state. Overlay updates are best-effort and warn instead
-  of failing an action that already moved the pointer. `--x11-silent` selects
+  of failing an action that already moved the pointer. `ui.py` sends indicator
+  protocol commands directly over the daemon socket, auto-starting the daemon
+  through `cursorctl.py status` only when needed; there is no separate overlay
+  cursor path. `--x11-silent` selects
   the optional X11 hit-test/`xwin click` path. With a window source,
   shared-pointer clicks use mapped root coordinates and hit topmost content;
   keep the target topmost with a fresh shot or use `--x11-silent` for X11
@@ -165,14 +171,11 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 ./ocr.py find "Save"
 ./ocr.py find "Save" --image /path/printed/by/look-or-ui.jpg
 
-# Overlay indicator control
+# Overlay indicator lifecycle (movement/click effects are internal to ui.py)
 ./cursorctl.py status
-./cursorctl.py move 1200 700 160
-./cursorctl.py click right
-./cursorctl.py scroll 2 0
-./cursorctl.py drag-start
-./cursorctl.py drag-end
-./cursorctl.py clickat 0x2e0000c 105 12 140
+./cursorctl.py label "S2MM: continuation"
+./cursorctl.py hide
+./cursorctl.py show
 ./cursorctl.py quit
 
 # Self-check
@@ -242,13 +245,13 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/look.py`: compatibility wrapper that re-exports the public
   helpers from `shot.py` and delegates its CLI to `shot.main()` for existing
   `ui.py`, `doctor.py` and documented commands.
-- `skill/scripts/cursorctl.py`: client for the per-session overlay indicator
-  daemon. Commands include `status`, `show`, `hide`, `move`,
-  `click [left|right|middle]`, `clickat`, `scroll DY [DX]`, `drag-start`,
-  `drag-end`, `drag-cancel`, `label` and `quit`; commands position the
-  indicator and trigger its action dynamics. Manual `move X Y [ms]` keeps
-  smoothstep easing; `ui.py` uses instant `move ... 0` for click/scroll
-  placement and a direct daemon-socket endpoint move only for drag sync.
+- `skill/scripts/cursorctl.py`: lifecycle and identity client for the
+  per-session overlay indicator daemon. Public commands are `status`, `show`,
+  `hide`, `label TEXT` and `quit` only. The daemon Unix protocol keeps internal
+  `move`, `click [left|right|middle]`, `scroll DY [DX]` and `drag-start` /
+  `drag-end` / `drag-cancel` commands for `ui.py` real-pointer actions; they
+  are not public CLI commands. `ui.py` sends those commands directly to the
+  socket and auto-starts the daemon via `status` when needed.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
   320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
   soft radial halo plus a thin colored ring and compact dark label pill (no
@@ -306,13 +309,20 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   shared pointer, XWayland/X11 for X11 window controls, AT-SPI where apps
   expose it and uinput for keyboard combos. Native Wayland apps may ignore X11
   synthetic events.
-- **Real pointer is primary; no automatic restore.** The separate overlay
-  indicator draws a soft halo, thin colored ring and label with action
+- **Real pointer is primary; indicator only; no automatic restore.** The
+  overlay indicator draws a soft halo, thin colored ring and label with action
   dynamics and never draws a second arrow or moves the shared system pointer;
-  screenshots still exclude it by default. `ui.py` click, scroll and drag use
-  the real shared pointer through KWin fake input, leave it at the action
-  endpoint, and move the overlay indicator there without hiding the overlay or
-  restoring the pointer; output prints `pointer_left=x,y`. `--x11-silent` is an
+  screenshots still exclude it by default. Only `ui.py` real-pointer click,
+  scroll and drag actions may move or trigger indicator effects, sending
+  internal commands directly to the daemon socket with the same root
+  coordinates as the real pointer action. Manual indicator movement/click is
+  forbidden for agents, demos and verification; `cursorctl.py` is lifecycle and
+  identity only (`status`, `show`, `hide`, `label`, `quit`), and verification
+  or demos must use `ui.py` real-pointer actions only. `ui.py` click, scroll
+  and drag use the real shared pointer through KWin fake input, leave it at the
+  action endpoint, and move the overlay indicator there without hiding the
+  overlay or restoring the pointer; output prints `pointer_left=x,y`.
+  `--x11-silent` is an
   optional click path using X11 hit-testing/`xwin` with shared-pointer fallback
   when no X11 window is hit. Window-state shared-pointer clicks use mapped root
   coordinates and hit topmost content; keep the target topmost with a fresh
