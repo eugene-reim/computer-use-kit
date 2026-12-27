@@ -2,6 +2,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from PIL import Image, ImageDraw
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skill" / "scripts"))
 
@@ -97,3 +99,49 @@ class ElementParseTests(unittest.TestCase):
         ]}
         elems = element_map.ocr_elements(data, _state())
         self.assertEqual(elems[0]["label"], 'He said "hi"\nnext')
+
+
+class ElementCvTests(unittest.TestCase):
+    def _buttons_image(self, count=5):
+        im = Image.new("RGB", (400, 300), (240, 240, 240))
+        draw = ImageDraw.Draw(im)
+        for i in range(count):
+            x = 20 + i * 70
+            draw.rectangle([x, 60, x + 40, 90], fill=(40, 40, 40))
+        return im
+
+    def test_cv_finds_drawn_rectangle(self):
+        im = Image.new("RGB", (300, 200), (245, 245, 245))
+        ImageDraw.Draw(im).rectangle([80, 50, 140, 100], fill=(30, 30, 30))
+        boxes = element_map.cv_candidates(im)
+        self.assertTrue(any(
+            b["x"] < 140 and b["x"] + b["w"] > 80
+            and b["y"] < 100 and b["y"] + b["h"] > 50 for b in boxes))
+        self.assertFalse(any(b["w"] > 250 and b["h"] > 150 for b in boxes))
+
+    def test_cv_uniform_image_is_empty(self):
+        im = Image.new("RGB", (300, 200), (250, 250, 250))
+        self.assertEqual(element_map.cv_candidates(im), [])
+
+    def test_cv_ignores_tiny_speckles(self):
+        im = Image.new("RGB", (300, 200), (250, 250, 250))
+        ImageDraw.Draw(im).point([(10, 10)], fill=(0, 0, 0))
+        self.assertEqual(element_map.cv_candidates(im), [])
+
+    def test_cv_elements_caps_and_shapes(self):
+        elems = element_map.cv_elements(self._buttons_image(), _state(), cv_max=2)
+        self.assertEqual(len(elems), 2)
+        for el in elems:
+            self.assertEqual(el["source"], "cv")
+            self.assertEqual(el["kind"], "region")
+            self.assertEqual(el["label"], "")
+            x, y = el["box"]["x"], el["box"]["y"]
+            self.assertGreaterEqual(x, 0)
+            self.assertGreaterEqual(y, 0)
+            self.assertLessEqual(x + el["box"]["w"], 1280)
+            self.assertLessEqual(y + el["box"]["h"], 720)
+
+    def test_cv_elements_zero_cap_returns_empty(self):
+        self.assertEqual(
+            element_map.cv_elements(self._buttons_image(), _state(), cv_max=0),
+            [])
