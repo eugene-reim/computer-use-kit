@@ -212,16 +212,12 @@ def overlay_move_pulse(session, x, y):
 
 
 def _shared_pointer_action(session, endpoint_x, endpoint_y, action):
+    action()
     try:
-        action()
-    except Exception:
-        try:
-            overlay_move_pulse(session, endpoint_x, endpoint_y)
-        except UIError as overlay_error:
-            print("ui.py: warning: overlay update failed: %s" % overlay_error,
-                  file=sys.stderr)
-        raise
-    overlay_move_pulse(session, endpoint_x, endpoint_y)
+        overlay_move_pulse(session, endpoint_x, endpoint_y)
+    except UIError as overlay_error:
+        print("ui.py: warning: overlay update failed: %s" % overlay_error,
+              file=sys.stderr)
 
 
 def number_text(value):
