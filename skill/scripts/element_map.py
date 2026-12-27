@@ -1,6 +1,7 @@
 """Parse AT-SPI and OCR elements and normalize boxes to a screenshot view."""
 
 import re
+from array import array
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -161,6 +162,9 @@ CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
 # merged so adjacent controls do not chain into one box; a valid control may
 # still absorb nearby invalid fragments
 CV_MIN_SIDE = 14          # drop candidates narrower or shorter than this
+CV_BRIDGE_MIN_RUN = 14    # keep horizontal/vertical mask runs at least this
+# long when splitting bridge components; valid rectangular control sides are
+# at least CV_MIN_SIDE long, while tiny in-gap fragment bridges are shorter
 CV_MAX_AREA_RATIO = 0.15  # drop candidates covering more of the image area
 CV_MAX_SPAN_RATIO = 0.60  # drop candidates wider/taller than this ratio
 CV_DEDUPE_OVERLAP = 0.80  # drop duplicate candidates covering this much of
@@ -168,14 +172,23 @@ CV_DEDUPE_OVERLAP = 0.80  # drop duplicate candidates covering this much of
 CV_DEDUPE_AREA_RATIO = 0.25  # minimum smaller/larger area ratio for duplicates
 
 
-def _edge_components(mask, sw, sh):
-    """Label 8-connected components of a binary mask (one byte per pixel)."""
-    visited = bytearray(sw * sh)
+def _label_components(mask, sw, sh, owners=None):
+    """Label 8-connected components of a binary mask (one byte per pixel).
+
+    Returns ``(labels, comps)`` where ``labels`` maps pixel index to component
+    id and each comp is ``(min_x, min_y, max_x, max_y, count, owner)``.
+    ``owner`` is ``owners[start]`` when provided, else None.
+    """
+    labels = array("i", [0]) * (sw * sh)
     comps = []
+    next_label = 1
     for start in range(sw * sh):
-        if not mask[start] or visited[start]:
+        if not mask[start] or labels[start]:
             continue
-        visited[start] = 1
+        label = next_label
+        next_label += 1
+        labels[start] = label
+        owner = owners[start] if owners is not None else None
         stack = [start]
         min_x = max_x = start % sw
         min_y = max_y = start // sw
@@ -201,11 +214,48 @@ def _edge_components(mask, sw, sh):
                 row = ny * sw
                 for nx in range(x0, x1 + 1):
                     nidx = row + nx
-                    if mask[nidx] and not visited[nidx]:
-                        visited[nidx] = 1
+                    if mask[nidx] and not labels[nidx]:
+                        labels[nidx] = label
                         stack.append(nidx)
-        comps.append((min_x, min_y, max_x, max_y, count))
-    return comps
+        comps.append((min_x, min_y, max_x, max_y, count, owner))
+    return labels, comps
+
+
+def _edge_components(mask, sw, sh):
+    """Return 8-connected component boxes as 5-tuples."""
+    _labels, comps = _label_components(mask, sw, sh)
+    return [comp[:5] for comp in comps]
+
+
+def _long_run_mask(mask, sw, sh, min_run):
+    """Keep pixels that belong to a horizontal or vertical run >= min_run."""
+    out = bytearray(sw * sh)
+    for y in range(sh):
+        row = y * sw
+        x = 0
+        while x < sw:
+            if not mask[row + x]:
+                x += 1
+                continue
+            x0 = x
+            while x < sw and mask[row + x]:
+                x += 1
+            if x - x0 >= min_run:
+                for xx in range(x0, x):
+                    out[row + xx] = 1
+    for x in range(sw):
+        y = 0
+        while y < sh:
+            if not mask[y * sw + x]:
+                y += 1
+                continue
+            y0 = y
+            while y < sh and mask[y * sw + x]:
+                y += 1
+            if y - y0 >= min_run:
+                for yy in range(y0, y):
+                    out[yy * sw + x] = 1
+    return bytes(out)
 
 
 def _gap_between(a, b):
@@ -331,16 +381,39 @@ def cv_candidates(image):
     edges = gray.filter(ImageFilter.FIND_EDGES)
     table = [255 if v >= CV_EDGE_THRESHOLD else 0 for v in range(256)]
     mask = edges.point(table).tobytes()
-    boxes = []
-    for min_x, min_y, max_x, max_y, count in _edge_components(mask, sw, sh):
+    raw_labels, raw_comps = _label_components(mask, sw, sh)
+    min_run = max(2, CV_BRIDGE_MIN_RUN // CV_DOWNSCALE)
+    clean_mask = _long_run_mask(mask, sw, sh, min_run)
+    _clean_labels, clean_comps = _label_components(
+        clean_mask, sw, sh, raw_labels)
+    clean_by_owner = {}
+    for comp in clean_comps:
+        clean_by_owner.setdefault(comp[5], []).append(comp[:5])
+
+    def to_box(comp):
+        min_x, min_y, max_x, max_y, count = comp
         x = min_x * CV_DOWNSCALE
         y = min_y * CV_DOWNSCALE
         x2 = min(width, (max_x + 1) * CV_DOWNSCALE)
         y2 = min(height, (max_y + 1) * CV_DOWNSCALE)
         if x2 <= x or y2 <= y:
+            return None
+        return {"x": x, "y": y, "w": x2 - x, "h": y2 - y,
+                "edges": count}
+
+    boxes = []
+    for comp_id, comp in enumerate(raw_comps, 1):
+        parts = []
+        for part in clean_by_owner.get(comp_id, []):
+            box = to_box(part)
+            if box is not None and _keep_box(box, width, height):
+                parts.append(box)
+        if len(parts) >= 2:
+            boxes.extend(parts)
             continue
-        boxes.append({"x": x, "y": y, "w": x2 - x, "h": y2 - y,
-                      "edges": count})
+        box = to_box(comp[:5])
+        if box is not None:
+            boxes.append(box)
     # Over-limit components (such as the full-frame edge ring a uniform
     # image produces) are dropped before merging so they cannot act as a
     # merge hub for unrelated components.
