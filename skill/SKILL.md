@@ -27,7 +27,8 @@ Post-click diffs are verification-only. `ui.py` prints
 `click-state=unchanged` and keeps the saved state from the last explicit
 `ui.py shot` (or new-window capture), so later `click-pixel` calls still map
 against that explicit shot. Run `ui.py shot` again to click from a new view.
-The same stable-state rule applies to default post-shots after scroll and drag.
+The same stable-state rule applies to default post-shots after scroll, drag and
+move.
 
 - `ui.py shot [--window XID] [--full] [--max-width W] [--out PATH]` prints
   look-style metadata (`path=... root=... crop=... view=... scale=...
@@ -37,14 +38,23 @@ mapping=... source=window|desktop xid=...`). By default it captures the
 - `ui.py click-pixel PX PY [--button left|right|middle] [--double]
 [--x11-silent] [--no-shot] [--shot]` reads the last shot state and clicks
   the mapped root point with the real shared pointer by default. When the
-  indicator daemon reports a known current position, the shared-pointer path
-  first glides the real pointer and indicator smoothly to the target with an
+  indicator daemon reports a known positioned start (`state` has
+  `positioned=1`, set after its first move), the shared-pointer path first
+  glides the real pointer and indicator smoothly to the target with an
   adaptive quick duration (120 to 260 ms, snapping for tiny distances or when
-  no start position is known), using `kwinpointer move-path ... --ready` and a
+  no start position is known, including a fresh unpositioned daemon at its
+  hidden fallback point), using `kwinpointer move-path ... --ready` and a
   direct daemon-socket `move` for the full duration so the smoothstep motion
-  and fading trail stay synchronized. A failed or timed-out glide cleans up
-  and falls back to an instant pointer move plus the action, with a warning
-  on stderr. `kwinpointer` then sends the click or double click (button codes
+  and fading trail stay synchronized. The glide starts from the daemon's last
+  known indicator/pointer point and can jump if the real pointer moved outside
+  `ui.py` actions or after overlay-only paths such as `find` or `--x11-silent`
+  clicks; use `move-at`/`move-pixel ... --ms 0` for a direct snap when a clean
+  start is needed. A failed or timed-out glide cleans up and falls back to an
+  instant pointer move plus the action, with a warning on stderr; if
+  `kwinpointer` fails, times out or is interrupted after the daemon move was
+  sent, cleanup sends best-effort `move-cancel` so the indicator stops at its
+  current animated point instead of continuing while the pointer stopped.
+  `kwinpointer` then sends the click or double click (button codes
   272/273/274), and the overlay plays a button-specific pulse at the point
   (left uses the session color, right is warm amber, middle is cyan). The
   pointer is left at the target; the overlay is not hidden and the pointer is
@@ -79,11 +89,13 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   negative values scroll up/left (for example `scroll-pixel 300 200 --dy 3`,
   `scroll-at 900 500 --dy -2 --dx 0`). They always use the real shared
   pointer. Like clicks, shared-pointer scrolls first glide the pointer and
-  indicator smoothly to the target when the daemon knows the current position
-  (adaptive 120 to 260 ms; snap when the distance is tiny or no start state is
-  known), with an instant move fallback if the glide fails, then
-  `kwinpointer scroll` at the target and directional scroll chevrons on the
-  indicator. No pointer restore or overlay hide/show happens. Default
+  indicator smoothly to the target when the daemon reports a known positioned
+  start (adaptive 120 to 260 ms; snap when the distance is tiny or no known
+  positioned state is available, including a fresh daemon), using the same
+  last-known-point caveat and best-effort `move-cancel` cleanup, with an
+  instant move fallback if the glide fails, then `kwinpointer scroll` at the
+  target and directional scroll chevrons on the indicator. No pointer restore
+  or overlay hide/show happens. Default
   post-shot is the stable-state flow; `--no-shot` skips it. Output prints
   method, root point, deltas and `pointer_left=x,y`.
 - `ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]` and
@@ -109,18 +121,25 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   pointer point to point from the mapped or root coordinates to the target
   without clicking (default 350 ms; `--ms` must be between 0 and 600000
   inclusive). When `--ms` is positive and the internal daemon `state` query
-  returns a known start position, they launch `kwinpointer move-path SX SY X Y
-  MS --ready` in the background, wait for its readiness line, then send the
-  raw daemon-socket `move X Y MS` command directly for the full duration so
-  the indicator smoothstep motion and fading trail match the real pointer.
-  `--ms 0` or no known daemon state snaps both the pointer and the indicator
-  directly to the target (auto-starting the daemon at most once for that
-  placement move). Pointer move-path failure or timeout cleans up and skips
-  the overlay motion; an overlay warning is best-effort and never fails a
+  returns a known positioned start (`positioned=1`; a fresh unpositioned
+  daemon is `positioned=0` and unknown), they launch `kwinpointer move-path
+  SX SY X Y MS --ready` in the background, wait for its readiness line, then
+  send the raw daemon-socket `move X Y MS` command directly for the full
+  duration so the indicator smoothstep motion and fading trail match the real
+  pointer. `--ms 0` or no known daemon state snaps both the pointer and the
+  indicator directly to the target (auto-starting the daemon at most once for
+  that placement move). Pointer move-path spawn failure, early failure,
+  readiness timeout or missing readiness line skips the overlay motion; if
+  `kwinpointer` fails, times out or is interrupted after the daemon move was
+  sent, best-effort `move-cancel` stops the indicator at its current animated
+  point without jumping to the target instead of letting it continue while
+  the pointer stopped. An overlay warning is best-effort and never fails a
   pointer move that succeeded. The pointer stays at the endpoint, the default
   stable-state post-shot runs unless `--no-shot` is passed, and output prints
   `move method=shared-pointer start=x,y end=x,y ms=N pointer_left=x,y`.
-  No pointer restore or overlay hide/show happens.
+  No pointer restore or overlay hide/show happens. The same last-known-start
+  caveat as automatic glide applies; use `--ms 0` to snap directly to the
+  target.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
 [--shot]` uses AT-SPI through `ax.py click`, so accessible apps need no
   vision. On success it moves the overlay to the returned extents center when
@@ -156,7 +175,7 @@ given.
 - Never bypass a tool permission denial through shell, Python, git or another
   tool. Report it and stop that action.
 - The desktop belongs to the user. `ui.py` uses the real shared pointer for
-  click, scroll and drag by default and leaves it at the action endpoint; the
+  click, scroll, drag and move by default and leaves it at the action endpoint; the
   overlay ownership indicator marks that point without drawing a second
   cursor. The overlay is indicator-only: only `ui.py` real-pointer actions may
   move or trigger it, and manual indicator movement/click is forbidden for
@@ -249,12 +268,14 @@ given.
   Configure it with `--idle SECONDS` or `CURSOR_IDLE_SECONDS`. Internal
   `move`, `click`, `scroll` and `drag-*` protocol commands sent by `ui.py`
   real-pointer actions, plus `show` and `label`, reset the timer and re-show a
-  hidden overlay; `hide` hides it manually and `quit` stops the daemon and
-  removes its socket. `cursorctl.py` exposes only `status`, `show`, `hide`,
-  `label` and `quit`; it has no manual indicator movement/click command.
+  hidden overlay; `move-cancel` stops an active move animation without
+  resetting idle or showing; `hide` hides it manually and `quit` stops the
+  daemon and removes its socket. `cursorctl.py` exposes only `status`, `show`,
+  `hide`, `label` and `quit`; it has no manual indicator movement/click
+  command.
 - `scripts/kwinpointer` uses `org_kde_kwin_fake_input` v6 to move the shared
-  real Wayland pointer with absolute coordinates, click, scroll and drag; it
-  works across native Wayland, Xwayland and Wine windows. It needs
+  real Wayland pointer with absolute coordinates, click, scroll, drag and
+  move; it works across native Wayland, Xwayland and Wine windows. It needs
   `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` (normally inherited by the shell).
   `scroll VERTICAL [HORIZONTAL]` takes wheel notches (positive scrolls
   down/right, negative up/left; zero axes are skipped) and converts each notch
@@ -267,8 +288,13 @@ given.
   on completion, interruption or error. With `--ready` it prints and flushes
   `ready` after moving to the start, pressing the button and completing the
   roundtrip, immediately before the motion loop; without the flag it prints
-  nothing. It is the primary shared-pointer input for `ui.py` click, scroll
-  and drag; the overlay ring marks the point without drawing a second cursor.
+  nothing. `move-path X1 Y1 X2 Y2 [ms] [--ready]` moves the shared pointer
+  from the explicit start point to the end point with the same smoothstep
+  curve (`ms` from 0 to 600000 inclusive, default 350 ms); with `--ready` it
+  prints and flushes `ready` after the explicit start move, immediately before
+  motion, and the existing `move` command is unchanged. `kwinpointer` is the
+  primary shared-pointer input for `ui.py` click, scroll, drag and move; the
+  overlay ring marks the point without drawing a second cursor.
 
 ## Input routes, in order
 
@@ -309,14 +335,32 @@ given.
    - `ui.py` sends the internal daemon-socket protocol commands directly with
      the same root coordinates as the real pointer action:
      - `move X Y [ms]` smoothly moves the indicator center to root layout
-       coordinates (smoothstep easing matching `kwinpointer` drags), leaves a
-       short fading trail, resets the idle timer and re-shows the overlay if
-       hidden. The daemon starts hidden and draws nothing at its default
-       `500,300` point; the first move from hidden snaps directly to its target
-       instead of animating from the default. `ui.py` sends `ms=0` for click
-       and scroll actions so the indicator appears immediately at the real
-       pointer target, and uses smoothstep endpoint moves for drag
-       synchronization.
+       coordinates (smoothstep easing matching `kwinpointer` drags and
+       move-path), leaves a short fading trail, resets the idle timer and
+       re-shows the overlay if hidden. The daemon starts hidden and draws
+       nothing at its default `500,300` point until the first action; the first
+       move of an unpositioned daemon snaps unconditionally to its target (even
+       after an explicit `show`) and marks the daemon positioned
+       (`positioned=1`). Later moves animate, and a move after an idle hide
+       animates from the last known position. `ui.py` click and
+       scroll actions glide the pointer and indicator first with a direct
+       daemon-socket `move X Y MS` for the adaptive duration, then send
+       `move X Y 0` before the pulse or chevrons so the indicator finishes at
+       the action target; drags use smoothstep endpoint moves synchronized
+       with `kwinpointer drag --ready`. Automatic glide starts from the
+       daemon's last known indicator/pointer point and can jump if the real
+       pointer moved outside `ui.py` actions or after overlay-only paths such
+       as `find` or `--x11-silent` clicks.
+     - `move-cancel` stops an active move animation at its current animated
+       point without jumping to the target. It does not show or reset idle;
+       `ui.py` sends it best-effort when `kwinpointer move-path` fails, times
+       out or is interrupted after the daemon move was sent, so the indicator
+       does not keep moving while the pointer stopped; glide actions then fall
+       back to an instant pointer move plus the action.
+     - `state` reports hidden/idle state, current x/y (the target while a move
+       animation is active), `positioned=0|1` and idle_seconds. `ui.py` treats
+       `positioned=0` (or an older reply omitting the field) as an unknown
+       start and snaps instead of gliding.
      - `click [left|right|middle]` plays a brief about-260 ms expanding ring
        effect at the indicator center only (no argument means left; it never
        sends an application click). Left uses the session color with a center
@@ -332,7 +376,7 @@ given.
        without a pulse (used on failed or interrupted drags).
      - These low-level commands are internal protocol and are not exposed on
        the `cursorctl.py` CLI. Manual indicator movement/click is forbidden;
-       perform a real `ui.py` click, scroll or drag instead.
+       perform a real `ui.py` click, scroll, drag or move instead.
    - For native Wayland surfaces where XSendEvent cannot reach the window, use
      keyboard input or `kwinpointer` (which moves the shared pointer); the
      optional `ui.py click-pixel --x11-silent` and `ui.py click-at --x11-silent`
@@ -342,15 +386,18 @@ given.
      color from the session hash. Coordinates such as `X,Y` are root layout
      coordinates. The overlay auto-hides after 15 seconds by default.
 4. **Shared pointer via KDE fake input (`scripts/kwinpointer`).** This is the
-   primary mouse-input route used by `ui.py` click, scroll and drag. Use it
-   directly when needed, including native Wayland surfaces that ignore
+   primary mouse-input route used by `ui.py` click, scroll, drag and move. Use
+   it directly when needed, including native Wayland surfaces that ignore
    XSendEvent. `kwinpointer pos` is read-only but uses XQueryPointer and can
-   report stale coordinates over native Wayland surfaces; `move`, `click`,
-   `double`, `down`, `up`, `scroll` and `drag` still move, click, scroll or
-   drag with the shared real Wayland pointer, and the overlay indicator tracks
-   actions with movement trail, click, scroll and drag dynamics. `scroll` values are wheel notches (positive down/right, negative
+   report stale coordinates over native Wayland surfaces; `move`, `move-path`,
+   `click`, `double`, `down`, `up`, `scroll` and `drag` still move, click,
+   scroll or drag with the shared real Wayland pointer, and the overlay
+   indicator tracks actions with movement trail, click, scroll and drag
+   dynamics. `scroll` values are wheel notches (positive down/right, negative
    up/left); `drag` uses the left button with smooth motion in the given
-   milliseconds (default 350). Move first, confirm with `shot.py` (or the
+   milliseconds (default 350); `move-path X1 Y1 X2 Y2 [ms] [--ready]` moves
+   from an explicit start to an end with smoothstep easing and optional
+   readiness marker before motion. Move first, confirm with `shot.py` (or the
    `look.py` wrapper), then click; never race the user's mouse. `ui.py` leaves
    the pointer at the action endpoint and updates the overlay indicator there;
    no automatic pointer restore happens.
@@ -563,6 +610,8 @@ ui.py scroll-pixel 300 160 --dy 3
 ui.py scroll-at 900 500 --dy -2 --dx 1 --no-shot
 ui.py drag-pixel 300 160 500 260 --ms 400
 ui.py drag-at 900 500 1100 620 --no-shot
+ui.py move-pixel 300 160 --ms 400
+ui.py move-at 900 500 --no-shot
 ui.py find "OKTOUCH" --app zenity --shot
 ui.py windows
 ui.py active
@@ -588,6 +637,8 @@ kwinpointer double 272
 kwinpointer scroll 3 0
 kwinpointer scroll -2 1
 kwinpointer drag 300 400 700 500 350
+kwinpointer move-path 300 400 700 500 350
+kwinpointer move-path 300 400 700 500 350 --ready
 
 # keyboard
 ukey.py enter
@@ -652,9 +703,13 @@ timeout, and any new action re-shows it. The daemon binary is deliberately named
 filter excludes the overlay; do not rename it.
 
 `ui.py` is the primary workflow: it maps view pixels from the last shot and
-uses the real shared pointer through `kwinpointer` for click, scroll and drag by
-default. It leaves the pointer at the action endpoint and moves the overlay
-ownership indicator there without hiding it or restoring the pointer. The
+uses the real shared pointer through `kwinpointer` for click, scroll, drag and
+move by default. It leaves the pointer at the action endpoint and moves the
+overlay ownership indicator there without hiding it or restoring the pointer.
+Clicks and scrolls glide the pointer and indicator first when the daemon
+reports a positioned start, and `move-at`/`move-pixel` expose explicit
+synchronized point-to-point moves; failed glides fall back to an instant move,
+and post-ready `move-path` failures use best-effort `move-cancel` cleanup. The
 optional `--x11-silent` click path selects X11 `xwin click` via hit-testing when
 an X11 window handles the point, falling back to the shared pointer otherwise.
 It prints concise metadata and changed diff results; use `--no-shot` to skip
@@ -716,17 +771,28 @@ clicking a text field or clearing it can clear the list selection.
   in Snowhush's window list.
 - The overlay auto-hides after 15 seconds idle by default. The daemon starts
   hidden and does not draw at the default `500,300` point until the first
-  explicit `show` or action; a first `move` from hidden snaps to its target
-  before showing. Use `CURSOR_IDLE_SECONDS=1` or `--idle 1` for short tests;
-  internal protocol movement/click/scroll/drag commands from `ui.py`
-  real-pointer actions, plus `show` and `label`, re-show it and reset the
-  timer, while `hide` hides it manually and `quit` destroys the daemon.
-  `ui.py` click and scroll indicator placement snaps immediately to the action
-  target; drags start the indicator before the background kwinpointer process
-  and follow its smoothstep motion using a direct daemon-socket endpoint move.
+  explicit `show` or action; the first `move` of an unpositioned daemon snaps
+  unconditionally to its target (even after an explicit `show`), while a later
+  move after an idle hide animates from the last known position. Use
+  `CURSOR_IDLE_SECONDS=1` or `--idle 1` for
+  short tests; internal protocol movement/click/scroll/drag commands from
+  `ui.py` real-pointer actions, plus `show` and `label`, re-show it and reset
+  the timer, while `move-cancel` stops an active move without showing or
+  resetting idle, `hide` hides it manually and `quit` destroys the daemon.
+  `ui.py` clicks and scrolls glide the pointer and indicator before acting when
+  daemon state is positioned (snapping for tiny distances or an unpositioned
+  fresh daemon), falling back to an instant move on glide failure; drags start
+  the indicator before the background kwinpointer process and follow its
+  smoothstep motion using a direct daemon-socket endpoint move;
+  `move-at`/`move-pixel` use the same synchronized `move-path` motion and snap
+  on `--ms 0` or unknown daemon state. Automatic glide and explicit moves
+  start from the daemon's last known indicator/pointer point and can jump if
+  the real pointer moved outside `ui.py` actions or after overlay-only paths
+  such as `find` or `--x11-silent` clicks; use `move-at`/`move-pixel --ms 0`
+  to snap directly to the target when a clean start is needed.
 - The overlay has no public manual move/click CLI command: it only indicates
   `ui.py` actions. Do not move or click the indicator independently for demos
-  or verification; exercise `ui.py` real-pointer click, scroll or drag
+  or verification; exercise `ui.py` real-pointer click, scroll, drag or move
   instead. Use `ui.py click-pixel`/`click-at` with the shared pointer for an
   application click, optional `ui.py --x11-silent` when an X11-targeted click
   is requested, or keyboard input. The daemon `click` protocol command only
@@ -740,9 +806,9 @@ clicking a text field or clearing it can clear the list selection.
 - `kwinpointer pos` is the read-only XQueryPointer check for the shared system
   pointer and can be stale over native Wayland surfaces; the actual pointer
   still moves and real actions work. The overlay indicator does not change
-  pointer coordinates. `ui.py` click, scroll and drag use the real shared
-  pointer, leave it at the action endpoint and move the overlay indicator
-  there without hiding it or restoring the pointer.
+  pointer coordinates. `ui.py` click, scroll, drag and move use the real
+  shared pointer, leave it at the action endpoint and move the overlay
+  indicator there without hiding it or restoring the pointer.
   Output prints `pointer_left=x,y`. Scroll/drag notches map to 10 fake-input
   axis units per notch on this tested KDE Plasma 6.8.4 session; positive values
   scroll down/right and negative up/left.
@@ -755,7 +821,10 @@ clicking a text field or clearing it can clear the list selection.
 - On this KDE/Wayland setup AT-SPI screen extents often report `0,0` (window
   extents can still be valid relative to the window), so `ui.py find` skips
   overlay placement when extents look invalid but still performs the AT-SPI
-  action; the shared pointer is not moved by AT-SPI actions.
+  action; the shared pointer is not moved by AT-SPI actions. Because `find`
+  and `--x11-silent` clicks can move only the indicator, a later automatic
+  glide starts from that indicator point rather than the real pointer and can
+  jump; use `move-at`/`move-pixel ... --ms 0` to snap directly to the target.
 - Window-state `ui.py click-pixel` with the shared pointer clicks the mapped
   root point, which hits topmost content there. Keep the target window topmost
   and take a fresh `ui.py shot`, or use `--x11-silent` for X11

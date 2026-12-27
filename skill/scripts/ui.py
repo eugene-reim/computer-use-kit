@@ -24,10 +24,13 @@ to the session daemon Unix socket by real pointer actions: clicks play
 button-specific pulses, scrolls play directional chevrons, drags animate the
 dashed drag state alongside the background kwinpointer process, and moving
 leaves a fading trail. Clicks and scrolls glide the real pointer and indicator
-smoothly before acting when the daemon knows the current start position, then
-fall back to an instant snap if the glide fails. Screenshots exclude the
-overlay by default. There is no public manual indicator movement or click
-command.
+smoothly before acting when the daemon reports a positioned start (`state`
+has `positioned=1`); unpositioned/fresh state and tiny distances snap, and a
+failed glide falls back to an instant move plus the action. Post-ready
+move-path failure, timeout or interruption sends best-effort internal
+`move-cancel` so the indicator stops at its current animated point. Screenshots
+exclude the overlay by default. There is no public manual indicator movement
+or click command.
 """
 import argparse
 import hashlib
@@ -298,7 +301,12 @@ def overlay_scroll(session, x, y, dy, dx):
 
 
 def _daemon_state(session, timeout=1.0):
-    """Read the indicator position raw without starting the daemon."""
+    """Read the indicator position raw without starting the daemon.
+
+    Returns (x, y) only when the daemon reports positioned=1; an unpositioned
+    daemon (positioned=0 or an older reply without the field) returns None so
+    callers snap instead of starting from the hidden fallback point.
+    """
     sock = cursorctl_lib.socket_path(session)
     try:
         resp = cursorctl_lib.send_cmd(sock, "state", timeout=timeout)
@@ -316,6 +324,8 @@ def _daemon_state(session, timeout=1.0):
         y = int(round(float(fields["y"])))
     except (KeyError, ValueError):
         raise UIError("invalid daemon state: %s" % resp)
+    if fields.get("positioned") != "1":
+        return None
     return x, y
 
 
@@ -466,6 +476,7 @@ def _run_move_path(session, sx, sy, tx, ty, ms):
         str(int(tx)), str(int(ty)), str(int(ms)), "--ready",
     ]
     proc = None
+    daemon_move_sent = False
     try:
         try:
             proc = subprocess.Popen(
@@ -485,6 +496,7 @@ def _run_move_path(session, sx, sy, tx, ty, ms):
             raise UIError("kwinpointer exited before ready")
         try:
             _daemon_move(session, tx, ty, ms)
+            daemon_move_sent = True
         except UIError as overlay_error:
             _warn_overlay(overlay_error)
         remaining = total_timeout - (time.monotonic() - started)
@@ -497,8 +509,11 @@ def _run_move_path(session, sx, sy, tx, ty, ms):
                 pass
             try:
                 proc.communicate(timeout=2)
-            except Exception:
+            except BaseException:
                 pass
+        if daemon_move_sent:
+            _overlay_best_effort(
+                lambda: _daemon_cmd_raw(session, "move-cancel"))
         raise
 
 def _glide_before_action(session, tx, ty):
@@ -510,6 +525,8 @@ def _glide_before_action(session, tx, ty):
     try:
         start = _daemon_state(session)
     except UIError:
+        return False
+    if start is None:
         return False
     sx, sy = start
     ms = glide_duration(sx, sy, tx, ty)

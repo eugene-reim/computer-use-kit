@@ -17,8 +17,11 @@
  * smoothstep easing to match kwinpointer drag motion. Controlled over a Unix
  * socket with newline commands:
  *   move X Y [ms]    animate indicator to root coordinates (default 140 ms);
- *                    first move from hidden snaps to target; after an idle
- *                    hide, a positioned indicator animates from its last point
+ *                    the first move on an unpositioned daemon snaps to target;
+ *                    after an idle hide, a positioned indicator animates from
+ *                    its last point
+ *   move-cancel      stop the current move animation at its current animated
+ *                    point without jumping to the target
  *   click [left|right|middle]
  *                    play a button-specific expanding ring pulse (default left)
  *   scroll DY DX     play directional chevrons (notches, positive down/right)
@@ -28,7 +31,8 @@
  *   hide / show      hide or show the overlay
  *   label TEXT       change the human label and redraw
  *   label            print current label
- *   state            print hidden/idle/position/idle_seconds
+ *   state            print hidden/idle/position/positioned/idle_seconds;
+ *                    during an active move animation x/y report the target
  *   pos              print current indicator ring coordinates
  *   capture          capture desktop via KWin ScreenShot2 excluding this
  *                    overlay; reply ok capture width=W height=H stride=S
@@ -665,7 +669,7 @@ static void start_move(double x, double y, int ms) {
 
 static void move_indicator(double x, double y, int ms) {
     int was_hidden = hidden;
-    if (was_hidden && (!positioned || ms <= 0)) ms = 0;
+    if (!positioned || ms <= 0) ms = 0;
     hidden = 0;
     idle_hidden = 0;
     positioned = 1;
@@ -1410,10 +1414,14 @@ static int handle_command(int fd, char *line) {
         snprintf(out, sizeof(out), "pos %.0f %.0f\n", cur_x, cur_y);
         send_line(fd, out);
     } else if (strcmp(line, "state") == 0) {
-        char out[160];
+        char out[192];
+        double state_x = anim_active ? anim_to_x : cur_x;
+        double state_y = anim_active ? anim_to_y : cur_y;
         snprintf(out, sizeof(out),
-                 "state hidden=%d idle=%d x=%.0f y=%.0f idle_seconds=%.1f\n",
-                 hidden, idle_hidden, cur_x, cur_y, idle_seconds);
+                 "state hidden=%d idle=%d x=%.0f y=%.0f positioned=%d "
+                 "idle_seconds=%.1f\n",
+                 hidden, idle_hidden, state_x, state_y, positioned,
+                 idle_seconds);
         send_line(fd, out);
     } else if (strcmp(line, "label") == 0) {
         char out[320];
@@ -1446,6 +1454,14 @@ static int handle_command(int fd, char *line) {
         } else {
             send_line(fd, "err usage: move X Y [ms]\n");
         }
+    } else if (strcmp(line, "move-cancel") == 0) {
+        if (anim_active) tick_animation();
+        anim_active = 0;
+        if (!hidden) {
+            pending_draw = 1;
+            draw_frame();
+        }
+        send_line(fd, "ok move-cancel\n");
     } else {
         send_line(fd, "err unknown\n");
     }
