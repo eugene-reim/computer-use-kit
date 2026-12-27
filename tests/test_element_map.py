@@ -266,9 +266,9 @@ class ElementCvTests(unittest.TestCase):
     def test_cv_bridge_fragment_does_not_merge_valid_controls(self):
         cases = (
             (38, 54, 75, 1),
-            (38, 52, 94, 3),
-            (34, 52, 94, 1),
-            (34, 52, 94, 3),
+            (38, 53, 74, 3),
+            (34, 52, 75, 1),
+            (34, 52, 74, 3),
         )
         for pitch, fx, fy, side in cases:
             with self.subTest(pitch=pitch, fx=fx, fy=fy, side=side):
