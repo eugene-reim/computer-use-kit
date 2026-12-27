@@ -769,11 +769,11 @@ def _launch_session(session, root, dirs, paths, record, bins, width, height):
     }
 
 
-def _fail_start(session, root, record, exc):
+def _record_failed_start(session, root, record, exc):
     base = vsession_lib.session_dir(session, root)
     log_path = base / "logs" / "kwin.log"
     record["state"] = "failed"
-    record["error"] = str(exc)
+    record["error"] = str(exc) or exc.__class__.__name__
     try:
         _save_record(session, root, record)
     except OSError:
@@ -784,6 +784,12 @@ def _fail_start(session, root, record, exc):
             session, root, grace=1.0, record=record, remove_dir=False)
     except Exception as cleanup_exc:
         cleanup_note = "; cleanup_error=%s" % cleanup_exc
+    return base, log_path, cleanup_note
+
+
+def _fail_start(session, root, record, exc):
+    base, log_path, cleanup_note = _record_failed_start(
+        session, root, record, exc)
     raise VirtualSessionError(
         "virtual session %s failed to start: %s; state=%s log=%s%s"
         % (session, exc, base, log_path, cleanup_note)) from None
@@ -818,7 +824,10 @@ def start_session(session, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT,
         try:
             return _launch_session(
                 session, root, dirs, paths, record, bins, width, height)
-        except Exception as exc:
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                _record_failed_start(session, root, record, exc)
+                raise
             _fail_start(session, root, record, exc)
 
 
@@ -829,6 +838,7 @@ def build_run_env(session, root=STATE_ROOT, base_env=None):
     for key in VIRTUAL_ENV_KEYS:
         env.pop(key, None)
     env.pop("COMPUTER_USE_TARGET", None)
+    env.pop("WAYLAND_SOCKET", None)
     for key, value in values.items():
         env[key] = value
     env[MARKER] = session

@@ -631,6 +631,43 @@ class StartSessionTests(FakeProcTestCase):
             sig == signal.SIGTERM for _, sig in ops.signals))
 
 
+    def test_start_keyboard_interrupt_writes_failed_and_terminates_owned(self):
+        root = self.base / "kbroot"
+        bins = FakeBins()
+        ops = FakeOps()
+        self._install_ops(ops)
+        state_dir = vsession_lib.session_dir("kb-sess", root)
+        spawner = FakeSpawner(bins, ops, session_dir=state_dir)
+        spawner.pid = 6101
+        runner = FakeRunner()
+        with mock.patch.object(vsession, "STATE_ROOT", root), \
+                mock.patch.object(
+                    vsession, "_require_binaries",
+                    return_value=bins.values), \
+                mock.patch.object(
+                    vsession.subprocess, "Popen", side_effect=spawner), \
+                mock.patch.object(
+                    vsession.subprocess, "run", side_effect=runner), \
+                mock.patch.object(
+                    vsession, "probe_readiness",
+                    side_effect=KeyboardInterrupt), \
+                mock.patch.object(vsession.os, "kill", side_effect=ops.kill):
+            with self.assertRaises(KeyboardInterrupt):
+                vsession.start_session("kb-sess", root=root)
+        record = json.loads(
+            (state_dir / "session.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["state"], "failed")
+        self.assertTrue(record["error"])
+        self.assertFalse(all(record["ready"].values()))
+        self.assertEqual(
+            vsession_lib.session_status("kb-sess", root), "failed")
+        spawned = {entry["pid"] for entry in record["processes"]}
+        signaled = {pid for pid, sig in ops.signals}
+        self.assertEqual(signaled, spawned)
+        self.assertTrue(all(sig == signal.SIGTERM for _, sig in ops.signals))
+        self.assertTrue((state_dir / "logs" / "kwin.log").exists())
+        self.assertTrue((state_dir / "env.json").exists())
+
 class StatusListEnvRunTests(FakeProcTestCase):
     def _setup_status_sessions(self):
         root = self.base / "statusroot"
@@ -891,6 +928,7 @@ class StatusListEnvRunTests(FakeProcTestCase):
             "OUTER_VAR": "keep",
             "DISPLAY": ":0",
             "WAYLAND_DISPLAY": "wayland-real",
+            "WAYLAND_SOCKET": "9",
             "XAUTHORITY": "/real/Xauthority",
         }
         with mock.patch.object(vsession, "STATE_ROOT", root), \
@@ -912,6 +950,7 @@ class StatusListEnvRunTests(FakeProcTestCase):
         cmd, env, kwargs = seen[0]
         self.assertEqual(cmd, ["fake-cmd", "arg1"])
         self.assertNotIn("COMPUTER_USE_TARGET", env)
+        self.assertNotIn("WAYLAND_SOCKET", env)
         self.assertEqual(env[vsession_lib.MARKER], "rsess")
         self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-9")
         self.assertEqual(env["DISPLAY"], ":42")

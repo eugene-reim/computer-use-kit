@@ -129,6 +129,7 @@ def _apply_virtual(env, session_id, root, proc_root, uid):
         raise SessionEnvError(str(exc)) from None
     for key in VIRTUAL_ENV_KEYS:
         env.pop(key, None)
+    env.pop("WAYLAND_SOCKET", None)
     for key, value in values.items():
         if key in VIRTUAL_ENV_KEYS:
             env[key] = value

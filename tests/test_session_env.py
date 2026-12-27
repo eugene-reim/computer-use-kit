@@ -473,6 +473,7 @@ class VirtualSessionEnvTests(FakeProcTestCase):
             "OPENCODE_SESSION_ID": "other-session",
             vsession_lib.MARKER: marker_session,
             "DISPLAY": ":inherited",
+            "WAYLAND_SOCKET": "9",
         }
 
         apply_session_env(
@@ -484,17 +485,20 @@ class VirtualSessionEnvTests(FakeProcTestCase):
         self.assertEqual(
             env["WAYLAND_DISPLAY"],
             self.virtual_env_data(marker_session)["WAYLAND_DISPLAY"])
+        self.assertNotIn("WAYLAND_SOCKET", env)
 
         env_current = {
             "COMPUTER_USE_TARGET": "virtual",
             "OPENCODE_SESSION_ID": current_session,
             "DISPLAY": ":inherited",
+            "WAYLAND_SOCKET": "8",
         }
         apply_session_env(
             env_current, proc_root=self.proc, uid=self.uid,
             state_root=self.state_root)
         self.assertEqual(env_current[vsession_lib.MARKER], current_session)
         self.assertEqual(env_current["DISPLAY"], ":91")
+        self.assertNotIn("WAYLAND_SOCKET", env_current)
 
     def test_target_virtual_and_marker_missing_or_invalid_target_raise(self):
         self.add_plasmashell()
