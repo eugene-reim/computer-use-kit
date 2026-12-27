@@ -20,6 +20,7 @@
  *   scroll DY DX     play directional chevrons (notches, positive down/right)
  *   drag-start       enter the dashed/bracketed drag indicator state
  *   drag-end         leave drag state and play a final pulse
+ *   drag-cancel      clear drag state and trail without a pulse
  *   hide / show      hide or show the overlay
  *   label TEXT       change the human label and redraw
  *   label            print current label
@@ -723,12 +724,15 @@ static void do_hide(int by_idle) {
     idle_hidden = by_idle ? 1 : 0;
     click_active = 0;
     scroll_active = 0;
+    drag_active = 0;
     trail_reset();
     pending_draw = 0;
-    wl_surface_attach(surface, hide_buf.buffer, 0, 0);
-    wl_surface_damage_buffer(surface, 0, 0, BUFFER_W, BUFFER_H);
-    wl_surface_commit(surface);
-    wl_display_flush(display);
+    if (surface && hide_buf.buffer) {
+        wl_surface_attach(surface, hide_buf.buffer, 0, 0);
+        wl_surface_damage_buffer(surface, 0, 0, BUFFER_W, BUFFER_H);
+        wl_surface_commit(surface);
+        wl_display_flush(display);
+    }
 }
 
 static void do_show(void) {
@@ -1265,6 +1269,39 @@ static void cleanup_capture_jobs(void) {
     }
 }
 
+static int parse_scroll_number(const char **cursor, double *out) {
+    const char *p = *cursor;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') return 0;
+    errno = 0;
+    char *end = NULL;
+    double value = strtod(p, &end);
+    if (end == p) return 0;
+    if (errno == ERANGE) return 0;
+    if (!isfinite(value)) return 0;
+    *out = value;
+    *cursor = end;
+    return 1;
+}
+
+static int parse_scroll_command(const char *line, double *dy_out,
+                                double *dx_out, double *len_out) {
+    if (strncmp(line, "scroll", 6) != 0) return 0;
+    const char *p = line + 6;
+    if (*p != ' ' && *p != '\t') return 0;
+    double dy = 0.0, dx = 0.0;
+    if (!parse_scroll_number(&p, &dy)) return 0;
+    if (!parse_scroll_number(&p, &dx)) return 0;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '\0') return 0;
+    double len = hypot(dy, dx);
+    if (!isfinite(len) || len <= 0.0) return 0;
+    *dy_out = dy;
+    *dx_out = dx;
+    *len_out = len;
+    return 1;
+}
+
 static int handle_command(int fd, char *line) {
     while (*line == ' ' || *line == '\t') line++;
     size_t len = strlen(line);
@@ -1299,12 +1336,10 @@ static int handle_command(int fd, char *line) {
         click_start_ms = now_ms();
         draw_frame();
         send_line(fd, "ok click\n");
-    } else if (strncmp(line, "scroll ", 7) == 0) {
-        double dy = 0.0, dx = 0.0;
-        int n = sscanf(line, "scroll %lf %lf", &dy, &dx);
-        if (n == 2 && isfinite(dy) && isfinite(dx) &&
-            (dy != 0.0 || dx != 0.0)) {
-            double len = sqrt(dy * dy + dx * dx);
+    } else if (strcmp(line, "scroll") == 0 ||
+               strncmp(line, "scroll ", 7) == 0) {
+        double dy = 0.0, dx = 0.0, len = 0.0;
+        if (parse_scroll_command(line, &dy, &dx, &len)) {
             reset_idle();
             hidden = 0;
             idle_hidden = 0;
@@ -1338,6 +1373,15 @@ static int handle_command(int fd, char *line) {
         click_start_ms = now_ms();
         draw_frame();
         send_line(fd, "ok drag-end\n");
+    } else if (strcmp(line, "drag-cancel") == 0) {
+        reset_idle();
+        drag_active = 0;
+        trail_reset();
+        if (!hidden) {
+            pending_draw = 1;
+            draw_frame();
+        }
+        send_line(fd, "ok drag-cancel\n");
     } else if (strcmp(line, "hide") == 0) {
         do_hide(0);
         send_line(fd, "ok hide\n");

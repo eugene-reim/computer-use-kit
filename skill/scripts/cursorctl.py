@@ -20,6 +20,7 @@ Usage:
   cursorctl.py scroll DY [DX]
   cursorctl.py drag-start
   cursorctl.py drag-end
+  cursorctl.py drag-cancel
   cursorctl.py label TEXT
   cursorctl.py quit
   [--session ID] [--agent NAME] [--label TEXT] [--idle SECONDS]
@@ -307,6 +308,12 @@ def cmd_drag_end(args, session, agent, color, sock):
     print("drag-end")
 
 
+def cmd_drag_cancel(args, session, agent, color, sock):
+    ensure_for(args, session, agent, color, sock)
+    check_ok(send_cmd(sock, "drag-cancel"))
+    print("drag-cancel")
+
+
 def cmd_label(args, session, agent, color, sock):
     text = sanitize_label(args.text) or session
     ensure_for(args, session, agent, color, sock)
@@ -462,6 +469,8 @@ def main():
     add_common(p)
     p = sub.add_parser("drag-end")
     add_common(p)
+    p = sub.add_parser("drag-cancel")
+    add_common(p)
     p = sub.add_parser("label")
     add_common(p)
     p.add_argument("text")
@@ -513,6 +522,7 @@ def main():
         "scroll": cmd_scroll,
         "drag-start": cmd_drag_start,
         "drag-end": cmd_drag_end,
+        "drag-cancel": cmd_drag_cancel,
         "label": cmd_label,
         "quit": cmd_quit,
     }

@@ -240,8 +240,8 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
 - `skill/scripts/cursorctl.py`: client for the per-session overlay indicator
   daemon. Commands include `status`, `show`, `hide`, `move`,
   `click [left|right|middle]`, `clickat`, `scroll DY [DX]`, `drag-start`,
-  `drag-end`, `label` and `quit`; commands position the indicator and trigger
-  its action dynamics.
+  `drag-end`, `drag-cancel`, `label` and `quit`; commands position the
+  indicator and trigger its action dynamics.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
   320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
   soft radial halo plus a thin colored ring and compact dark label pill (no

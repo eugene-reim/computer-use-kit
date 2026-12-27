@@ -84,8 +84,8 @@ alone when the UI change must also be verified with a screenshot.
   helpers and delegating its CLI to `shot.main()`.
 - `skill/scripts/cursorctl.py`: per-session overlay indicator client.
   Commands include `click [left|right|middle]`, `scroll DY [DX]`,
-  `drag-start` and `drag-end` alongside `move`, `show`, `hide`, `status`,
-  `clickat`, `label` and `quit`.
+  `drag-start`, `drag-end` and `drag-cancel` alongside `move`, `show`, `hide`,
+  `status`, `clickat`, `label` and `quit`.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
   320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
   thin colored ring and compact label pill (no second arrow), movement trail,

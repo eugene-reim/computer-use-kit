@@ -1102,7 +1102,6 @@ static void command_reply(const char *cmd, char *out, size_t outsz) {
     snprintf(line, sizeof(line), "%s", cmd);
     handle_command(sv[0], line);
     close(sv[0]);
-    sv[0] = -1;
     size_t total = 0;
     for (;;) {
         ssize_t n = read(sv[1], out + total, outsz - 1 - total);
@@ -1115,8 +1114,139 @@ static void command_reply(const char *cmd, char *out, size_t outsz) {
         break;
     }
     out[total] = '\0';
-    close(sv[0]);
     close(sv[1]);
+}
+
+static cairo_surface_t *new_test_surface(void) {
+    cairo_surface_t *s = cairo_image_surface_create(
+        CAIRO_FORMAT_ARGB32, OVERLAY_W, OVERLAY_H);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    return s;
+}
+
+static long test_count_alpha(cairo_surface_t *s, int x0, int y0,
+                             int x1, int y1) {
+    cairo_surface_flush(s);
+    unsigned char *data = cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > OVERLAY_W) x1 = OVERLAY_W;
+    if (y1 > OVERLAY_H) y1 = OVERLAY_H;
+    long count = 0;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
+        for (int x = x0; x < x1; x++) {
+            if (((row[x] >> 24) & 0xff) != 0) count++;
+        }
+    }
+    return count;
+}
+
+static int test_center_alpha(cairo_surface_t *s) {
+    cairo_surface_flush(s);
+    unsigned char *data = cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s);
+    uint32_t *row = (uint32_t *)(data +
+        (size_t)INDICATOR_Y * (size_t)stride);
+    return (int)((row[INDICATOR_X] >> 24) & 0xff);
+}
+
+static long render_click(int kind, uint64_t age_ms, int x0, int y0,
+                         int x1, int y1, int *center_alpha) {
+    uint64_t now = 5000 + age_ms;
+    click_active = 1;
+    click_kind = kind;
+    click_start_ms = now - age_ms;
+    cairo_surface_t *s = new_test_surface();
+    cairo_t *cr = cairo_create(s);
+    draw_click_effect(cr, now);
+    cairo_destroy(cr);
+    long count = test_count_alpha(s, x0, y0, x1, y1);
+    if (center_alpha != NULL) *center_alpha = test_center_alpha(s);
+    cairo_surface_destroy(s);
+    return count;
+}
+
+static void test_rendered_effects(void) {
+    int left_center_alpha = 0, mid_center_alpha = 0;
+    long left_dot = render_click(0, 60, INDICATOR_X - 5,
+                                 INDICATOR_Y - 5, INDICATOR_X + 6,
+                                 INDICATOR_Y + 6, &left_center_alpha);
+    long mid_dot = render_click(2, 60, INDICATOR_X - 5,
+                                INDICATOR_Y - 5, INDICATOR_X + 6,
+                                INDICATOR_Y + 6, &mid_center_alpha);
+    CHECK(left_dot > 0, "left click renders center dot");
+    CHECK(mid_dot > left_dot, "middle click dot covers larger radius");
+    CHECK(left_center_alpha > 0 &&
+          abs(left_center_alpha - mid_center_alpha) <= 1,
+          "middle click dot uses same alpha");
+    long right_ring = render_click(1, 40, 0, 0, OVERLAY_W, OVERLAY_H,
+                                   NULL);
+    CHECK(right_ring > 0, "right click renders rings");
+
+    uint64_t now = 9000;
+    click_active = 1;
+    click_kind = 0;
+    click_start_ms = now - CLICK_MS;
+    cairo_surface_t *s = new_test_surface();
+    cairo_t *cr = cairo_create(s);
+    draw_click_effect(cr, now);
+    cairo_destroy(cr);
+    CHECK(click_active == 0, "expired click clears active");
+    CHECK(test_count_alpha(s, 0, 0, OVERLAY_W, OVERLAY_H) == 0,
+          "expired click draws nothing");
+    cairo_surface_destroy(s);
+
+    scroll_active = 1;
+    scroll_dir_x = 0.0;
+    scroll_dir_y = 1.0;
+    scroll_start_ms = now - 100;
+    s = new_test_surface();
+    cr = cairo_create(s);
+    draw_scroll_effect(cr, now);
+    cairo_destroy(cr);
+    CHECK(test_count_alpha(s, INDICATOR_X - 8, INDICATOR_Y + 10,
+                           INDICATOR_X + 9, INDICATOR_Y + 40) > 0,
+          "scroll renders direction chevrons");
+    cairo_surface_destroy(s);
+    scroll_active = 1;
+    scroll_start_ms = now - SCROLL_MS;
+    s = new_test_surface();
+    cr = cairo_create(s);
+    draw_scroll_effect(cr, now);
+    cairo_destroy(cr);
+    CHECK(scroll_active == 0, "expired scroll clears active");
+    CHECK(test_count_alpha(s, 0, 0, OVERLAY_W, OVERLAY_H) == 0,
+          "expired scroll draws nothing");
+    cairo_surface_destroy(s);
+
+    drag_active = 1;
+    s = new_test_surface();
+    cr = cairo_create(s);
+    draw_ring(cr);
+    cairo_destroy(cr);
+    CHECK(test_count_alpha(s, 0, 0, OVERLAY_W, OVERLAY_H) > 0,
+          "drag ring renders");
+    cairo_surface_destroy(s);
+    drag_active = 0;
+
+    set_text_sanitized(agent_name, sizeof(agent_name), "agent");
+    set_text_sanitized(label_text, sizeof(label_text), "session");
+    s = new_test_surface();
+    cr = cairo_create(s);
+    draw_label_pill(cr);
+    cairo_destroy(cr);
+    CHECK(test_count_alpha(s, 84, 32, 84 + 218, 32 + 42) > 0,
+          "label pill renders content");
+    CHECK(test_count_alpha(s, 0, 0, 80, OVERLAY_H) == 0,
+          "label pill stays inside pill area");
+    cairo_surface_destroy(s);
+    click_active = 0;
+    scroll_active = 0;
 }
 
 static void test_overlay_dynamics(void) {
@@ -1135,6 +1265,11 @@ static void test_overlay_dynamics(void) {
     CHECK(click_active == 1 && click_kind == 0,
           "click no-arg defaults to left kind");
 
+    click_active = 0;
+    click_kind = 9;
+    command_reply("click left", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok click\n") == 0, "click left replies ok");
+    CHECK(click_active == 1 && click_kind == 0, "click left explicit kind");
     command_reply("click right", resp, sizeof(resp));
     CHECK(strcmp(resp, "ok click\n") == 0, "click right replies ok");
     CHECK(click_active == 1 && click_kind == 1, "click right kind");
@@ -1176,16 +1311,62 @@ static void test_overlay_dynamics(void) {
     CHECK(scroll_active == 0, "zero scroll has no effect");
     command_reply("scroll 2", resp, sizeof(resp));
     CHECK(strstr(resp, "err usage") != NULL, "scroll needs dx");
+    scroll_active = 1;
+    command_reply("scroll 1 0junk", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL,
+          "scroll trailing junk rejected");
+    CHECK(scroll_active == 1, "rejected scroll leaves effect unchanged");
+    command_reply("scroll nan 0", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "nonfinite scroll rejected");
+    command_reply("scroll inf 0", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "infinite scroll rejected");
+    command_reply("scroll 1e999 0", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "overflow scroll rejected");
+    command_reply("scroll 1e-400 0", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "underflow scroll rejected");
+    command_reply("scroll 1 0 2", resp, sizeof(resp));
+    CHECK(strstr(resp, "err usage") != NULL, "extra scroll token rejected");
+    scroll_active = 0;
+    command_reply("scroll 1e308 1e308", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok scroll\n") == 0, "large finite scroll accepted");
+    CHECK(isfinite(scroll_dir_x) && isfinite(scroll_dir_y) &&
+          fabs(scroll_dir_x - scroll_dir_y) < 1e-9 &&
+          fabs(scroll_dir_x - 0.7071067811865476) < 1e-9,
+          "hypot normalizes large finite scroll");
 
     drag_active = 0;
     click_active = 0;
     command_reply("drag-start", resp, sizeof(resp));
     CHECK(strcmp(resp, "ok drag-start\n") == 0, "drag-start replies ok");
     CHECK(drag_active == 1, "drag visual state active");
+    trail_reset();
+    trail_push(10, 10, 1000);
+    trail_push(20, 10, 1016);
+    click_active = 0;
+    command_reply("drag-cancel", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok drag-cancel\n") == 0, "drag-cancel replies ok");
+    CHECK(drag_active == 0, "drag-cancel clears drag state");
+    CHECK(trail_count == 0, "drag-cancel clears trail");
+    CHECK(click_active == 0, "drag-cancel has no final pulse");
+    command_reply("drag-start", resp, sizeof(resp));
+    CHECK(drag_active == 1, "drag-start active again");
     command_reply("drag-end", resp, sizeof(resp));
     CHECK(strcmp(resp, "ok drag-end\n") == 0, "drag-end replies ok");
     CHECK(drag_active == 0, "drag visual state cleared");
     CHECK(click_active == 1 && click_kind == 0, "drag-end final pulse");
+
+    drag_active = 0;
+    click_active = 0;
+    hidden = 0;
+    command_reply("drag-start", resp, sizeof(resp));
+    trail_push(30, 20, 1020);
+    command_reply("hide", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok hide\n") == 0, "hide replies ok");
+    CHECK(hidden == 1, "hide sets hidden");
+    CHECK(drag_active == 0, "hide clears drag state");
+    CHECK(trail_count == 0, "hide clears trail");
+    CHECK(click_active == 0, "hide clears click state");
+    hidden = 0;
 
     trail_reset();
     drag_active = 0;
@@ -1220,6 +1401,8 @@ int main(void) {
     test_metadata();
     g_atomic_int_set(&shutdown_flag, 0);
     test_overlay_dynamics();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_rendered_effects();
     g_atomic_int_set(&shutdown_flag, 0);
     test_worker_nonblocking();
     g_atomic_int_set(&shutdown_flag, 0);

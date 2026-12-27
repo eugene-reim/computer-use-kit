@@ -301,8 +301,7 @@ def shared_pointer_scroll(session, x, y, dy, dx):
         lambda: overlay_scroll(session, x, y, dy, dx))
 
 
-def _wait_drag_process(proc, ms):
-    timeout = max(10.0, ms / 1000.0 + 10.0)
+def _wait_drag_process(proc, timeout):
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -337,21 +336,41 @@ def shared_pointer_drag(session, x1, y1, x2, y2, ms):
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except OSError as e:
         raise UIError("cannot run kwinpointer: %s" % e)
+    drag_started = time.monotonic()
+    total_timeout = max(10.0, ms / 1000.0 + 10.0)
     overlay_started = False
+    overlay_dirty = False
     try:
+        early = proc.poll()
+        if early is not None and early != 0:
+            remaining = total_timeout - (time.monotonic() - drag_started)
+            _wait_drag_process(proc, max(0.1, remaining))
         try:
             cursorctl(session, "move", str(int(x1)), str(int(y1)), "0")
+            overlay_dirty = True
             cursorctl(session, "drag-start")
             overlay_started = True
         except UIError as overlay_error:
             _warn_overlay(overlay_error)
+            if overlay_dirty and not overlay_started:
+                _overlay_best_effort(
+                    lambda: cursorctl(session, "drag-cancel"))
+                overlay_dirty = False
         if overlay_started:
+            elapsed_ms = int(round(
+                (time.monotonic() - drag_started) * 1000.0))
+            remaining_ms = ms - elapsed_ms
+            if remaining_ms < 0:
+                remaining_ms = 0
             try:
-                cursorctl(session, "move", str(int(x2)), str(int(y2)),
-                          str(ms))
+                cursorctl(
+                    session, "move", str(int(x2)), str(int(y2)),
+                    str(remaining_ms),
+                    timeout=max(15.0, remaining_ms / 1000.0 + 5.0))
             except UIError as overlay_error:
                 _warn_overlay(overlay_error)
-        _wait_drag_process(proc, ms)
+        remaining = total_timeout - (time.monotonic() - drag_started)
+        _wait_drag_process(proc, max(0.1, remaining))
     except BaseException:
         if proc.poll() is None:
             try:
@@ -362,6 +381,9 @@ def shared_pointer_drag(session, x1, y1, x2, y2, ms):
                 proc.communicate(timeout=2)
             except Exception:
                 pass
+        if overlay_dirty or overlay_started:
+            _overlay_best_effort(
+                lambda: cursorctl(session, "drag-cancel"))
         raise
     if overlay_started:
         try:
@@ -478,10 +500,10 @@ def do_shot_after(args):
 
 
 def _x11_window_click(session, xid, lx, ly, sx, sy, button, count):
-    _overlay_best_effort(
-        lambda: overlay_move_pulse(session, sx, sy, button))
     run([XWIN, "click", str(xid), str(lx), str(ly),
          "button=%d" % BUTTON_X[button], "count=%d" % count], timeout=10)
+    _overlay_best_effort(
+        lambda: overlay_move_pulse(session, sx, sy, button))
     print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
           % (int(xid), lx, ly, sx, sy, button, count))
 
@@ -490,11 +512,11 @@ def _x11_hit_click(session, sx, sy, button, count):
     hit = hittest(sx, sy)
     if not hit:
         return False
-    _overlay_best_effort(
-        lambda: overlay_move_pulse(session, sx, sy, button))
     run([XWIN, "click", str(hit["xid"]), str(hit["local_x"]),
          str(hit["local_y"]), "button=%d" % BUTTON_X[button],
          "count=%d" % count], timeout=10)
+    _overlay_best_effort(
+        lambda: overlay_move_pulse(session, sx, sy, button))
     print("click method=x11 xid=0x%x local=%d,%d root=%d,%d button=%s count=%d"
           % (hit["xid"], hit["local_x"], hit["local_y"], sx, sy,
              button, count))
@@ -663,7 +685,8 @@ def cmd_find(args, session):
         if ew > 0 and eh > 0 and (ex > 0 or ey > 0):
             cx = int(round(ex + ew / 2.0))
             cy = int(round(ey + eh / 2.0))
-            overlay_move_pulse(session, cx, cy)
+            _overlay_best_effort(
+                lambda: overlay_move_pulse(session, cx, cy))
             print("overlay root=%d,%d" % (cx, cy))
         else:
             print("overlay=skipped extents_invalid")
