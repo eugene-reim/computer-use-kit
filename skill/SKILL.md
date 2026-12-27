@@ -109,8 +109,9 @@ Rules:
   to `/dev/uinput` or the real layout service.
 - State namespacing. `ui.py`, `shot.py` and `ocr.py` keep real-session state
   filenames unchanged without a virtual marker; in a virtual session they key
-  click/screenshot/OCR state by both session id and the virtual marker id so
-  virtual and real state never overwrite each other.
+  click/screenshot/OCR state and element map artifacts by both session id
+  and the virtual marker id so virtual and real state never overwrite each
+  other.
 
 ## Primary workflow: ui.py (least actions and vision)
 
@@ -713,11 +714,12 @@ whether `source=bundled` or `source=system` was selected.
   nonzero until `--index N` selects one. Explicit `--image PATH` wins. When
   `--image` is omitted, `find` resolves the image in this order:
   1. `COMPUTER_USE_IMAGE` if set.
-  2. Otherwise, if `OPENCODE_SESSION_ID` is set, the `path` field in
-     `/tmp/opencode/computer-use/last-ui-<sha256[:16]>.json` if it is an
-     existing file (virtual mode uses its namespaced session-state hash, which
-     `ui.py` and `ocr.py` share). After `ui.py shot`, `ocr.py find "Save"`
-     therefore uses that last shot without needing an image path.
+  2. Otherwise, the `path` field in
+     `/tmp/opencode/computer-use/last-ui-<sha256[:16]>.json` for the current
+     session id (`OPENCODE_SESSION_ID`, or `default-session` when unset) if it
+     is an existing file (virtual mode uses its namespaced session-state hash,
+     which `ui.py` and `ocr.py` share). After `ui.py shot`, `ocr.py find
+     "Save"` therefore uses that last shot without needing an image path.
   3. Otherwise, the newest existing `.jpg` or `.png` directly under
      `/tmp/opencode/computer-use/` by mtime.
      If none is found it exits nonzero and tells you to pass `--image PATH`, set
@@ -944,8 +946,9 @@ commands with locks outside the session directory, starts headless
 stops only verified owned/marked processes. `vsession.py env` exports the
 authoritative session environment (including the marker) for a shell;
 `vsession.py run` requires a live session and preserves the child's exit code.
-`ui.py`, `shot.py`, `ocr.py` use namespaced state with the marker, while real
-mode keeps today's filenames. `doctor.py` reports `session_target` first and
+`ui.py`, `shot.py`, `ocr.py` use namespaced state (including element map
+artifacts) with the marker, while real mode keeps today's filenames.
+`doctor.py` reports `session_target` first and
 requires `vsession.py`.
 
 `ui.py` is the primary workflow: it maps view pixels from the last shot and

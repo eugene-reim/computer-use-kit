@@ -2846,6 +2846,26 @@ class StateNamespaceTests(unittest.TestCase):
             self.assertEqual(ocr.session_state_path(session), virtual_path)
         self.assertNotEqual(virtual_path, real_path)
 
+    def test_map_paths_are_namespaced_by_marker(self):
+        session = "S 1"
+        base = ui.WORK_DIR / "maps"
+        digest = hashlib.sha256(b"S 1").hexdigest()[:16]
+        real_paths = (base / ("map-%s.png" % digest),
+                      base / ("last-map-%s.json" % digest))
+        virtual_key = "S 1\0virtual:vid"
+        virtual_digest = hashlib.sha256(
+            virtual_key.encode("utf-8")).hexdigest()[:16]
+        virtual_paths = (base / ("map-%s.png" % virtual_digest),
+                         base / ("last-map-%s.json" % virtual_digest))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(ui.map_paths(session), real_paths)
+        with mock.patch.dict(
+                os.environ,
+                {"COMPUTER_USE_VIRTUAL_SESSION": "vid"},
+                clear=True):
+            self.assertEqual(ui.map_paths(session), virtual_paths)
+        self.assertNotEqual(virtual_paths, real_paths)
+
     def test_ocr_resolve_find_image_uses_default_session_state(self):
         digest = hashlib.sha256(b"default-session").hexdigest()[:16]
         with tempfile.TemporaryDirectory() as tmp:

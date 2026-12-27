@@ -22,7 +22,7 @@ verify the result with minimal vision round trips.
   fails closed instead of falling back to the real desktop. A virtual session
   has no Plasma shell, panel, tray, portals, clipboard, audio or notification
   sharing; its shared home/filesystem is not a security sandbox. Lifecycle
-  commands are `start`, `status`, `list`, `env` and `run` (plus `stop`) with
+  commands are `start`, `status`, `list`, `env`, `run` and `stop` with
   lock-serialized idempotent state and verified ownership/marker cleanup.
 - Visible per-session labeled overlay indicator: a click-through layer-shell
   soft colored halo, thin ownership ring and compact label pill showing the
@@ -441,8 +441,9 @@ COMPUTER_USE_TARGET=real ./ui.py shot
   `click`.
 - `skill/scripts/ocr.py`: OCR helper wrapping the bundled Tesseract runtime
   with `image`, `find` and `--version`. When `--image` is omitted, `find`
-  resolves `COMPUTER_USE_IMAGE`, then the current `OPENCODE_SESSION_ID`
-  `last-ui-<hash>.json` shot path if it exists, then the newest `.jpg`/`.png`
+  resolves `COMPUTER_USE_IMAGE`, then the current session's
+  `last-ui-<hash>.json` shot path (`OPENCODE_SESSION_ID`, or
+  `default-session` when unset) if it exists, then the newest `.jpg`/`.png`
   directly under `/tmp/opencode/computer-use/`; otherwise it exits with an
   actionable error.
 - `skill/scripts/doctor.py`: environment self-check that reports `PASS`,
@@ -627,8 +628,9 @@ COMPUTER_USE_TARGET=real ./ui.py shot
   understanding. OCR boxes are in source-image pixels; convert with the
   printed mapping unless using the last `ui.py shot` image with
   `ui.py click-pixel`. When `--image` is omitted, `ocr.py find` resolves
-  `COMPUTER_USE_IMAGE`, then the current `OPENCODE_SESSION_ID` last
-  `ui.py shot` state path if that file exists, then the newest `.jpg`/`.png`
+  `COMPUTER_USE_IMAGE`, then the current session's (`OPENCODE_SESSION_ID`
+  or `default-session` when unset) last `ui.py shot` state path if that
+  file exists, then the newest `.jpg`/`.png`
   under `/tmp/opencode/computer-use/`; if nothing exists it tells you to pass
   `--image PATH`, set `COMPUTER_USE_IMAGE`, or run `ui.py shot` first. The
   bundled Tesseract is a Linux x86_64 Fedora build with PATH fallback.
