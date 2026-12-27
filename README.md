@@ -16,18 +16,23 @@ verify the result with minimal vision round trips.
   gets its own colored indicator, Unix socket and daemon state. User-facing
   dynamics show a fading movement trail, button-specific click rings (left,
   right, middle), directional scroll chevrons and a dashed drag state with a
-  final pulse. Screenshots hide the overlay by default, so these effects are
-  user-facing feedback only.
+  final pulse. The daemon starts hidden and draws nothing at its fallback
+  position until an explicit show or action; first move snaps to its target.
+  Screenshots hide the overlay by default, so these effects are user-facing
+  feedback only.
 - `ui.py` high-level workflow: `shot`, `click-pixel`, `click-at`,
   `scroll-pixel`, `scroll-at`, `drag-pixel`, `drag-at`, `find`, `windows` and
   `active`. It maps image pixels to root coordinates, keeps per-session state
   and uses the real shared pointer via `kwinpointer` for clicks, scrolls and
   drags by default, leaving the pointer at the action endpoint and moving the
   overlay indicator there without hiding it or restoring the pointer.
-  Clicks pass the actual button kind to the overlay pulse; scrolls move the
-  indicator and play directional chevrons; drags run `kwinpointer drag` in
-  the background while the overlay animates from start to end in drag state,
-  then finish with a pulse. Overlay updates are best-effort and warn instead
+  Clicks pass the actual button kind to the overlay pulse and scrolls play
+  directional chevrons; both snap the indicator immediately to the action
+  target. Drags place the indicator at the start in drag state before
+  spawning `kwinpointer drag` in the background, then follow the endpoint with
+  a direct daemon-socket smoothstep move synchronized to kwinpointer's press
+  delay and duration, and finish with a pulse; failed or timed-out drags
+  cancel the overlay drag state. Overlay updates are best-effort and warn instead
   of failing an action that already moved the pointer. `--x11-silent` selects
   the optional X11 hit-test/`xwin click` path. With a window source,
   shared-pointer clicks use mapped root coordinates and hit topmost content;
@@ -241,14 +246,19 @@ scratch directory under `/tmp/opencode/` for task screenshots and evidence.
   daemon. Commands include `status`, `show`, `hide`, `move`,
   `click [left|right|middle]`, `clickat`, `scroll DY [DX]`, `drag-start`,
   `drag-end`, `drag-cancel`, `label` and `quit`; commands position the
-  indicator and trigger its action dynamics.
+  indicator and trigger its action dynamics. Manual `move X Y [ms]` keeps
+  smoothstep easing; `ui.py` uses instant `move ... 0` for click/scroll
+  placement and a direct daemon-socket endpoint move only for drag sync.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source. Uses a
   320x88 surface at buffer scale 2 with the tip/center at (44,44) and draws a
   soft radial halo plus a thin colored ring and compact dark label pill (no
   second arrow). It animates a fading tapered movement trail,
   button-specific click rings (left session color, right amber, middle cyan),
   directional scroll chevrons, and a dashed/bracketed drag state with a
-  stronger trail and final pulse. It also handles the `capture` command with
+  stronger trail and final pulse. It starts hidden without drawing at the
+  default `500,300` point; a first move from hidden snaps to its target, move
+  easing is smoothstep matching `kwinpointer` drags, and configure does not
+  render before an explicit action. It also handles the `capture` command with
   Gio D-Bus KWin ScreenShot2 and `hide-caller-windows=true`. `build.sh` links
   `gio-2.0` and compiles it to `skill/scripts/xwaylandvideobridge`. The binary
   must keep that basename; see safety notes.

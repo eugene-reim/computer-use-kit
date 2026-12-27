@@ -1249,6 +1249,65 @@ static void test_rendered_effects(void) {
     scroll_active = 0;
 }
 
+static void test_hidden_start_and_move_show(void) {
+    CHECK(hidden == 1, "daemon starts hidden");
+    CHECK(cur_x == 500.0 && cur_y == 300.0,
+          "initial hidden position stays default");
+    char resp[160];
+    anim_active = 0;
+    hidden = 1;
+    cur_x = 500.0;
+    cur_y = 300.0;
+    trail_reset();
+    command_reply("move 820 460 200", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move\n") == 0, "first move replies ok");
+    CHECK(hidden == 0, "move reveals initially hidden daemon");
+    CHECK(fabs(cur_x - 820.0) < 1e-9 && fabs(cur_y - 460.0) < 1e-9,
+          "first move from hidden snaps directly to target");
+    CHECK(anim_active == 0,
+          "first move from hidden does not animate from default");
+    command_reply("move 900 520 200", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok move\n") == 0, "visible move replies ok");
+    CHECK(anim_active == 1, "visible move animates");
+    CHECK(fabs(anim_from_x - 820.0) < 1e-9 &&
+          fabs(anim_to_x - 900.0) < 1e-9,
+          "visible move starts from current indicator position");
+    hidden = 1;
+    anim_active = 0;
+    command_reply("show", resp, sizeof(resp));
+    CHECK(strcmp(resp, "ok show\n") == 0, "explicit show replies ok");
+    CHECK(hidden == 0, "explicit show reveals daemon");
+    hidden = 1;
+    anim_active = 0;
+    trail_reset();
+    cur_x = 500.0;
+    cur_y = 300.0;
+}
+
+static void test_move_easing(void) {
+    CHECK(fabs(move_ease(0.0)) < 1e-12, "ease starts at zero");
+    CHECK(fabs(move_ease(0.25) - 0.15625) < 1e-12,
+          "ease quarter is smoothstep");
+    CHECK(fabs(move_ease(0.5) - 0.5) < 1e-12, "ease midpoint is half");
+    CHECK(fabs(move_ease(1.0) - 1.0) < 1e-12, "ease ends at one");
+    anim_active = 1;
+    hidden = 1;
+    anim_from_x = 0.0;
+    anim_from_y = 0.0;
+    anim_to_x = 100.0;
+    anim_to_y = 0.0;
+    anim_duration_ms = 100;
+    anim_start_ms = now_ms() - 25;
+    tick_animation();
+    CHECK(cur_x > 5.0 && cur_x < 25.0,
+          "move tick follows smoothstep not ease-out");
+    anim_active = 0;
+    hidden = 1;
+    trail_reset();
+    cur_x = 500.0;
+    cur_y = 300.0;
+}
+
 static void test_overlay_dynamics(void) {
     CHECK(OVERLAY_W == 320, "overlay width 320");
     CHECK(OVERLAY_H == 88, "overlay height 88");
@@ -1397,6 +1456,10 @@ int main(void) {
     g_cond_init(&blocked_cond);
     g_mutex_init(&fake_mutex);
     g_cond_init(&fake_cond);
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_hidden_start_and_move_show();
+    g_atomic_int_set(&shutdown_flag, 0);
+    test_move_easing();
     g_atomic_int_set(&shutdown_flag, 0);
     test_metadata();
     g_atomic_int_set(&shutdown_flag, 0);
