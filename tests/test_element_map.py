@@ -190,6 +190,80 @@ class ElementCvTests(unittest.TestCase):
                 for b in boxes[i + 1:]:
                     self.assertLess(element_map._overlap_ratio(a, b), 0.5)
 
+    def _rounded_row_image(self, pitch=34, radius=5, frag=None,
+                           width=1280, height=720, aa=False):
+        scale = 4 if aa else 1
+        im = Image.new(
+            "RGB", (width * scale, height * scale), (240, 240, 240))
+        draw = ImageDraw.Draw(im)
+        rects = []
+        for i in range(2):
+            x = 20 + i * pitch
+            rects.append((x, 60, x + 30, 90))
+            draw.rounded_rectangle(
+                [x * scale, 60 * scale,
+                 (x + 30) * scale, (60 + 30) * scale],
+                radius=radius * scale, fill=(40, 40, 40))
+        if frag is not None:
+            fx, fy, side = frag
+            draw.rectangle(
+                [fx * scale, fy * scale,
+                 (fx + side - 1) * scale, (fy + side - 1) * scale],
+                fill=(40, 40, 40))
+        if aa:
+            im = im.resize((width, height), Image.LANCZOS)
+        return im, rects
+
+    def test_cv_rounded_bridge_fragments_stay_separate(self):
+        cases = (
+            (3, 34, (52, 75, 1)),
+            (3, 38, (53, 74, 3)),
+            (5, 34, (52, 75, 1)),
+            (5, 38, (53, 74, 3)),
+            (8, 34, (52, 74, 3)),
+            (8, 38, (53, 75, 1)),
+            (10, 34, (52, 75, 1)),
+            (10, 38, (53, 74, 3)),
+            (15, 34, (52, 74, 3)),
+            (15, 38, (53, 75, 1)),
+        )
+        for radius, pitch, frag in cases:
+            with self.subTest(radius=radius, pitch=pitch, frag=frag):
+                im, rects = self._rounded_row_image(
+                    pitch=pitch, radius=radius, frag=frag)
+                boxes = element_map.cv_candidates(im)
+                self._assert_row_matches_controls(boxes, rects)
+
+    def test_cv_antialiased_rounded_bridge_fragments_stay_separate(self):
+        cases = (
+            (5, 34, (52, 74, 3)),
+            (5, 38, (53, 74, 3)),
+            (8, 34, (52, 75, 1)),
+            (8, 38, (53, 75, 1)),
+        )
+        for radius, pitch, frag in cases:
+            with self.subTest(radius=radius, pitch=pitch, frag=frag):
+                im, rects = self._rounded_row_image(
+                    pitch=pitch, radius=radius, frag=frag, aa=True)
+                boxes = element_map.cv_candidates(im)
+                self._assert_row_matches_controls(boxes, rects)
+
+    def test_cv_rounded_controls_without_fragments_stay_separate(self):
+        cases = (
+            (5, 34, False),
+            (15, 34, False),
+            (8, 38, False),
+            (15, 38, False),
+            (5, 34, True),
+            (8, 38, True),
+        )
+        for radius, pitch, aa in cases:
+            with self.subTest(radius=radius, pitch=pitch, aa=aa):
+                im, rects = self._rounded_row_image(
+                    pitch=pitch, radius=radius, aa=aa)
+                boxes = element_map.cv_candidates(im)
+                self._assert_row_matches_controls(boxes, rects)
+
     def test_cv_long_row_of_controls_still_yields_boxes(self):
         im, rects = self._icon_row_image(24)
         boxes = element_map.cv_candidates(im)

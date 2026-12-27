@@ -162,9 +162,10 @@ CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
 # merged so adjacent controls do not chain into one box; a valid control may
 # still absorb nearby invalid fragments
 CV_MIN_SIDE = 14          # drop candidates narrower or shorter than this
-CV_BRIDGE_MIN_RUN = 14    # keep horizontal/vertical mask runs at least this
-# long when splitting bridge components; valid rectangular control sides are
-# at least CV_MIN_SIDE long, while tiny in-gap fragment bridges are shorter
+CV_BRIDGE_SIDE_DIV = 5    # a dense mask space vertical/horizontal side spans
+# at least 1/5 of the component height/width; narrow sparse gaps (up to
+# CV_MERGE_GAP columns/rows) between such sides are cut as bridge fragments
+# even when rounded corners keep the control's edges from forming one long run
 CV_MAX_AREA_RATIO = 0.15  # drop candidates covering more of the image area
 CV_MAX_SPAN_RATIO = 0.60  # drop candidates wider/taller than this ratio
 CV_DEDUPE_OVERLAP = 0.80  # drop duplicate candidates covering this much of
@@ -227,35 +228,105 @@ def _edge_components(mask, sw, sh):
     return [comp[:5] for comp in comps]
 
 
-def _long_run_mask(mask, sw, sh, min_run):
-    """Keep pixels that belong to a horizontal or vertical run >= min_run."""
-    out = bytearray(sw * sh)
-    for y in range(sh):
-        row = y * sw
-        x = 0
-        while x < sw:
+def _comp_to_box(comp, width, height):
+    min_x, min_y, max_x, max_y, count = comp
+    x = min_x * CV_DOWNSCALE
+    y = min_y * CV_DOWNSCALE
+    x2 = min(width, (max_x + 1) * CV_DOWNSCALE)
+    y2 = min(height, (max_y + 1) * CV_DOWNSCALE)
+    if x2 <= x or y2 <= y:
+        return None
+    return {"x": x, "y": y, "w": x2 - x, "h": y2 - y, "edges": count}
+
+
+def _bridge_cuts(counts, span_len):
+    """Return gap columns/rows between dense sides that are bridge cuts."""
+    threshold = max(3, span_len // CV_BRIDGE_SIDE_DIV)
+    dense = [i for i, n in enumerate(counts) if n >= threshold]
+    cuts = []
+    for a, b in zip(dense, dense[1:]):
+        if 0 < b - a - 1 <= CV_MERGE_GAP:
+            cuts.extend(range(a + 1, b))
+    return cuts
+
+
+def _split_bridge_component(mask, bw, bh, ox, oy, width, height):
+    """Split one mask-space component at narrow dense-side connector gaps.
+
+    Returns global mask-space component tuples ``(min_x, min_y, max_x, max_y,
+    count)``. A cut is accepted only when it yields at least two valid
+    standalone pieces, so plain rounded/curved controls without a bridge keep
+    their single component.
+    """
+    col_counts = [0] * bw
+    row_counts = [0] * bh
+    min_x, min_y = bw, bh
+    max_x = max_y = -1
+    count = 0
+    for y in range(bh):
+        row = y * bw
+        for x in range(bw):
             if not mask[row + x]:
-                x += 1
                 continue
-            x0 = x
-            while x < sw and mask[row + x]:
-                x += 1
-            if x - x0 >= min_run:
-                for xx in range(x0, x):
-                    out[row + xx] = 1
-    for x in range(sw):
-        y = 0
-        while y < sh:
-            if not mask[y * sw + x]:
-                y += 1
+            count += 1
+            col_counts[x] += 1
+            row_counts[y] += 1
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+    if count == 0:
+        return []
+    for is_col in (True, False):
+        if is_col:
+            cuts = _bridge_cuts(col_counts, bh)
+        else:
+            cuts = _bridge_cuts(row_counts, bw)
+        if not cuts:
+            continue
+        cut_set = set(cuts)
+        piece_mask = bytearray(bw * bh)
+        for y in range(bh):
+            if not is_col and y in cut_set:
                 continue
-            y0 = y
-            while y < sh and mask[y * sw + x]:
-                y += 1
-            if y - y0 >= min_run:
-                for yy in range(y0, y):
-                    out[yy * sw + x] = 1
-    return bytes(out)
+            row = y * bw
+            for x in range(bw):
+                if is_col and x in cut_set:
+                    continue
+                if mask[row + x]:
+                    piece_mask[row + x] = 1
+        piece_labels, piece_comps = _label_components(
+            bytes(piece_mask), bw, bh)
+        valid = []
+        for comp_id, comp in enumerate(piece_comps, 1):
+            gcomp = (ox + comp[0], oy + comp[1],
+                     ox + comp[2], oy + comp[3], comp[4])
+            box = _comp_to_box(gcomp, width, height)
+            if box is not None and _keep_box(box, width, height):
+                valid.append((gcomp, comp, comp_id))
+        if len(valid) < 2:
+            continue
+        result = []
+        for gcomp, comp, comp_id in valid:
+            lx0, ly0, lx1, ly1 = comp[0], comp[1], comp[2], comp[3]
+            pw = lx1 - lx0 + 1
+            ph = ly1 - ly0 + 1
+            sub = bytearray(pw * ph)
+            for yy in range(ph):
+                srow = yy * pw
+                prow = (ly0 + yy) * bw + lx0
+                for xx in range(pw):
+                    if piece_labels[prow + xx] == comp_id:
+                        sub[srow + xx] = 1
+            result.extend(_split_bridge_component(
+                bytes(sub), pw, ph,
+                ox + lx0, oy + ly0, width, height))
+        return result
+    return [(ox + min_x, oy + min_y, ox + max_x, oy + max_y, count)]
 
 
 def _gap_between(a, b):
@@ -382,38 +453,29 @@ def cv_candidates(image):
     table = [255 if v >= CV_EDGE_THRESHOLD else 0 for v in range(256)]
     mask = edges.point(table).tobytes()
     raw_labels, raw_comps = _label_components(mask, sw, sh)
-    min_run = max(2, CV_BRIDGE_MIN_RUN // CV_DOWNSCALE)
-    clean_mask = _long_run_mask(mask, sw, sh, min_run)
-    _clean_labels, clean_comps = _label_components(
-        clean_mask, sw, sh, raw_labels)
-    clean_by_owner = {}
-    for comp in clean_comps:
-        clean_by_owner.setdefault(comp[5], []).append(comp[:5])
-
-    def to_box(comp):
-        min_x, min_y, max_x, max_y, count = comp
-        x = min_x * CV_DOWNSCALE
-        y = min_y * CV_DOWNSCALE
-        x2 = min(width, (max_x + 1) * CV_DOWNSCALE)
-        y2 = min(height, (max_y + 1) * CV_DOWNSCALE)
-        if x2 <= x or y2 <= y:
-            return None
-        return {"x": x, "y": y, "w": x2 - x, "h": y2 - y,
-                "edges": count}
-
     boxes = []
     for comp_id, comp in enumerate(raw_comps, 1):
-        parts = []
-        for part in clean_by_owner.get(comp_id, []):
-            box = to_box(part)
-            if box is not None and _keep_box(box, width, height):
-                parts.append(box)
-        if len(parts) >= 2:
-            boxes.extend(parts)
+        raw_box = _comp_to_box(comp[:5], width, height)
+        if raw_box is None:
             continue
-        box = to_box(comp[:5])
-        if box is not None:
-            boxes.append(box)
+        if _too_large(raw_box, width, height):
+            boxes.append(raw_box)
+            continue
+        x0, y0, x1, y1 = comp[0], comp[1], comp[2], comp[3]
+        lw = x1 - x0 + 1
+        lh = y1 - y0 + 1
+        local = bytearray(lw * lh)
+        for y in range(y0, y1 + 1):
+            row = y * sw
+            lrow = (y - y0) * lw
+            for x in range(x0, x1 + 1):
+                if raw_labels[row + x] == comp_id:
+                    local[lrow + (x - x0)] = 1
+        for piece in _split_bridge_component(
+                bytes(local), lw, lh, x0, y0, width, height):
+            box = _comp_to_box(piece, width, height)
+            if box is not None:
+                boxes.append(box)
     # Over-limit components (such as the full-frame edge ring a uniform
     # image produces) are dropped before merging so they cannot act as a
     # merge hub for unrelated components.
