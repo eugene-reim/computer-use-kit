@@ -197,12 +197,16 @@ test screenshots, with these properties:
   compute an edge mask with a Pillow filter and fixed threshold. Full
   resolution avoids resampling halos that bridge narrow gaps between adjacent
   controls or add inner edge rings.
-- 8-connected components on the edge mask, boxes mapped back to view pixels.
-  Connected components bridged by a tiny in-gap fragment are split at narrow
-  sparse gaps between dense control sides before merging. Nearby fragment
-  components merge with a small gap, except that two merge groups already
-  containing a valid standalone candidate never merge, so adjacent controls
-  (including rounded or anti-aliased ones) do not chain into one box.
+- Enclosed non-edge regions inside the edge mask (after clearing the
+  one-pixel image frame so only genuinely enclosed regions count) define
+  candidates, with each control interior yielding one box mapped back to view
+  pixels even when an in-gap fragment bridges edge rings or touches a fill;
+  tiny fragment holes stay below the minimum size and thin edge-halo regions
+  are deduped. An enclosed region with a narrow neck (sparse columns/rows
+  below one fifth of its densest profile and up to the merge gap wide between
+  dense sides) is split only when at least two valid standalone pieces result,
+  so controls in a bridged region stay separate even when the bridged region
+  itself exceeds the span limit.
 - Dedupe overlapping or concentric candidates, keeping the tighter box: a
   candidate is dropped when its overlap is at least 0.80 of the smaller box
   and the smaller area is at least 0.25 of the larger (comparable duplicates

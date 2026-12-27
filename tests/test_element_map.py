@@ -191,7 +191,7 @@ class ElementCvTests(unittest.TestCase):
                     self.assertLess(element_map._overlap_ratio(a, b), 0.5)
 
     def _rounded_row_image(self, pitch=34, radius=5, frag=None,
-                           width=1280, height=720, aa=False):
+                           width=1280, height=720, aa=False, square=False):
         scale = 4 if aa else 1
         im = Image.new(
             "RGB", (width * scale, height * scale), (240, 240, 240))
@@ -200,10 +200,16 @@ class ElementCvTests(unittest.TestCase):
         for i in range(2):
             x = 20 + i * pitch
             rects.append((x, 60, x + 30, 90))
-            draw.rounded_rectangle(
-                [x * scale, 60 * scale,
-                 (x + 30) * scale, (60 + 30) * scale],
-                radius=radius * scale, fill=(40, 40, 40))
+            if square:
+                draw.rectangle(
+                    [x * scale, 60 * scale,
+                     (x + 30) * scale, (60 + 30) * scale],
+                    fill=(40, 40, 40))
+            else:
+                draw.rounded_rectangle(
+                    [x * scale, 60 * scale,
+                     (x + 30) * scale, (60 + 30) * scale],
+                    radius=radius * scale, fill=(40, 40, 40))
         if frag is not None:
             fx, fy, side = frag
             draw.rectangle(
@@ -234,9 +240,27 @@ class ElementCvTests(unittest.TestCase):
                 boxes = element_map.cv_candidates(im)
                 self._assert_row_matches_controls(boxes, rects)
 
+    def test_cv_in_gap_fragment_sweep_stays_separate(self):
+        for pitch in (34, 38):
+            for square in (True, False):
+                for aa in (False, True):
+                    for side in (1, 3):
+                        for fx in range(51, 20 + pitch):
+                            with self.subTest(
+                                    pitch=pitch, square=square, aa=aa,
+                                    side=side, fx=fx):
+                                im, rects = self._rounded_row_image(
+                                    pitch=pitch, radius=5,
+                                    frag=(fx, 74, side), aa=aa,
+                                    square=square)
+                                boxes = element_map.cv_candidates(im)
+                                self._assert_row_matches_controls(boxes, rects)
+
     def test_cv_antialiased_rounded_bridge_fragments_stay_separate(self):
         cases = (
+            (3, 38, (54, 74, 3)),
             (5, 34, (52, 74, 3)),
+            (5, 38, (51, 74, 3)),
             (5, 38, (53, 74, 3)),
             (8, 34, (52, 75, 1)),
             (8, 38, (53, 75, 1)),
