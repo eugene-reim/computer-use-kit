@@ -146,34 +146,75 @@ class ElementCvTests(unittest.TestCase):
             element_map.cv_elements(self._buttons_image(), _state(), cv_max=0),
             [])
 
-    def _icon_row_image(self, count, pitch=34, side=30):
-        width = 20 + (count - 1) * pitch + side + 20
-        im = Image.new("RGB", (max(400, width), 150), (240, 240, 240))
+    def _icon_row_image(self, count, pitch=34, side=30,
+                        width=1280, height=720):
+        im = Image.new("RGB", (width, height), (240, 240, 240))
         draw = ImageDraw.Draw(im)
         rects = []
         for i in range(count):
             x = 20 + i * pitch
-            rects.append((x, 40, x + side, 40 + side))
-            draw.rectangle([x, 40, x + side, 40 + side], fill=(40, 40, 40))
+            rects.append((x, 60, x + side, 60 + side))
+            draw.rectangle([x, 60, x + side, 60 + side], fill=(40, 40, 40))
         return im, rects
 
-    def test_cv_adjacent_icon_buttons_stay_separate(self):
-        im, rects = self._icon_row_image(8)
-        boxes = element_map.cv_candidates(im)
+    def _assert_row_matches_controls(self, boxes, rects, side=30):
         self.assertEqual(len(boxes), len(rects))
         for x0, y0, x1, y1 in rects:
             self.assertTrue(any(
-                x0 <= b["x"] + b["w"] // 2 <= x1
-                and y0 <= b["y"] + b["h"] // 2 <= y1
-                and b["w"] <= 50 and b["h"] <= 50 for b in boxes))
-        self.assertLessEqual(max(b["w"] for b in boxes), 50)
+                element_map._overlap_area(
+                    b, {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}) > 0
+                for b in boxes))
+        for b in boxes:
+            cx = b["x"] + b["w"] // 2
+            cy = b["y"] + b["h"] // 2
+            self.assertEqual(sum(
+                1 for x0, y0, x1, y1 in rects
+                if x0 <= cx <= x1 and y0 <= cy <= y1), 1)
+        self.assertLessEqual(max(b["w"] for b in boxes), 2 * side)
+        self.assertLessEqual(max(b["h"] for b in boxes), 2 * side)
+
+    def test_cv_adjacent_icon_buttons_stay_separate(self):
+        for width, height in ((1280, 720), (1920, 1080)):
+            im, rects = self._icon_row_image(
+                8, pitch=34, width=width, height=height)
+            boxes = element_map.cv_candidates(im)
+            self._assert_row_matches_controls(boxes, rects)
+
+    def test_cv_eight_px_spaced_icon_row_has_no_duplicates(self):
+        for width, height in ((1280, 720), (1920, 1080)):
+            im, rects = self._icon_row_image(
+                8, pitch=38, width=width, height=height)
+            boxes = element_map.cv_candidates(im)
+            self._assert_row_matches_controls(boxes, rects)
+            for i, a in enumerate(boxes):
+                for b in boxes[i + 1:]:
+                    self.assertLess(element_map._overlap_ratio(a, b), 0.5)
 
     def test_cv_long_row_of_controls_still_yields_boxes(self):
         im, rects = self._icon_row_image(24)
         boxes = element_map.cv_candidates(im)
-        self.assertGreaterEqual(len(boxes), 16)
-        self.assertLessEqual(len(boxes), len(rects))
-        self.assertLessEqual(max(b["w"] for b in boxes), 50)
+        self._assert_row_matches_controls(boxes, rects)
+
+    def test_cv_concentric_rings_collapse_to_one_candidate(self):
+        im = Image.new("RGB", (1280, 720), (240, 240, 240))
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([100, 100, 180, 160], outline=(40, 40, 40), width=3)
+        draw.rectangle([107, 107, 173, 153], fill=(40, 40, 40))
+        boxes = element_map.cv_candidates(im)
+        self.assertEqual(len(boxes), 1)
+        self.assertLessEqual(boxes[0]["w"], 80)
+
+    def test_cv_dedupe_keeps_distinct_boxes(self):
+        boxes = [
+            {"x": 100, "y": 100, "w": 300, "h": 200, "edges": 200},
+            {"x": 180, "y": 180, "w": 20, "h": 20, "edges": 20},
+            {"x": 500, "y": 100, "w": 30, "h": 30, "edges": 30},
+            {"x": 101, "y": 101, "w": 296, "h": 196, "edges": 150},
+        ]
+        kept = element_map._dedupe_boxes(boxes)
+        self.assertEqual(len(kept), 3)
+        self.assertTrue(any(b["w"] == 296 for b in kept))
+        self.assertFalse(any(b["w"] == 300 for b in kept))
 
     def test_cv_merge_does_not_chain_valid_candidates(self):
         boxes = [
