@@ -12,9 +12,12 @@
  * movement trail, per-button click rings (left=session color, right=amber,
  * middle=cyan), directional scroll chevrons and a dashed/bracketed drag state
  * with a stronger trail and a final pulse. It never draws a second pointer
- * arrow and never moves the shared system pointer. Controlled over a Unix
+ * arrow and never moves the shared system pointer. It starts hidden with no
+ * surface buffer until an explicit show or action, and move animations use
+ * smoothstep easing to match kwinpointer drag motion. Controlled over a Unix
  * socket with newline commands:
- *   move X Y [ms]    animate indicator to root coordinates (default 140 ms)
+ *   move X Y [ms]    animate indicator to root coordinates (default 140 ms);
+ *                    from hidden, a move snaps directly to the target
  *   click [left|right|middle]
  *                    play a button-specific expanding ring pulse (default left)
  *   scroll DY DX     play directional chevrons (notches, positive down/right)
@@ -96,7 +99,9 @@ static struct wl_surface *surface;
 static struct zwlr_layer_surface_v1 *layer_surface;
 
 static int configured;
-static int hidden;
+/* Start hidden so nothing is drawn at the default 500,300 point before
+ * the first explicit show or action targets the real pointer. */
+static int hidden = 1;
 static gint shutdown_flag = 0;
 static int listen_fd = -1;
 static char socket_path[256];
@@ -629,6 +634,12 @@ static void apply_margins(void) {
     wl_display_flush(display);
 }
 
+static double move_ease(double t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return t * t * (3.0 - 2.0 * t);
+}
+
 static void start_move(double x, double y, int ms) {
     if (ms <= 0) {
         anim_active = 0;
@@ -649,12 +660,22 @@ static void start_move(double x, double y, int ms) {
     trail_push(cur_x, cur_y, anim_start_ms);
 }
 
+static void move_indicator(double x, double y, int ms) {
+    int was_hidden = hidden;
+    if (was_hidden && ms > 0) ms = 0;
+    hidden = 0;
+    idle_hidden = 0;
+    start_move(x, y, ms);
+    pending_draw = 1;
+    if (configured && (was_hidden || ms <= 0)) draw_frame();
+}
+
 static void tick_animation(void) {
     if (!anim_active) return;
     uint64_t now = now_ms();
     double t = (double)(now - anim_start_ms) / (double)anim_duration_ms;
     if (t >= 1.0) t = 1.0;
-    double e = 1.0 - (1.0 - t) * (1.0 - t);
+    double e = move_ease(t);
     cur_x = anim_from_x + (anim_to_x - anim_from_x) * e;
     cur_y = anim_from_y + (anim_to_y - anim_from_y) * e;
     apply_margins();
@@ -742,17 +763,6 @@ static void do_show(void) {
     apply_margins();
     pending_draw = 1;
     draw_frame();
-}
-
-static void ensure_visible(void) {
-    int was_hidden = hidden;
-    hidden = 0;
-    idle_hidden = 0;
-    if (was_hidden) {
-        apply_margins();
-        pending_draw = 1;
-        draw_frame();
-    }
 }
 
 static void send_line(int fd, const char *s) {
@@ -1427,8 +1437,7 @@ static int handle_command(int fd, char *line) {
         int n = sscanf(line, "move %lf %lf %d", &x, &y, &ms);
         if (n >= 2) {
             reset_idle();
-            ensure_visible();
-            start_move(x, y, ms);
+            move_indicator(x, y, ms);
             send_line(fd, "ok move\n");
         } else {
             send_line(fd, "err usage: move X Y [ms]\n");

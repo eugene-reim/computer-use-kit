@@ -48,7 +48,11 @@ alone when the UI change must also be verified with a screenshot.
   `look.py` is a compatible wrapper for existing commands.
 - `ui.py` click, scroll and drag use the real shared pointer, leave it at the
   action endpoint, and move the overlay ownership indicator there; they do not
-  restore the pointer or hide the overlay. Move the pointer only deliberately
+  restore the pointer or hide the overlay. The overlay daemon starts hidden
+  and draws nothing at its fallback point; click/scroll placement snaps
+  immediately to the target and drags synchronize the indicator before and
+  during the background kwinpointer process with smoothstep motion. Move the
+  pointer only deliberately
   for the task, never race the user's mouse, and use the optional `--x11-silent`
   path only when requested. `ukey.py type` leaves the US layout active by
   default; use `--restore-layout` only when restoration is wanted.
@@ -71,8 +75,10 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping;
   real shared-pointer click, scroll and drag by default with `pointer_left`
   output, optional `--x11-silent` X11 click path, best-effort overlay updates
-  (button-specific click pulse, scroll chevrons, background-drag animation)
-  and stable post-shot diffs; no automatic pointer restore.
+  (instant click/scroll placement plus button-specific pulse and chevrons,
+  synchronized background-drag animation with direct daemon-socket endpoint
+  move and press-delay accounting) and stable post-shot diffs; no automatic
+  pointer restore.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -90,7 +96,9 @@ alone when the UI change must also be verified with a screenshot.
   320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
   thin colored ring and compact label pill (no second arrow), movement trail,
   button-specific click rings, directional scroll chevrons, dashed drag state
-  with final pulse and GIO D-Bus `capture`, compiled to
+  with final pulse and GIO D-Bus `capture`, starts hidden (configure does not
+  draw at the default point, first move snaps to target) with smoothstep move
+  easing matching kwinpointer drags, compiled to
   `skill/scripts/xwaylandvideobridge`. Keep the output basename
   `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter depend on
   it. Do not rename it. Existing protocol commands stay backward compatible.

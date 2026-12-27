@@ -70,8 +70,9 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   negative values scroll up/left (for example `scroll-pixel 300 200 --dy 3`,
   `scroll-at 900 500 --dy -2 --dx 0`). They always use the real shared
   pointer: `kwinpointer move` to the point, `kwinpointer scroll`, leave the
-  pointer at the point, then move the overlay indicator there and play
-  directional scroll chevrons (`cursorctl.py move ...` then `scroll DY DX`).
+  pointer at the point, then move the overlay indicator there instantly
+  (`cursorctl.py move ... 0`) and play directional scroll chevrons
+  (`scroll DY DX`).
   No pointer restore or overlay hide/show happens. Default post-shot is the
   stable-state flow; `--no-shot` skips it. Output prints method, root point,
   deltas and `pointer_left=x,y`.
@@ -82,8 +83,12 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   600000 inclusive). They use the same real shared-pointer path, leave the
   pointer at the drag end point, and run the default stable-state post-shot
   unless `--no-shot` is passed. The overlay indicator moves to the start in
-  the dashed drag state, animates to the end while a background `kwinpointer`
-  drag runs, and plays a final pulse after the drag process exits cleanly.
+  the dashed drag state before the background `kwinpointer` drag spawns, then
+  follows the end point with a direct daemon-socket smoothstep move accounting
+  for kwinpointer's press delay while the drag runs, and plays a final pulse
+  after the drag process exits cleanly. Spawn failure, process failure or
+  timeout cancels the overlay drag state; a failed overlay start never leaves
+  a stuck drag indicator.
   Output prints method, start/end points, duration and `pointer_left=x,y`.
   No pointer restore or overlay hide/show happens.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
@@ -249,8 +254,15 @@ given.
      prints session, agent, title, current label, color, socket, daemon status,
      hidden/idle state, idle timeout and current position.
    - `cursorctl.py move X Y [ms]` smoothly moves the indicator center to root
-     layout coordinates (default 140 ms), leaves a short fading trail, resets
-     the idle timer and re-shows the overlay if hidden.
+     layout coordinates (default 140 ms, smoothstep easing matching
+     `kwinpointer` drags), leaves a short fading trail, resets the idle timer
+     and re-shows the overlay if hidden. The daemon starts hidden and draws
+     nothing at its default `500,300` point; the first `move` from hidden snaps
+     directly to its target instead of animating from the default. `ui.py`
+     uses `move ... 0` for click and scroll actions so the indicator appears
+     immediately at the real pointer target, and reserves direct socket
+     endpoint moves for drag synchronization; manual indicator moves still use
+     this `cursorctl.py move` command.
    - `cursorctl.py click [left|right|middle]` plays a brief about-260 ms
      expanding thin ring effect at the indicator center only (no argument
      still means left); it does not send an application click. Left uses the
@@ -652,10 +664,15 @@ clicking a text field or clearing it can clear the list selection.
   KWin derives resourceClass from the executable basename, and Snowhush's
   `invisible(window)` filter ignores that class so the cursor does not appear
   in Snowhush's window list.
-- The overlay auto-hides after 15 seconds idle by default. Use
-  `CURSOR_IDLE_SECONDS=1` or `--idle 1` for short tests; `move`, `click`,
-  `clickat`, `show` and `label` re-show it and reset the timer, while `hide`
-  hides it manually and `quit` destroys the daemon.
+- The overlay auto-hides after 15 seconds idle by default. The daemon starts
+  hidden and does not draw at the default `500,300` point until the first
+  explicit `show` or action; a first `move` from hidden snaps to its target
+  before showing. Use `CURSOR_IDLE_SECONDS=1` or `--idle 1` for short tests;
+  `move`, `click`, `clickat`, `show` and `label` re-show it and reset the
+  timer, while `hide` hides it manually and `quit` destroys the daemon.
+  `ui.py` click and scroll overlay placement snaps immediately to the action
+  target; drags start the indicator before the background kwinpointer process
+  and follow its smoothstep motion using a direct daemon-socket endpoint move.
 - `cursorctl.py click` only animates the overlay pulse; it does not click an
   application. Use `cursorctl.py clickat` for an X11/Xwayland/Wine click or
   `kwinpointer click` for a shared-pointer click.
