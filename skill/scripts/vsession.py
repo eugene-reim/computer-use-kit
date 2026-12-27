@@ -27,6 +27,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 XWIN = SCRIPT_DIR / "xwin"
 AX_SCRIPT = SCRIPT_DIR / "ax.py"
 ATSPI_LAUNCHER = Path("/usr/libexec/at-spi-bus-launcher")
+ATSPI_REGISTRY = Path("/usr/libexec/at-spi2-registryd")
+ATSPI_SEARCH_DIRS = ("/usr/libexec", "/usr/lib", "/usr/lib64", "/libexec")
 
 MIN_WIDTH = 320
 MAX_WIDTH = 7680
@@ -203,6 +205,19 @@ def _write_bootstrap_wrapper(run_dir, env_path):
     return wrapper
 
 
+def _find_atspi_binary(name, default_path):
+    found = shutil.which(name)
+    if found:
+        return Path(found)
+    if default_path.is_file():
+        return default_path
+    for directory in ATSPI_SEARCH_DIRS:
+        candidate = Path(directory) / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _require_binaries():
     found = {}
     for key, name in (
@@ -219,12 +234,19 @@ def _require_binaries():
         raise VirtualSessionError("missing required helper: %s" % XWIN)
     if not AX_SCRIPT.is_file():
         raise VirtualSessionError("missing required helper: %s" % AX_SCRIPT)
-    if not ATSPI_LAUNCHER.exists():
-        raise VirtualSessionError(
-            "missing required AT-SPI launcher: %s" % ATSPI_LAUNCHER)
+    for key, name, default, label in (
+        ("atspi_launcher", "at-spi-bus-launcher",
+         ATSPI_LAUNCHER, "launcher"),
+        ("atspi_registry", "at-spi2-registryd",
+         ATSPI_REGISTRY, "registry"),
+    ):
+        path = _find_atspi_binary(name, default)
+        if path is None:
+            raise VirtualSessionError(
+                "missing required AT-SPI %s: %s" % (label, default))
+        found[key] = str(path)
     found["xwin"] = str(XWIN)
     found["ax"] = [sys.executable, str(AX_SCRIPT)]
-    found["atspi_launcher"] = str(ATSPI_LAUNCHER)
     return found
 
 
@@ -425,6 +447,46 @@ def _query_atspi(bins, env, deadline):
             raise VirtualSessionError(
                 "AT-SPI bus address query failed: %s" % last_error)
         time.sleep(min(0.1, remaining))
+
+
+def _wait_for_atspi_bus(proc, bins, env, deadline):
+    last_error = "name not owned"
+    while True:
+        if proc.poll() is not None:
+            raise VirtualSessionError(
+                "at-spi-bus-launcher exited before owning org.a11y.Bus")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise VirtualSessionError(
+                "at-spi-bus-launcher did not own org.a11y.Bus: %s"
+                % last_error)
+        res = _run_quiet([
+            bins["gdbus"], "call", "--session",
+            "--dest", "org.freedesktop.DBus",
+            "--object-path", "/org/freedesktop/DBus",
+            "--method", "org.freedesktop.DBus.NameHasOwner",
+            "org.a11y.Bus",
+        ], env, min(5.0, max(0.1, remaining)))
+        if res is not None and res.returncode == 0:
+            if "true" in (res.stdout or "").lower():
+                break
+            last_error = "org.a11y.Bus not owned: %r" % (
+                res.stdout or "")
+        elif res is not None:
+            last_error = "gdbus rc=%d stderr=%r" % (
+                res.returncode, (res.stderr or "")[:200])
+        else:
+            last_error = "gdbus failed or timed out"
+        if proc.poll() is not None:
+            raise VirtualSessionError(
+                "at-spi-bus-launcher exited before owning org.a11y.Bus")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise VirtualSessionError(
+                "at-spi-bus-launcher did not own org.a11y.Bus: %s"
+                % last_error)
+        time.sleep(min(0.05, remaining))
+    return _query_atspi(bins, env, deadline)
 
 
 def _track_atspi_processes(session, record):
@@ -746,10 +808,22 @@ def _launch_session(session, root, dirs, paths, record, bins, width, height):
     for key, value in merged.items():
         runtime_env[key] = value
     runtime_env[MARKER] = session
-    atspi_address = _query_atspi(bins, runtime_env, deadline)
+    atspi_cmd = [bins["atspi_launcher"], "--launch-immediately"]
+    atspi_proc = _spawn(atspi_cmd, runtime_env, dirs["atspi_log"])
+    _append_process(record, "atspi", atspi_proc, atspi_cmd)
+    atspi_address = _wait_for_atspi_bus(
+        atspi_proc, bins, runtime_env, deadline)
+    registry_env = dict(runtime_env)
+    registry_env["AT_SPI_BUS_ADDRESS"] = atspi_address
+    registry_cmd = [bins["atspi_registry"]]
+    registry_proc = _spawn(
+        registry_cmd, registry_env, dirs["atspi_log"])
+    _append_process(record, "atspi", registry_proc, registry_cmd)
+    _save_record(session, root, record)
     merged["AT_SPI_BUS_ADDRESS"] = atspi_address
     _atomic_write_json(env_path, merged, mode=0o600)
-    runtime_env["AT_SPI_BUS_ADDRESS"] = atspi_address
+    probe_env = dict(runtime_env)
+    probe_env["AT_SPI_BUS_ADDRESS"] = atspi_address
     _track_atspi_processes(session, record)
 
     record["state"] = "running"
@@ -760,7 +834,7 @@ def _launch_session(session, root, dirs, paths, record, bins, width, height):
     if remaining < 0:
         remaining = 0.0
     ready_results = probe_readiness(
-        runtime_env, timeout=remaining, kwin_proc=kwin_proc, root=root)
+        probe_env, timeout=remaining, kwin_proc=kwin_proc, root=root)
     if isinstance(ready_results, dict):
         ready = {
             key: bool(ready_results.get(key)) for key in READY_KEYS

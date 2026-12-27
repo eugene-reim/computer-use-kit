@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,7 @@ class FakeBins:
             "xwin": "/fake/bin/xwin",
             "ax": ["/usr/bin/python3", "/fake/ax.py"],
             "atspi_launcher": "/usr/libexec/at-spi-bus-launcher",
+            "atspi_registry": "/usr/libexec/at-spi2-registryd",
         }
 
 
@@ -163,7 +165,9 @@ class FakeRunner:
         cmd = [str(item) for item in cmd]
         self.calls.append((cmd, kwargs))
         joined = " ".join(cmd)
-        if "org.a11y.Bus" in joined:
+        if "NameHasOwner" in joined:
+            return subprocess.CompletedProcess(cmd, 0, "(true,)\n", "")
+        if "GetAddress" in joined:
             out = "('%s',)\n" % self.atspi_address
             return subprocess.CompletedProcess(cmd, 0, out, "")
         if "ListNames" in joined:
@@ -385,6 +389,105 @@ class BuildAndBootstrapTests(FakeProcTestCase):
             sorted(p.name for p in env_path.parent.iterdir()),
             ["env.json"])
 
+class AtspiStartupTests(FakeProcTestCase):
+    def test_require_binaries_resolves_and_reports_missing_atspi(self):
+        def fake_which(name):
+            return "/usr/bin/" + name
+
+        with mock.patch.object(
+                vsession.shutil, "which", side_effect=fake_which), \
+                mock.patch.object(
+                    vsession, "_find_atspi_binary",
+                    side_effect=lambda name, default: (
+                        Path("/usr/libexec/" + name)
+                        if name == "at-spi-bus-launcher" else None)):
+            with self.assertRaises(vsession.VirtualSessionError) as cm:
+                vsession._require_binaries()
+        self.assertIn("at-spi2-registryd", str(cm.exception))
+
+        with mock.patch.object(
+                vsession.shutil, "which", side_effect=fake_which), \
+                mock.patch.object(
+                    vsession, "_find_atspi_binary",
+                    side_effect=lambda name, default: None):
+            with self.assertRaises(vsession.VirtualSessionError) as cm:
+                vsession._require_binaries()
+        self.assertIn("at-spi-bus-launcher", str(cm.exception))
+
+        with mock.patch.object(
+                vsession.shutil, "which", side_effect=fake_which), \
+                mock.patch.object(
+                    vsession, "_find_atspi_binary",
+                    side_effect=lambda name, default: Path("/x/" + name)):
+            found = vsession._require_binaries()
+        self.assertEqual(
+            found["atspi_launcher"], "/x/at-spi-bus-launcher")
+        self.assertEqual(
+            found["atspi_registry"], "/x/at-spi2-registryd")
+
+    def test_wait_for_atspi_bus_waits_for_name_owner_and_parses_address(self):
+        bins = FakeBins().values
+        env = {
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus",
+            vsession_lib.MARKER: "sess",
+        }
+        calls = []
+        state = {"owned": False}
+
+        def fake_run(cmd, **kwargs):
+            cmd = [str(item) for item in cmd]
+            calls.append(cmd)
+            joined = " ".join(cmd)
+            if "NameHasOwner" in joined:
+                self.assertEqual(cmd[-1], "org.a11y.Bus")
+                state["owned"] = True
+                return subprocess.CompletedProcess(
+                    cmd, 0, "(true,)\n", "")
+            if "GetAddress" in joined:
+                self.assertTrue(state["owned"])
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    "('unix:path=/tmp/private/atspi/bus',)\n", "")
+            raise AssertionError("unexpected command: %r" % (cmd,))
+
+        with mock.patch.object(
+                vsession.subprocess, "run", side_effect=fake_run):
+            address = vsession._wait_for_atspi_bus(
+                _process(123), bins, env, time.monotonic() + 2.0)
+        self.assertEqual(address, "unix:path=/tmp/private/atspi/bus")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("NameHasOwner", " ".join(calls[0]))
+        self.assertIn("GetAddress", " ".join(calls[1]))
+
+    def test_wait_for_atspi_bus_rejects_missing_address(self):
+        bins = FakeBins().values
+        env = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus"}
+
+        def fake_run(cmd, **kwargs):
+            joined = " ".join(str(item) for item in cmd)
+            if "NameHasOwner" in joined:
+                return subprocess.CompletedProcess(cmd, 0, "(true,)\n", "")
+            if "GetAddress" in joined:
+                return subprocess.CompletedProcess(cmd, 0, "(nil,)\n", "")
+            raise AssertionError("unexpected command: %r" % (cmd,))
+
+        with mock.patch.object(
+                vsession.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(vsession.VirtualSessionError) as cm:
+                vsession._wait_for_atspi_bus(
+                    _process(123), bins, env, time.monotonic() + 2.0)
+        self.assertIn("no address", str(cm.exception))
+
+    def test_wait_for_atspi_bus_fails_fast_when_launcher_exited(self):
+        with mock.patch.object(
+                vsession.subprocess, "run",
+                side_effect=AssertionError("must not call gdbus")):
+            with self.assertRaises(vsession.VirtualSessionError) as cm:
+                vsession._wait_for_atspi_bus(
+                    _process(123, returncode=1),
+                    FakeBins().values, {}, time.monotonic() + 5.0)
+        self.assertIn("at-spi-bus-launcher", str(cm.exception))
+
 
 class StartSessionTests(FakeProcTestCase):
     def _install_ops(self, ops):
@@ -521,8 +624,9 @@ class StartSessionTests(FakeProcTestCase):
             "wayland=wayland-0 display=:7 pid=%d state_dir=%s"
             % (kwin_pid, clean_dir))
         self.assertIn((4002, signal.SIGTERM), ops.signals)
-        self.assertEqual(spawner.observed_states[:2], ["starting", "starting"])
-        self.assertEqual(len(spawner.calls), 2)
+        self.assertEqual(len(spawner.calls), 4)
+        self.assertTrue(all(
+            state == "starting" for state in spawner.observed_states))
         bus_cmd, bus_kwargs = spawner.calls[0]
         self.assertEqual(bus_cmd, [
             bins.values["dbus"], "--session", "--nofork",
@@ -537,6 +641,17 @@ class StartSessionTests(FakeProcTestCase):
             "--width", "1280", "--height", "800",
             str(bootstrap_wrapper),
         ])
+        atspi_cmd, atspi_kwargs = spawner.calls[2]
+        self.assertEqual(
+            atspi_cmd, [bins.values["atspi_launcher"],
+                        "--launch-immediately"])
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", atspi_kwargs["env"])
+        registry_cmd, registry_kwargs = spawner.calls[3]
+        self.assertEqual(registry_cmd, [bins.values["atspi_registry"]])
+        self.assertEqual(
+            registry_kwargs["env"]["AT_SPI_BUS_ADDRESS"],
+            "unix:path=/tmp/private/atspi/bus")
+        self.assertTrue((clean_dir / "logs" / "atspi.log").exists())
         self.assertTrue(bootstrap_wrapper.exists())
         self.assertEqual(
             stat.S_IMODE(os.stat(bootstrap_wrapper).st_mode), 0o700)
@@ -545,7 +660,8 @@ class StartSessionTests(FakeProcTestCase):
         self.assertIn(shlex.quote(str(clean_dir / "env.json")),
                       wrapper_text)
         self.assertIn(shlex.quote(sys.executable), wrapper_text)
-        for kwargs in (bus_kwargs, kwin_kwargs):
+        for kwargs in (bus_kwargs, kwin_kwargs,
+                       atspi_kwargs, registry_kwargs):
             self.assertTrue(kwargs.get("text"))
             self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
             self.assertEqual(kwargs.get("stderr"), subprocess.STDOUT)
@@ -599,6 +715,7 @@ class StartSessionTests(FakeProcTestCase):
         roles = [entry["role"] for entry in final_record["processes"]]
         self.assertIn("dbus", roles)
         self.assertIn("kwin", roles)
+        self.assertEqual(roles.count("atspi"), 2)
         for entry in final_record["processes"]:
             self.assertEqual(entry["start_time"], "st%d" % entry["pid"])
             self.assertTrue(entry["cmd"])
@@ -671,7 +788,9 @@ class StartSessionTests(FakeProcTestCase):
             "unix:path=/tmp/private/atspi/bus")
         self.assertEqual(seen["env"][vsession_lib.MARKER], "sess-c")
         signaled = {pid for pid, sig in ops.signals}
-        self.assertEqual(signaled, {5100, 5201, 5202})
+        expected_signaled = {5100} | {
+            entry["pid"] for entry in record["processes"]}
+        self.assertEqual(signaled, expected_signaled)
         self.assertNotIn(5101, signaled)
         self.assertNotIn(5102, signaled)
         self.assertTrue(all(
