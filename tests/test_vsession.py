@@ -92,8 +92,13 @@ class FakeOps:
             and self.start_times.get(pid) == start_time
         )
 
+    def proc_marker_state(self, pid, session, *args, **kwargs):
+        if pid in self.markers:
+            return "match"
+        return "missing"
+
     def proc_has_marker(self, pid, session, *args, **kwargs):
-        return pid in self.markers
+        return self.proc_marker_state(pid, session) == "match"
 
     def owned_session_pids(self, session, *args, **kwargs):
         exclude = set(kwargs.get("exclude") or ())
@@ -221,6 +226,7 @@ class FakeProcTestCase(unittest.TestCase):
         orig_owned = vsession_lib.pid_owned
         orig_owned_pids = vsession_lib.owned_session_pids
         orig_has = vsession_lib.proc_has_marker
+        orig_marker_state = vsession_lib.proc_marker_state
         orig_cmdline = vsession_lib.proc_cmdline
         proc_root = self.proc
 
@@ -242,6 +248,9 @@ class FakeProcTestCase(unittest.TestCase):
         def wrap_has(pid, session, *args, **kwargs):
             return orig_has(pid, session, proc_root)
 
+        def wrap_marker_state(pid, session, *args, **kwargs):
+            return orig_marker_state(pid, session, proc_root)
+
         def wrap_cmdline(pid, *args, **kwargs):
             return orig_cmdline(pid, proc_root)
 
@@ -252,6 +261,7 @@ class FakeProcTestCase(unittest.TestCase):
             pid_owned=wrap_owned,
             owned_session_pids=wrap_owned_pids,
             proc_has_marker=wrap_has,
+            proc_marker_state=wrap_marker_state,
             proc_cmdline=wrap_cmdline,
         )
         patcher.start()
@@ -714,7 +724,10 @@ class StartSessionTests(FakeProcTestCase):
         p5 = mock.patch.object(
             vsession_lib, "proc_cmdline",
             side_effect=ops.proc_cmdline)
-        for patcher in (p1, p2, p3, p4, p5):
+        p6 = mock.patch.object(
+            vsession_lib, "proc_marker_state",
+            side_effect=ops.proc_marker_state)
+        for patcher in (p1, p2, p3, p4, p5, p6):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -1596,6 +1609,48 @@ class StopSessionTests(FakeProcTestCase):
         self.assertEqual(results, [0])
         self.assertFalse(state_dir.exists())
 
+
+    def test_stop_kills_recorded_process_with_unreadable_environ(self):
+        root = self.base / "unreadable-root"
+        session = "unreadable-env-sess"
+        self.add_proc(
+            621, comm="kwin_wayland", starttime="62100", ppid=1,
+            cmdline=["/usr/bin/kwin_wayland", "--virtual"])
+        (self.proc / "621" / "environ").mkdir()
+        state_dir = self.write_session(
+            session,
+            {
+                "version": 1,
+                "session": session,
+                "state": "running",
+                "created": 1.0,
+                "width": 800,
+                "height": 600,
+                "paths": {},
+                "processes": [{
+                    "role": "kwin", "pid": 621,
+                    "start_time": "62100",
+                    "cmd": ["/usr/bin/kwin_wayland", "--virtual"],
+                }],
+                "ready": {key: True for key in READY_KEYS},
+            },
+            dict(ENV_DEFAULTS, WAYLAND_DISPLAY="wayland-7", DISPLAY=":7"),
+            root=root,
+        )
+        self.install_fake_proc()
+        signals = []
+
+        def fake_kill(pid, sig):
+            signals.append((pid, int(sig)))
+            if sig in (signal.SIGTERM, signal.SIGKILL):
+                shutil.rmtree(self.proc / str(pid), ignore_errors=True)
+
+        with mock.patch.object(vsession.os, "kill", side_effect=fake_kill):
+            result = vsession.stop_session(
+                session, root=root, grace=0.05)
+        self.assertEqual(result, "stopped")
+        self.assertEqual(signals, [(621, signal.SIGTERM)])
+        self.assertFalse(state_dir.exists())
 
     def test_stop_skips_recorded_process_with_mismatched_command_or_missing_marker(self):
         root = self.base / "guardroot"

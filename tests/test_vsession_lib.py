@@ -127,6 +127,39 @@ class ProcHelperTests(FakeProcMixin, unittest.TestCase):
         self.assertFalse(vsession_lib.pid_owned(301, None, self.uid, self.proc))
         self.assertFalse(vsession_lib.pid_owned(999, "555", self.uid, self.proc))
 
+    def test_proc_marker_state_distinguishes_match_missing_and_unreadable(self):
+        session = "marker-state-session"
+        marker = ("%s=%s" % (vsession_lib.MARKER, session)).encode("utf-8")
+        self.add_proc(331, environ=marker + b"\0")
+        self.add_proc(332, environ=b"OTHER=1\0")
+        self.add_proc(333)
+        self.add_proc(334, environ=b"OTHER=1\0")
+
+        self.assertEqual(
+            vsession_lib.proc_marker_state(331, session, self.proc), "match")
+        self.assertTrue(vsession_lib.proc_has_marker(331, session, self.proc))
+        self.assertEqual(
+            vsession_lib.proc_marker_state(332, session, self.proc),
+            "missing")
+        self.assertFalse(vsession_lib.proc_has_marker(332, session, self.proc))
+        self.assertEqual(
+            vsession_lib.proc_marker_state(333, session, self.proc),
+            "unreadable")
+        self.assertFalse(vsession_lib.proc_has_marker(333, session, self.proc))
+        with mock.patch.object(
+                Path, "read_bytes",
+                side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(
+                vsession_lib.proc_marker_state(334, session, self.proc),
+                "unreadable")
+            self.assertFalse(
+                vsession_lib.proc_has_marker(334, session, self.proc))
+
+        self.assertEqual(
+            vsession_lib.owned_session_pids(
+                session, uid=self.uid, proc_root=self.proc),
+            [331])
+
 
 class SessionStatusTests(FakeProcMixin, unittest.TestCase):
     REQUIRED_ENV = {

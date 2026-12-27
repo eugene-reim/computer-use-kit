@@ -724,12 +724,16 @@ def _candidate_owned(pid, info, session, excluded):
         return False
     if not vsession_lib.pid_owned(pid, start_time):
         return False
-    if not vsession_lib.proc_has_marker(pid, session):
-        return False
-    if info.get("recorded"):
+    recorded = bool(info.get("recorded"))
+    if recorded:
         if not vsession_lib._command_matches(pid, info, Path("/proc")):
             return False
-    return True
+    marker_state = vsession_lib.proc_marker_state(pid, session)
+    if marker_state == "match":
+        return True
+    if recorded and marker_state == "unreadable":
+        return True
+    return False
 
 
 def _collect_candidates(session, record, excluded):

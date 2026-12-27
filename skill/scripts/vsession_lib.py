@@ -123,13 +123,24 @@ def proc_cmdline(pid, proc_root=Path("/proc")):
     return [item.decode("utf-8", errors="replace") for item in parts]
 
 
-def proc_has_marker(pid, session, proc_root=Path("/proc")):
+def proc_marker_state(pid, session, proc_root=Path("/proc")):
+    """Classify the exact session marker in /proc/<pid>/environ.
+
+    Returns "match", "missing" (readable without the exact marker), or
+    "unreadable" (for example a permission error on environ).
+    """
     expected = ("%s=%s" % (MARKER, session)).encode("utf-8")
     try:
         data = (_proc_pid_dir(pid, proc_root) / "environ").read_bytes()
     except (OSError, ValueError):
-        return False
-    return expected in data.split(b"\0")
+        return "unreadable"
+    if expected in data.split(b"\0"):
+        return "match"
+    return "missing"
+
+
+def proc_has_marker(pid, session, proc_root=Path("/proc")):
+    return proc_marker_state(pid, session, proc_root) == "match"
 
 
 def pid_owned(pid, start_time, uid=None, proc_root=Path("/proc")):
