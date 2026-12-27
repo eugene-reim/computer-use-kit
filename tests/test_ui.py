@@ -2732,6 +2732,25 @@ class UiSharedPointerTests(unittest.TestCase):
             ui.cmd_click_map(args, self.session)
         self.assertIn("stale", str(ctx.exception))
 
+    def test_click_map_partial_or_missing_state_errors(self):
+        state = self._make_state()
+        _overlay, map_path = ui.map_paths(self.session)
+        for bad_state in ("missing", {"updated": state.get("updated", 0)}):
+            self._write_map(state, [self._click_map_element()])
+            doc = json.loads(map_path.read_text())
+            if bad_state == "missing":
+                doc.pop("state", None)
+            else:
+                doc["state"] = bad_state
+            map_path.write_text(json.dumps(doc))
+            args = self._click_map_args()
+            commands, fake_run = self._fake_run()
+            with mock.patch.object(ui, "run", side_effect=fake_run):
+                with self.assertRaises(ui.UIError) as ctx:
+                    ui.cmd_click_map(args, self.session)
+            self.assertIn("stale", str(ctx.exception))
+            self.assertEqual(commands, [])
+
     def test_click_map_out_of_range_errors(self):
         state = self._make_state()
         self._write_map(state, [self._click_map_element()])

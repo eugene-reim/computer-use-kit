@@ -247,6 +247,45 @@ class ElementCvTests(unittest.TestCase):
             fragments, element_map.CV_MERGE_GAP, 400, 200)
         self.assertEqual(len(merged), 1)
 
+    def test_cv_merge_bridge_fragment_keeps_valid_controls_apart(self):
+        boxes = [
+            {"x": 10, "y": 10, "w": 30, "h": 30, "edges": 10},
+            {"x": 45, "y": 10, "w": 2, "h": 2, "edges": 2},
+            {"x": 52, "y": 10, "w": 30, "h": 30, "edges": 10},
+        ]
+        merged = element_map._merge_boxes(
+            boxes, element_map.CV_MERGE_GAP, 400, 200)
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(any(
+            b["x"] <= 10 and b["x"] + b["w"] >= 40 for b in merged))
+        self.assertTrue(any(
+            b["x"] <= 52 and b["x"] + b["w"] >= 82 for b in merged))
+        self.assertFalse(any(
+            b["x"] <= 10 and b["x"] + b["w"] >= 82 for b in merged))
+
+    def test_cv_bridge_fragment_does_not_merge_valid_controls(self):
+        cases = (
+            (38, 54, 75, 1),
+            (38, 52, 94, 3),
+            (34, 52, 94, 1),
+            (34, 52, 94, 3),
+        )
+        for pitch, fx, fy, side in cases:
+            with self.subTest(pitch=pitch, fx=fx, fy=fy, side=side):
+                im = Image.new("RGB", (1280, 720), (240, 240, 240))
+                draw = ImageDraw.Draw(im)
+                rects = []
+                for i in range(2):
+                    x = 20 + i * pitch
+                    rects.append((x, 60, x + 30, 90))
+                    draw.rectangle(
+                        [x, 60, x + 30, 90], fill=(40, 40, 40))
+                draw.rectangle(
+                    [fx, fy, fx + side - 1, fy + side - 1],
+                    fill=(40, 40, 40))
+                boxes = element_map.cv_candidates(im)
+                self._assert_row_matches_controls(boxes, rects)
+
 
 class ElementCombineTests(unittest.TestCase):
     def _el(self, source, x, y, w=20, h=12, label="", kind="text"):
@@ -305,6 +344,19 @@ class ElementCombineTests(unittest.TestCase):
         self.assertFalse(element_map.state_matches(doc["state"], changed))
         self.assertEqual(element_map.text_label('a "b"\nc\\d'),
                          'a \\"b\\" c\\\\d')
+
+    def test_state_matches_requires_complete_snapshot(self):
+        st = _state()
+        full = element_map.state_snapshot(st)
+        self.assertTrue(element_map.state_matches(full, st))
+        self.assertFalse(element_map.state_matches(None, st))
+        self.assertFalse(element_map.state_matches({}, st))
+        self.assertFalse(element_map.state_matches(
+            {"updated": full["updated"]}, st))
+        self.assertFalse(element_map.state_matches(
+            dict(full, extra=1), st))
+        self.assertFalse(element_map.state_matches(
+            [("updated", full["updated"])], st))
 
     def test_format_map_text_lines(self):
         st = _state()

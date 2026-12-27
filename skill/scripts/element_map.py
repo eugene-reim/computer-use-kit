@@ -157,8 +157,9 @@ CV_DOWNSCALE = 1          # grayscale downscale factor before edge detection;
 # (LANCZOS ringing) that bridge gaps or add inner edge rings
 CV_EDGE_THRESHOLD = 32    # minimum edge magnitude kept in the binary mask
 CV_MERGE_GAP = 6          # merge fragment boxes within this gap (image px);
-# two boxes that are already valid standalone candidates are never merged so
-# adjacent controls do not chain into one box
+# two merge groups that already contain valid standalone candidates are never
+# merged so adjacent controls do not chain into one box; a valid control may
+# still absorb nearby invalid fragments
 CV_MIN_SIDE = 14          # drop candidates narrower or shorter than this
 CV_MAX_AREA_RATIO = 0.15  # drop candidates covering more of the image area
 CV_MAX_SPAN_RATIO = 0.60  # drop candidates wider/taller than this ratio
@@ -216,13 +217,20 @@ def _gap_between(a, b):
 def _merge_boxes(boxes, gap, width=None, height=None):
     """Merge fragment boxes whose horizontal and vertical gaps fit ``gap``.
 
-    When ``width`` and ``height`` are given, two boxes that are both valid
-    standalone candidates are kept separate so a row of closely spaced
-    controls does not chain into one oversized box.
+    When ``width`` and ``height`` are given, each merge group tracks whether
+    it contains a box that was a valid standalone candidate before merging.
+    Two groups that both contain one are never merged, so a row of closely
+    spaced controls does not chain into one oversized box even through a tiny
+    invalid bridge fragment; a valid control may still absorb nearby invalid
+    fragments.
     """
     if len(boxes) < 2:
         return [dict(b) for b in boxes]
     parent = list(range(len(boxes)))
+    if width is not None and height is not None:
+        group_valid = [_keep_box(b, width, height) for b in boxes]
+    else:
+        group_valid = [False] * len(boxes)
 
     def find(i):
         while parent[i] != i:
@@ -240,15 +248,16 @@ def _merge_boxes(boxes, gap, width=None, height=None):
             if ax["x"] + ax["w"] + gap < bx["x"]:
                 continue
             keep.append(j)
-            if width is not None and height is not None and \
-                    _keep_box(bx, width, height) and \
-                    _keep_box(ax, width, height):
-                continue
             gap_x, gap_y = _gap_between(bx, ax)
             if gap_x <= gap and gap_y <= gap:
                 ri, rj = find(i), find(j)
                 if ri != rj:
-                    parent[max(ri, rj)] = min(ri, rj)
+                    if group_valid[ri] and group_valid[rj]:
+                        continue
+                    root, other = min(ri, rj), max(ri, rj)
+                    parent[other] = root
+                    group_valid[root] = (
+                        group_valid[root] or group_valid[other])
         keep.append(i)
         active = keep
     groups = {}
@@ -529,11 +538,14 @@ def build_map_document(state, session, created, overlay_path,
 
 
 def state_matches(snapshot, state):
-    """Return True when every snapshot key equals the live state value."""
-    snapshot = snapshot or {}
+    """Return True when snapshot has exactly the tracked keys and live values."""
+    if not isinstance(snapshot, dict):
+        return False
+    if set(snapshot) != set(STATE_KEYS):
+        return False
     live = state_snapshot(state)
-    for key, value in snapshot.items():
-        if key not in live or live[key] != value:
+    for key in STATE_KEYS:
+        if snapshot[key] != live[key]:
             return False
     return True
 
