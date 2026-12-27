@@ -38,9 +38,10 @@ mapping=... source=window|desktop xid=...`). By default it captures the
 [--x11-silent] [--no-shot] [--shot]` reads the last shot state and clicks
   the mapped root point with the real shared pointer by default: `kwinpointer`
   moves the pointer there, sends the click or double click (button codes
-  272/273/274), then moves the overlay ownership indicator to the point and
-  pulses. The pointer is left at the target; the overlay is not hidden and
-  the pointer is not restored. `--x11-silent` selects the optional X11 path
+  272/273/274), then moves the overlay indicator to the point and plays a
+  button-specific pulse (left uses the session color, right is warm amber,
+  middle is cyan). The pointer is left at the target; the overlay is not
+  hidden and the pointer is not restored. `--x11-silent` selects the optional X11 path
   instead: for a window source it sends `xwin click` to that window at mapped
   local coordinates; for a desktop source it hit-tests the topmost visible
   X11 InputOutput window under the mapped root point (filtering tiny/helper
@@ -69,8 +70,9 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   negative values scroll up/left (for example `scroll-pixel 300 200 --dy 3`,
   `scroll-at 900 500 --dy -2 --dx 0`). They always use the real shared
   pointer: `kwinpointer move` to the point, `kwinpointer scroll`, leave the
-  pointer at the point, then move the overlay indicator there and pulse. No
-  pointer restore or overlay hide/show happens. Default post-shot is the
+  pointer at the point, then move the overlay indicator there and play
+  directional scroll chevrons (`cursorctl.py move ...` then `scroll DY DX`).
+  No pointer restore or overlay hide/show happens. Default post-shot is the
   stable-state flow; `--no-shot` skips it. Output prints method, root point,
   deltas and `pointer_left=x,y`.
 - `ui.py drag-pixel SX SY EX EY [--ms N] [--no-shot] [--shot]` and
@@ -78,8 +80,10 @@ mapping=... source=window|desktop xid=...`). By default it captures the
   left-button drag between mapped pixels or root coordinates using smooth
   absolute pointer motion (default 350 ms; `--ms` must be between 0 and
   600000 inclusive). They use the same real shared-pointer path, leave the
-  pointer at the drag end point, move the overlay indicator there and pulse,
-  and run the default stable-state post-shot unless `--no-shot` is passed.
+  pointer at the drag end point, and run the default stable-state post-shot
+  unless `--no-shot` is passed. The overlay indicator moves to the start in
+  the dashed drag state, animates to the end while a background `kwinpointer`
+  drag runs, and plays a final pulse after the drag process exits cleanly.
   Output prints method, start/end points, duration and `pointer_left=x,y`.
   No pointer restore or overlay hide/show happens.
 - `ui.py find TEXT [--app NAME] [--role ROLE] [--index N] [--contains]
@@ -93,7 +97,10 @@ mapping=... source=window|desktop xid=...`). By default it captures the
 fallback=desktop`.
 - All commands accept `--session ID` (default `OPENCODE_SESSION_ID`).
   Overlay calls pass that session to `cursorctl.py`; write actions never
-  touch another session's overlay.
+  touch another session's overlay. Overlay warnings are best-effort and never
+  fail an action that already moved the real pointer. The visual dynamics are
+  user-facing feedback only: desktop screenshots and `capture` still exclude
+  the overlay by default (`--show-overlay` includes it).
 
 AT-SPI (`ax.py`) limitations: Electron/OpenCode may need accessibility enabled
 to expose a useful tree; Wine apps expose no useful AT-SPI here. `ax.py apps`,
@@ -229,19 +236,32 @@ given.
    `Space`, `Esc`, `Ctrl+A`, `Backspace` and ASCII typing reach KDE Wayland and
    Xwayland/Wine windows. Verify the focused control with a screenshot before
    pressing Enter.
-3. **Overlay ownership indicator (`scripts/cursorctl.py`).** `ui.py` moves
-   this overlay automatically to mark the pointer position after actions. It
-   moves a compact colored ownership ring plus a label showing the agent and
-   session title, and does not move the shared system pointer:
+3. **Overlay indicator (`scripts/cursorctl.py`).** `ui.py` moves this overlay
+   automatically to mark the pointer position and actions. It draws a soft
+   colored radial halo with a thin ownership ring, plus a compact dark label
+   pill showing the agent and session title, and does not move the shared
+   system pointer. A fading tapered trail follows animated moves and drags.
+   Screenshots hide the overlay by default, so the dynamics are user-facing
+   only:
    - `cursorctl.py status` auto-starts the per-session daemon if needed and
      prints session, agent, title, current label, color, socket, daemon status,
      hidden/idle state, idle timeout and current position.
-   - `cursorctl.py move X Y [ms]` smoothly moves the indicator ring center to
-     root layout coordinates (default 140 ms), resets the idle timer and
-     re-shows the overlay if hidden.
-   - `cursorctl.py click` plays a brief about-150 ms expanding ring pulse at
-     the indicator center only; it does not send an application click. It
-     resets idle and re-shows the overlay if needed.
+   - `cursorctl.py move X Y [ms]` smoothly moves the indicator center to root
+     layout coordinates (default 140 ms), leaves a short fading trail, resets
+     the idle timer and re-shows the overlay if hidden.
+   - `cursorctl.py click [left|right|middle]` plays a brief about-260 ms
+     expanding thin ring effect at the indicator center only (no argument
+     still means left); it does not send an application click. Left uses the
+     session color with a center dot, right is warm amber with staggered
+     rings, and middle is cyan with a brighter center dot. It resets idle and
+     re-shows the overlay if needed.
+   - `cursorctl.py scroll DY [DX]` plays two to three thin directional
+     chevrons moving and fading along the scroll direction near the pointer
+     for about 420 ms; positive `dy` is down, positive `dx` is right, and a
+     missing `dx` defaults to 0. Both axes and diagonal scrolls work.
+   - `cursorctl.py drag-start` and `cursorctl.py drag-end` switch the ring to
+     a dashed/bracketed drag style with a stronger trail and end with a final
+     session-color pulse.
    - `cursorctl.py clickat XID LX LY [ms]` reads the X window root origin,
      moves the overlay so the indicator center is at root origin plus local
      coordinates, waits for the animation, plays the click pulse, and runs
@@ -267,7 +287,7 @@ given.
    report stale coordinates over native Wayland surfaces; `move`, `click`,
    `double`, `down`, `up`, `scroll` and `drag` still move, click, scroll or
    drag with the shared real Wayland pointer, and the overlay indicator tracks
-   actions. `scroll` values are wheel notches (positive down/right, negative
+   actions with movement trail, click, scroll and drag dynamics. `scroll` values are wheel notches (positive down/right, negative
    up/left); `drag` uses the left button with smooth motion in the given
    milliseconds (default 350). Move first, confirm with `shot.py` (or the
    `look.py` wrapper), then click; never race the user's mouse. `ui.py` leaves

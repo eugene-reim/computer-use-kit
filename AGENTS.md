@@ -70,8 +70,9 @@ alone when the UI change must also be verified with a screenshot.
   examples.
 - `skill/scripts/ui.py`: primary stateful workflow and pixel-to-root mapping;
   real shared-pointer click, scroll and drag by default with `pointer_left`
-  output, optional `--x11-silent` X11 click path, overlay indicator update and
-  stable post-shot diffs; no automatic pointer restore.
+  output, optional `--x11-silent` X11 click path, best-effort overlay updates
+  (button-specific click pulse, scroll chevrons, background-drag animation)
+  and stable post-shot diffs; no automatic pointer restore.
 - `skill/scripts/session_env.py`: fills missing KDE display/session variables
   from the same-UID `plasmashell` `/proc` environment at Python entry points;
   existing values always win and a missing `plasmashell` is a no-op.
@@ -82,11 +83,17 @@ alone when the UI change must also be verified with a screenshot.
 - `skill/scripts/look.py`: compatibility wrapper re-exporting `shot.py`
   helpers and delegating its CLI to `shot.main()`.
 - `skill/scripts/cursorctl.py`: per-session overlay indicator client.
+  Commands include `click [left|right|middle]`, `scroll DY [DX]`,
+  `drag-start` and `drag-end` alongside `move`, `show`, `hide`, `status`,
+  `clickat`, `label` and `quit`.
 - `skill/scripts/cursor-daemon.c`: overlay indicator daemon source with a
-  colored ownership ring and label pill (no second arrow), click pulse and
-  GIO D-Bus `capture`, compiled to `skill/scripts/xwaylandvideobridge`. Keep
-  the output basename `xwaylandvideobridge`; KWin resourceClass and Snowhush's
-  filter depend on it. Do not rename it.
+  320x88 surface at buffer scale 2, tip/center (44,44), soft radial halo,
+  thin colored ring and compact label pill (no second arrow), movement trail,
+  button-specific click rings, directional scroll chevrons, dashed drag state
+  with final pulse and GIO D-Bus `capture`, compiled to
+  `skill/scripts/xwaylandvideobridge`. Keep the output basename
+  `xwaylandvideobridge`; KWin resourceClass and Snowhush's filter depend on
+  it. Do not rename it. Existing protocol commands stay backward compatible.
 - `skill/scripts/ax.py`: AT-SPI accessibility helper.
 - `skill/scripts/ocr.py`: OCR wrapper for the bundled Tesseract runtime with
   PATH fallback.

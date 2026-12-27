@@ -4,24 +4,33 @@
  * surface resourceClass as xwaylandvideobridge, which Snowhush's window filter
  * treats as invisible.
  *
- * Creates a transparent ARGB8888 wlr-layer-shell overlay surface with a thin
- * colored ownership ring centered on the shared pointer/indicator point, a
- * compact dark label pill showing agent and session title, and a click pulse.
- * It never draws a second pointer arrow and never moves the shared system
- * pointer. Controlled over a Unix socket with newline commands:
- *   move X Y [ms]   animate indicator ring to root coordinates (default 140 ms)
- *   click           play a short expanding ring pulse
- *   hide / show     hide or show the overlay
- *   label TEXT      change the human label and redraw
- *   label           print current label
- *   state           print hidden/idle/position/idle_seconds
- *   pos             print current indicator ring coordinates
- *   capture         capture desktop via KWin ScreenShot2 excluding this
- *                   overlay; reply ok capture width=W height=H stride=S
- *                   format=F followed by stride*height raw bytes, or
- *                   err capture MESSAGE
- *   ping            reply pong
- *   quit            stop daemon and remove socket
+ * Creates a transparent ARGB8888 wlr-layer-shell overlay surface (320x88
+ * logical pixels at buffer scale 2) with the pointer tip/center at (44,44).
+ * It draws a soft radial halo and a thin colored ownership ring around the
+ * shared pointer/indicator point, plus a compact dark label pill showing agent
+ * and session title. Transient dynamics show agent actions: a fading tapered
+ * movement trail, per-button click rings (left=session color, right=amber,
+ * middle=cyan), directional scroll chevrons and a dashed/bracketed drag state
+ * with a stronger trail and a final pulse. It never draws a second pointer
+ * arrow and never moves the shared system pointer. Controlled over a Unix
+ * socket with newline commands:
+ *   move X Y [ms]    animate indicator to root coordinates (default 140 ms)
+ *   click [left|right|middle]
+ *                    play a button-specific expanding ring pulse (default left)
+ *   scroll DY DX     play directional chevrons (notches, positive down/right)
+ *   drag-start       enter the dashed/bracketed drag indicator state
+ *   drag-end         leave drag state and play a final pulse
+ *   hide / show      hide or show the overlay
+ *   label TEXT       change the human label and redraw
+ *   label            print current label
+ *   state            print hidden/idle/position/idle_seconds
+ *   pos              print current indicator ring coordinates
+ *   capture          capture desktop via KWin ScreenShot2 excluding this
+ *                    overlay; reply ok capture width=W height=H stride=S
+ *                    format=F followed by stride*height raw bytes, or
+ *                    err capture MESSAGE
+ *   ping             reply pong
+ *   quit             stop daemon and remove socket
  *
  * Usage:
  *   xwaylandvideobridge --socket PATH --session ID --agent NAME --label TEXT
@@ -57,14 +66,20 @@ const struct wl_interface xdg_popup_interface = {
     "xdg_popup", 1, 0, NULL, 0, NULL
 };
 
-#define OVERLAY_W 264
-#define OVERLAY_H 58
+#define OVERLAY_W 320
+#define OVERLAY_H 88
 #define BUFFER_SCALE 2
 #define BUFFER_W (OVERLAY_W * BUFFER_SCALE)
 #define BUFFER_H (OVERLAY_H * BUFFER_SCALE)
-#define INDICATOR_X 30
-#define INDICATOR_Y 28
-#define PULSE_MS 150
+#define INDICATOR_X 44
+#define INDICATOR_Y 44
+#define RING_RADIUS 16.5
+#define HALO_RADIUS 26.0
+#define CLICK_MS 260
+#define SCROLL_MS 420
+#define TRAIL_MS 380
+#define TRAIL_DRAG_MS 450
+#define TRAIL_MAX 64
 #define DEFAULT_MOVE_MS 140
 #define DEFAULT_IDLE_SECONDS 15.0
 #define MAX_CLIENTS 16
@@ -109,8 +124,20 @@ static double anim_from_x, anim_from_y, anim_to_x, anim_to_y;
 static uint64_t anim_start_ms;
 static int anim_duration_ms;
 
-static int pulse_active;
-static uint64_t pulse_start_ms;
+static int click_active;
+static int click_kind;
+static uint64_t click_start_ms;
+static int scroll_active;
+static uint64_t scroll_start_ms;
+static double scroll_dir_x, scroll_dir_y;
+static int drag_active;
+struct trail_point {
+    double x;
+    double y;
+    uint64_t t;
+};
+static struct trail_point trail[TRAIL_MAX];
+static int trail_count;
 static int pending_draw;
 
 struct shm_buffer {
@@ -291,6 +318,257 @@ static void apply_font_options(cairo_t *cr, PangoLayout *layout) {
     cairo_font_options_destroy(opts);
 }
 
+static void click_effect_color(int kind, double *r, double *g, double *b) {
+    if (kind == 1) {
+        *r = 1.0;
+        *g = 0.72;
+        *b = 0.26;
+    } else if (kind == 2) {
+        *r = 0.35;
+        *g = 0.86;
+        *b = 1.0;
+    } else {
+        *r = color_r;
+        *g = color_g;
+        *b = color_b;
+    }
+}
+
+static void trail_reset(void) {
+    trail_count = 0;
+}
+
+static void trail_push(double x, double y, uint64_t t) {
+    if (trail_count > 0) {
+        struct trail_point *last = &trail[trail_count - 1];
+        if (t == last->t && fabs(x - last->x) < 0.5 &&
+            fabs(y - last->y) < 0.5) {
+            return;
+        }
+    }
+    if (trail_count == TRAIL_MAX) {
+        memmove(&trail[0], &trail[1],
+                sizeof(trail[0]) * (size_t)(TRAIL_MAX - 1));
+        trail_count--;
+    }
+    trail[trail_count].x = x;
+    trail[trail_count].y = y;
+    trail[trail_count].t = t;
+    trail_count++;
+}
+
+static int trail_prune(uint64_t now) {
+    uint64_t ttl = drag_active ? TRAIL_DRAG_MS : TRAIL_MS;
+    int keep = 0;
+    for (int i = 0; i < trail_count; i++) {
+        uint64_t age = now >= trail[i].t ? now - trail[i].t : 0;
+        if (age < ttl) {
+            if (keep != i) trail[keep] = trail[i];
+            keep++;
+        }
+    }
+    trail_count = keep;
+    return keep;
+}
+
+static void draw_trail(cairo_t *cr, uint64_t now) {
+    if (trail_count < 2) return;
+    cairo_new_path(cr);
+    uint64_t ttl = drag_active ? TRAIL_DRAG_MS : TRAIL_MS;
+    double base_alpha = drag_active ? 0.55 : 0.34;
+    double width_scale = drag_active ? 1.45 : 1.0;
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    for (int i = 1; i < trail_count; i++) {
+        const struct trail_point *a = &trail[i - 1];
+        const struct trail_point *b = &trail[i];
+        uint64_t age = now >= b->t ? now - b->t : 0;
+        if (age >= ttl) continue;
+        double f = 1.0 - (double)age / (double)ttl;
+        double ax = INDICATOR_X + (a->x - cur_x);
+        double ay = INDICATOR_Y + (a->y - cur_y);
+        double bx = INDICATOR_X + (b->x - cur_x);
+        double by = INDICATOR_Y + (b->y - cur_y);
+        double width = (0.6 + 3.2 * f) * width_scale;
+        double alpha = base_alpha * f * (0.25 + 0.75 * f);
+        cairo_set_source_rgba(cr, color_r, color_g, color_b, alpha);
+        cairo_set_line_width(cr, width);
+        cairo_move_to(cr, ax, ay);
+        cairo_line_to(cr, bx, by);
+        cairo_stroke(cr);
+    }
+}
+
+static void draw_halo(cairo_t *cr) {
+    cairo_new_path(cr);
+    cairo_pattern_t *halo = cairo_pattern_create_radial(
+        INDICATOR_X, INDICATOR_Y, 0.0,
+        INDICATOR_X, INDICATOR_Y, HALO_RADIUS);
+    cairo_pattern_add_color_stop_rgba(halo, 0.0,
+                                      color_r, color_g, color_b, 0.24);
+    cairo_pattern_add_color_stop_rgba(halo, 0.45,
+                                      color_r, color_g, color_b, 0.10);
+    cairo_pattern_add_color_stop_rgba(halo, 1.0,
+                                      color_r, color_g, color_b, 0.0);
+    cairo_set_source(cr, halo);
+    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, HALO_RADIUS, 0, 2.0 * M_PI);
+    cairo_fill(cr);
+    cairo_pattern_destroy(halo);
+}
+
+static void draw_ring(cairo_t *cr) {
+    cairo_new_path(cr);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    if (drag_active) {
+        cairo_arc(cr, INDICATOR_X, INDICATOR_Y, RING_RADIUS, 0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, 0.02, 0.025, 0.04, 0.26);
+        cairo_set_line_width(cr, 2.4);
+        cairo_stroke(cr);
+
+        double dash[] = {3.5, 3.0};
+        cairo_set_dash(cr, dash, 2, 0.0);
+        cairo_arc(cr, INDICATOR_X, INDICATOR_Y, RING_RADIUS, 0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.98);
+        cairo_set_line_width(cr, 1.5);
+        cairo_stroke(cr);
+        cairo_set_dash(cr, NULL, 0, 0.0);
+
+        for (int i = 0; i < 4; i++) {
+            double a = M_PI / 4.0 + (double)i * M_PI / 2.0;
+            cairo_arc(cr, INDICATOR_X, INDICATOR_Y, RING_RADIUS + 5.5,
+                      a - 0.26, a + 0.26);
+            cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.72);
+            cairo_set_line_width(cr, 1.3);
+            cairo_stroke(cr);
+        }
+    } else {
+        cairo_arc(cr, INDICATOR_X, INDICATOR_Y, RING_RADIUS, 0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, 0.02, 0.025, 0.04, 0.22);
+        cairo_set_line_width(cr, 2.2);
+        cairo_stroke(cr);
+
+        cairo_arc(cr, INDICATOR_X, INDICATOR_Y, RING_RADIUS, 0, 2.0 * M_PI);
+        cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.96);
+        cairo_set_line_width(cr, 1.4);
+        cairo_stroke(cr);
+    }
+}
+
+static void draw_label_pill(cairo_t *cr) {
+    double px = 84, py = 32, pw = 218, ph = 42;
+    rounded_rect(cr, px, py, pw, ph, 10);
+    cairo_set_source_rgba(cr, 0.055, 0.065, 0.09, 0.90);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, color_r, color_g, color_b, 0.85);
+    cairo_set_line_width(cr, 1.2);
+    cairo_stroke(cr);
+
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    apply_font_options(cr, layout);
+    pango_layout_set_width(layout, 202 * PANGO_SCALE);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    PangoFontDescription *fd = pango_font_description_new();
+    pango_font_description_set_family(fd, "Noto Sans");
+    pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
+    pango_font_description_set_absolute_size(fd, 9.5 * PANGO_SCALE);
+    pango_layout_set_font_description(layout, fd);
+    pango_layout_set_text(layout, agent_name, -1);
+    cairo_set_source_rgba(cr, 0.96, 0.97, 0.98, 1.0);
+    cairo_move_to(cr, 92, py + 3);
+    pango_cairo_show_layout(cr, layout);
+    pango_font_description_free(fd);
+
+    apply_font_options(cr, layout);
+    fd = pango_font_description_new();
+    pango_font_description_set_family(fd, "Noto Sans");
+    pango_font_description_set_weight(fd, PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_absolute_size(fd, 10.0 * PANGO_SCALE);
+    pango_layout_set_font_description(layout, fd);
+    pango_layout_set_text(layout, label_text[0] ? label_text : session_id, -1);
+    cairo_set_source_rgba(cr, 0.82, 0.86, 0.92, 1.0);
+    cairo_move_to(cr, 92, py + 15);
+    pango_cairo_show_layout(cr, layout);
+    pango_font_description_free(fd);
+    g_object_unref(layout);
+    /* Pango can leave a current point; clear it before stroking effects. */
+    cairo_new_path(cr);
+}
+
+static void draw_click_effect(cairo_t *cr, uint64_t now) {
+    if (!click_active) return;
+    cairo_new_path(cr);
+    double t = (double)(now - click_start_ms) / (double)CLICK_MS;
+    if (t < 0.0) t = 0.0;
+    if (t >= 1.0) {
+        click_active = 0;
+        return;
+    }
+    double r, g, b;
+    click_effect_color(click_kind, &r, &g, &b);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    double ease = 1.0 - (1.0 - t) * (1.0 - t);
+    if (click_kind == 1) {
+        for (int ring = 0; ring < 2; ring++) {
+            double delay = ring == 0 ? 0.0 : 0.18;
+            double spread = 1.0 - delay;
+            double rt = (t - delay) / spread;
+            if (rt <= 0.0 || rt >= 1.0) continue;
+            double re = 1.0 - (1.0 - rt) * (1.0 - rt);
+            double rad = 8.0 + (ring == 0 ? 19.0 : 13.0) * re;
+            double alpha = (1.0 - rt) * (ring == 0 ? 0.95 : 0.72);
+            cairo_set_source_rgba(cr, r, g, b, alpha);
+            cairo_set_line_width(cr, ring == 0 ? 1.8 : 1.3);
+            cairo_arc(cr, INDICATOR_X, INDICATOR_Y, rad, 0, 2.0 * M_PI);
+            cairo_stroke(cr);
+        }
+        return;
+    }
+    double rad = 8.0 + 19.0 * ease;
+    double alpha = 1.0 - t;
+    cairo_set_source_rgba(cr, r, g, b, alpha * 0.95);
+    cairo_set_line_width(cr, 1.7);
+    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, rad, 0, 2.0 * M_PI);
+    cairo_stroke(cr);
+    double dot = (click_kind == 2 ? 2.7 : 2.0) * (1.0 - t) + 0.4;
+    cairo_set_source_rgba(cr, r, g, b, 0.75 * (1.0 - t));
+    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, dot, 0, 2.0 * M_PI);
+    cairo_fill(cr);
+}
+
+static void draw_scroll_effect(cairo_t *cr, uint64_t now) {
+    if (!scroll_active) return;
+    cairo_new_path(cr);
+    double t = (double)(now - scroll_start_ms) / (double)SCROLL_MS;
+    if (t < 0.0) t = 0.0;
+    if (t >= 1.0) {
+        scroll_active = 0;
+        return;
+    }
+    double dx = scroll_dir_x, dy = scroll_dir_y;
+    double px = -dy, py = dx;
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    for (int i = 0; i < 3; i++) {
+        double p = t * 1.55 - (double)i * 0.18;
+        if (p < 0.0 || p >= 1.0) continue;
+        double dist = 14.0 + (double)i * 8.0 + 7.0 * p;
+        double cx = INDICATOR_X + dx * dist;
+        double cy = INDICATOR_Y + dy * dist;
+        double back = 4.5, half = 4.5;
+        double bx = cx - dx * back;
+        double by = cy - dy * back;
+        double x1 = bx + px * half, y1 = by + py * half;
+        double x2 = bx - px * half, y2 = by - py * half;
+        double alpha = (1.0 - p) * 0.9;
+        cairo_set_source_rgba(cr, color_r, color_g, color_b, alpha);
+        cairo_set_line_width(cr, 1.6);
+        cairo_move_to(cr, x1, y1);
+        cairo_line_to(cr, cx, cy);
+        cairo_line_to(cr, x2, y2);
+        cairo_stroke(cr);
+    }
+}
+
 static void draw_frame(void) {
     if (!configured || hidden) return;
     struct shm_buffer *b = NULL;
@@ -315,76 +593,20 @@ static void draw_frame(void) {
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, BUFFER_SCALE, BUFFER_SCALE);
 
-    /* Thin colored ownership ring with dark outline around the pointer point. */
-    double ring_r = 9.0;
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, ring_r, 0, 2.0 * M_PI);
-    cairo_set_source_rgba(cr, 0.025, 0.03, 0.045, 1.0);
-    cairo_set_line_width(cr, 3.8);
-    cairo_stroke(cr);
+    uint64_t now = now_ms();
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, 0, OVERLAY_W, OVERLAY_H);
+    cairo_clip(cr);
 
-    cairo_arc(cr, INDICATOR_X, INDICATOR_Y, ring_r, 0, 2.0 * M_PI);
-    cairo_set_source_rgba(cr, color_r, color_g, color_b, 1.0);
-    cairo_set_line_width(cr, 1.8);
-    cairo_stroke(cr);
+    trail_prune(now);
+    draw_trail(cr, now);
+    draw_halo(cr);
+    draw_ring(cr);
+    draw_label_pill(cr);
+    draw_click_effect(cr, now);
+    draw_scroll_effect(cr, now);
 
-    /* Compact label pill beside the ring, without a dot. */
-    double px = 52, py = 11, pw = 202, ph = 34;
-    rounded_rect(cr, px, py, pw, ph, 7);
-    cairo_set_source_rgba(cr, 0.065, 0.075, 0.10, 0.94);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, color_r, color_g, color_b, 1.0);
-    cairo_set_line_width(cr, 1.4);
-    cairo_stroke(cr);
-
-    /* Two compact text lines: bold agent and session title. */
-    PangoLayout *layout = pango_cairo_create_layout(cr);
-    apply_font_options(cr, layout);
-    pango_layout_set_width(layout, 192 * PANGO_SCALE);
-    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-    PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, "Noto Sans");
-    pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
-    pango_font_description_set_absolute_size(fd, 9.5 * PANGO_SCALE);
-    pango_layout_set_font_description(layout, fd);
-    pango_layout_set_text(layout, agent_name, -1);
-    cairo_set_source_rgba(cr, 0.96, 0.97, 0.98, 1.0);
-    cairo_move_to(cr, 57, 14);
-    pango_cairo_show_layout(cr, layout);
-    pango_font_description_free(fd);
-
-    apply_font_options(cr, layout);
-    fd = pango_font_description_new();
-    pango_font_description_set_family(fd, "Noto Sans");
-    pango_font_description_set_weight(fd, PANGO_WEIGHT_NORMAL);
-    pango_font_description_set_absolute_size(fd, 10.0 * PANGO_SCALE);
-    pango_layout_set_font_description(layout, fd);
-    pango_layout_set_text(layout, label_text[0] ? label_text : session_id, -1);
-    cairo_set_source_rgba(cr, 0.82, 0.86, 0.92, 1.0);
-    cairo_move_to(cr, 57, 26);
-    pango_cairo_show_layout(cr, layout);
-    pango_font_description_free(fd);
-    g_object_unref(layout);
-
-    /* Click pulse ring centered on the indicator point. */
-    if (pulse_active) {
-        uint64_t now = now_ms();
-        double t = (double)(now - pulse_start_ms) / (double)PULSE_MS;
-        if (t >= 1.0) {
-            pulse_active = 0;
-        } else {
-            double rad = 4.0 + 12.0 * t;
-            double alpha = 1.0 - t;
-            cairo_set_source_rgba(cr, color_r, color_g, color_b, alpha);
-            cairo_set_line_width(cr, 2.0);
-            cairo_arc(cr, INDICATOR_X, INDICATOR_Y, rad, 0, 2.0 * M_PI);
-            cairo_stroke(cr);
-            cairo_arc(cr, INDICATOR_X, INDICATOR_Y, 2.5 * (1.0 - t) + 0.6,
-                      0, 2.0 * M_PI);
-            cairo_fill(cr);
-        }
-    }
-
+    cairo_restore(cr);
     cairo_destroy(cr);
     cairo_surface_flush(cs);
     cairo_surface_destroy(cs);
@@ -409,9 +631,11 @@ static void apply_margins(void) {
 static void start_move(double x, double y, int ms) {
     if (ms <= 0) {
         anim_active = 0;
+        trail_reset();
         cur_x = x;
         cur_y = y;
         apply_margins();
+        pending_draw = 1;
         return;
     }
     anim_active = 1;
@@ -421,6 +645,7 @@ static void start_move(double x, double y, int ms) {
     anim_to_y = y;
     anim_start_ms = now_ms();
     anim_duration_ms = ms;
+    trail_push(cur_x, cur_y, anim_start_ms);
 }
 
 static void tick_animation(void) {
@@ -432,6 +657,7 @@ static void tick_animation(void) {
     cur_x = anim_from_x + (anim_to_x - anim_from_x) * e;
     cur_y = anim_from_y + (anim_to_y - anim_from_y) * e;
     apply_margins();
+    if (!hidden) trail_push(cur_x, cur_y, now);
     if (t >= 1.0) anim_active = 0;
 }
 
@@ -495,7 +721,9 @@ static void do_hide(int by_idle) {
     if (hidden) return;
     hidden = 1;
     idle_hidden = by_idle ? 1 : 0;
-    pulse_active = 0;
+    click_active = 0;
+    scroll_active = 0;
+    trail_reset();
     pending_draw = 0;
     wl_surface_attach(surface, hide_buf.buffer, 0, 0);
     wl_surface_damage_buffer(surface, 0, 0, BUFFER_W, BUFFER_H);
@@ -1048,15 +1276,68 @@ static int handle_command(int fd, char *line) {
         send_line(fd, "pong\n");
     } else if (strcmp(line, "capture") == 0) {
         return start_capture_job(fd);
-    } else if (strcmp(line, "click") == 0) {
+    } else if (strcmp(line, "click") == 0 ||
+               strncmp(line, "click ", 6) == 0) {
+        int kind = 0;
+        const char *arg = line[5] == '\0' ? NULL : line + 6;
+        while (arg != NULL && (*arg == ' ' || *arg == '\t')) arg++;
+        if (arg != NULL && *arg != '\0') {
+            if (strcmp(arg, "left") == 0) kind = 0;
+            else if (strcmp(arg, "right") == 0) kind = 1;
+            else if (strcmp(arg, "middle") == 0) kind = 2;
+            else {
+                send_line(fd, "err usage: click [left|right|middle]\n");
+                return 0;
+            }
+        }
         reset_idle();
         hidden = 0;
         idle_hidden = 0;
         apply_margins();
-        pulse_active = 1;
-        pulse_start_ms = now_ms();
+        click_active = 1;
+        click_kind = kind;
+        click_start_ms = now_ms();
         draw_frame();
         send_line(fd, "ok click\n");
+    } else if (strncmp(line, "scroll ", 7) == 0) {
+        double dy = 0.0, dx = 0.0;
+        int n = sscanf(line, "scroll %lf %lf", &dy, &dx);
+        if (n == 2 && isfinite(dy) && isfinite(dx) &&
+            (dy != 0.0 || dx != 0.0)) {
+            double len = sqrt(dy * dy + dx * dx);
+            reset_idle();
+            hidden = 0;
+            idle_hidden = 0;
+            apply_margins();
+            scroll_active = 1;
+            scroll_start_ms = now_ms();
+            scroll_dir_x = dx / len;
+            scroll_dir_y = dy / len;
+            draw_frame();
+            send_line(fd, "ok scroll\n");
+        } else {
+            send_line(fd, "err usage: scroll DY DX\n");
+        }
+    } else if (strcmp(line, "drag-start") == 0) {
+        reset_idle();
+        hidden = 0;
+        idle_hidden = 0;
+        apply_margins();
+        drag_active = 1;
+        pending_draw = 1;
+        draw_frame();
+        send_line(fd, "ok drag-start\n");
+    } else if (strcmp(line, "drag-end") == 0) {
+        reset_idle();
+        hidden = 0;
+        idle_hidden = 0;
+        apply_margins();
+        drag_active = 0;
+        click_active = 1;
+        click_kind = 0;
+        click_start_ms = now_ms();
+        draw_frame();
+        send_line(fd, "ok drag-end\n");
     } else if (strcmp(line, "hide") == 0) {
         do_hide(0);
         send_line(fd, "ok hide\n");
@@ -1478,30 +1759,41 @@ int main(int argc, char **argv) {
     reset_idle();
 
     while (!shutdown_requested()) {
-        if (!hidden && !anim_active && !pulse_active && idle_seconds > 0.0 &&
-            (double)(now_ms() - last_action_ms) >= idle_seconds * 1000.0) {
+        uint64_t loop_now = now_ms();
+        int busy = anim_active || click_active || scroll_active ||
+                   (!hidden && trail_count > 0);
+        if (!hidden && !busy && !drag_active && idle_seconds > 0.0 &&
+            (double)(loop_now - last_action_ms) >= idle_seconds * 1000.0) {
             do_hide(1);
         }
         tick_animation();
-        if (pulse_active || (pending_draw && configured && !hidden)) draw_frame();
+        if (!hidden && (busy || (pending_draw && configured))) draw_frame();
         wl_display_dispatch_pending(display);
         wl_display_flush(display);
 
         int timeout = -1;
+        if (busy) timeout = 16;
         if (anim_active) {
-            uint64_t elapsed = now_ms() - anim_start_ms;
+            uint64_t elapsed = loop_now - anim_start_ms;
             int rem = anim_duration_ms - (int)elapsed;
-            timeout = rem > 16 ? 16 : (rem < 0 ? 0 : rem);
+            int t1 = rem > 16 ? 16 : (rem < 0 ? 0 : rem);
+            if (timeout < 0 || t1 < timeout) timeout = t1;
         }
-        if (pulse_active) {
-            uint64_t elapsed = now_ms() - pulse_start_ms;
-            int rem = PULSE_MS - (int)elapsed;
+        if (click_active) {
+            uint64_t elapsed = loop_now - click_start_ms;
+            int rem = CLICK_MS - (int)elapsed;
             int t2 = rem > 16 ? 16 : (rem < 0 ? 0 : rem);
             if (timeout < 0 || t2 < timeout) timeout = t2;
         }
-        if (!hidden && idle_seconds > 0.0) {
+        if (scroll_active) {
+            uint64_t elapsed = loop_now - scroll_start_ms;
+            int rem = SCROLL_MS - (int)elapsed;
+            int t2 = rem > 16 ? 16 : (rem < 0 ? 0 : rem);
+            if (timeout < 0 || t2 < timeout) timeout = t2;
+        }
+        if (!hidden && !busy && !drag_active && idle_seconds > 0.0) {
             double left = idle_seconds * 1000.0 -
-                          (double)(now_ms() - last_action_ms);
+                          (double)(loop_now - last_action_ms);
             int t3 = left > 0.0 ? (int)left + 1 : 0;
             if (timeout < 0 || t3 < timeout) timeout = t3;
         }
